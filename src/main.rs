@@ -1,0 +1,5217 @@
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod autostart;
+mod render;
+mod speedtest;
+mod sysinfo;
+mod taskbar;
+mod winkey;
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use apps::{wide, DockItem, IconCache, SearchEntry, TrayEntry, WindowEntry};
+use render::{
+    brightness_pct_from_x, control_popup_hit_test, control_popup_size, control_volume_pct_from_x,
+    launcher_hit_test, magnify_scale, power_popup_hit_test, preview_close_hit,
+    render_control_popup, render_dock, render_launcher, render_power_popup, render_preview_header,
+    render_tray_popup, render_winlist_popup, tray_popup_hit_test, tray_popup_size,
+    winlist_popup_hit_test, winlist_popup_size, ControlHit, ControlPage, DockHit, DockMetrics,
+    LauncherHit, PowerHit, TextPainter, WinListHit, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W,
+    LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, POWER_H, POWER_W, PREVIEW_HEADER_H, WINLIST_W,
+};
+use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
+use sysinfo::{BtDevice, SysSnapshot, Telemetry, WifiNetwork};
+use taskbar::TaskbarMode;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+    WPARAM,
+};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::SetSuspendState;
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, GWL_STYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+};
+
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+const WM_TOGGLE_LAUNCHER: u32 = WM_USER + 10;
+const WM_EMERGENCY_RESTORE: u32 = WM_USER + 11;
+const WM_CTRL_REFRESH: u32 = WM_USER + 12;
+const WM_SPEED_UPDATE: u32 = WM_USER + 13;
+const CTRL_OP_BT_MASK: usize = 0x4000_0000;
+const CTRL_OP_WIFI_MASK: usize = 0x8000_0000;
+
+unsafe fn read_clipboard_text(owner: HWND) -> Option<String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: HWND) -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    if OpenClipboard(owner) == 0 {
+        return None;
+    }
+    let hdata = GetClipboardData(CF_UNICODETEXT);
+    let mut out = None;
+    if !hdata.is_null() {
+        let ptr = GlobalLock(hdata) as *const u16;
+        if !ptr.is_null() {
+            let mut len = 0usize;
+            while len < 256 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let raw = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            GlobalUnlock(hdata);
+            out = Some(raw);
+        }
+    }
+    CloseClipboard();
+    out
+}
+
+static WM_TASKBARCREATED: AtomicU32 = AtomicU32::new(0);
+
+const TIMER_ANIM: usize = 1;
+const TIMER_POLL: usize = 2;
+const TIMER_PEEK: usize = 3;
+const TIMER_VOL_CLICK: usize = 4;
+const TIMER_WINLIST_HOVER: usize = 5;
+const TIMER_PREVIEW_HOVER: usize = 6;
+const TIMER_SINGLE_PREVIEW: usize = 7;
+const TIMER_BAT_CLICK: usize = 8;
+const TIMER_TERM_CLICK: usize = 9;
+
+const CMD_TB_HIDDEN: usize = 2001;
+const CMD_TB_AUTOHIDE: usize = 2002;
+const CMD_TB_NATIVE: usize = 2003;
+const CMD_TOGGLE_AUTOHIDE_DOCK: usize = 2004;
+const CMD_TOGGLE_WINKEY: usize = 2005;
+const CMD_TOGGLE_AUTOSTART: usize = 2006;
+const CMD_RESTORE_TB_NOW: usize = 2007;
+const CMD_EXIT: usize = 2008;
+
+const CMD_APP_NEW: usize = 3001;
+const CMD_APP_PIN: usize = 3002;
+const CMD_APP_CLOSE: usize = 3003;
+
+const CMD_TRAY_OPEN: usize = 4001;
+const CMD_TRAY_PIN: usize = 4002;
+const CMD_TRAY_QUIT: usize = 4003;
+
+const CMD_WIFI_CONN: usize = 5001;
+const CMD_WIFI_PROPS: usize = 5002;
+const CMD_WIFI_FORGET: usize = 5003;
+
+const CMD_TERM_CMD: usize = 6001;
+const CMD_TERM_CMD_ADMIN: usize = 6002;
+const CMD_TERM_PS: usize = 6003;
+const CMD_TERM_PS_ADMIN: usize = 6004;
+
+const DOCK_BOTTOM_MARGIN: i32 = 18;
+
+#[derive(Copy, Clone, Debug)]
+struct DragState {
+    cur_idx: usize,
+    start_x: f32,
+    active: bool,
+}
+
+struct DibSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl DibSurface {
+    const fn empty() -> Self {
+        Self {
+            dc: null_mut(),
+            bmp: null_mut(),
+            old_bmp: null_mut(),
+            bits: null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+
+    unsafe fn ensure(&mut self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if self.w == w && self.h == h && !self.dc.is_null() && !self.bits.is_null() {
+            return;
+        }
+        self.destroy();
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            DeleteDC(dc);
+            return;
+        }
+        let old_bmp = SelectObject(dc, bmp as _);
+        self.dc = dc;
+        self.bmp = bmp;
+        self.old_bmp = old_bmp;
+        self.bits = bits as *mut u8;
+        self.w = w;
+        self.h = h;
+    }
+
+    unsafe fn destroy(&mut self) {
+        if !self.dc.is_null() && !self.old_bmp.is_null() {
+            SelectObject(self.dc, self.old_bmp);
+            self.old_bmp = null_mut();
+        }
+        if !self.bmp.is_null() {
+            DeleteObject(self.bmp as _);
+            self.bmp = null_mut();
+        }
+        if !self.dc.is_null() {
+            DeleteDC(self.dc);
+            self.dc = null_mut();
+        }
+        self.bits = null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        unsafe {
+            self.destroy();
+        }
+    }
+}
+
+unsafe fn push_dib(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>) {
+    if hwnd.is_null() || dib.dc.is_null() || dib.w <= 0 || dib.h <= 0 {
+        return;
+    }
+    let src_pt = POINT { x: 0, y: 0 };
+    let sz = SIZE {
+        cx: dib.w,
+        cy: dib.h,
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let dst_pt = pos.map(|(x, y)| POINT { x, y });
+    let dst_ptr = match &dst_pt {
+        Some(p) => p as *const POINT,
+        None => null(),
+    };
+    UpdateLayeredWindow(
+        hwnd,
+        null_mut(),
+        dst_ptr,
+        &sz,
+        dib.dc,
+        &src_pt,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+}
+
+struct DockApp {
+    dock_hwnd: HWND,
+    launcher_hwnd: HWND,
+    tray_hwnd: HWND,
+    power_hwnd: HWND,
+    control_hwnd: HWND,
+    winlist_hwnd: HWND,
+    preview_hwnd: HWND,
+    preview_brush: HBRUSH,
+
+    text: TextPainter,
+    telemetry: Telemetry,
+    sys: SysSnapshot,
+    icons: IconCache,
+
+    pinned: Vec<(String, String)>,
+    items: Vec<DockItem>,
+    metrics: DockMetrics,
+    scales: Vec<f32>,
+    target_scales: Vec<f32>,
+
+    screen_rect: RECT,
+    hover: DockHit,
+    cursor_x: f32,
+    cursor_inside: bool,
+    tracking_mouse: bool,
+    animating: bool,
+    last_anim: Instant,
+
+    auto_hide_dock: bool,
+    dock_hidden_for_fullscreen: bool,
+    dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
+    dock_slide_target: f32,
+    last_dock_active: Instant,
+    menu_open: bool,
+    vol_click_pending: bool,
+    bat_click_pending: bool,
+    term_click_pending: bool,
+    drag: Option<DragState>,
+    context_app_idx: Option<usize>,
+
+    // Optional Quick App Search Launcher state
+    launcher_open: bool,
+    last_launcher_close: Instant,
+    search_index: Vec<SearchEntry>,
+    search_query: String,
+    search_selected: usize,
+    launcher_hover: LauncherHit,
+    tracking_launcher_mouse: bool,
+
+    // Hidden Tray Icons (`^`) popup state
+    tray_open: bool,
+    last_tray_close: Instant,
+    tray_entries: Vec<TrayEntry>,
+    tray_hover: Option<usize>,
+    tracking_tray_mouse: bool,
+
+    // Liquid-Glass Battery & Power popup state
+    power_open: bool,
+    last_power_close: Instant,
+    power_hover: PowerHit,
+    power_confirm: Option<PowerHit>,
+    brightness_dragging: bool,
+    tracking_power_mouse: bool,
+
+    // Liquid-Glass Quick Control Center popup state (Wi-Fi, Bluetooth, Hamburger More, Volume)
+    control_open: bool,
+    control_page: ControlPage,
+    control_expanded: bool,
+    last_control_close: Instant,
+    control_hover: ControlHit,
+    volume_dragging: bool,
+    tracking_control_mouse: bool,
+    wifi_networks: Vec<WifiNetwork>,
+    bt_devices: Vec<BtDevice>,
+    control_sub_scroll: usize,
+    control_status: String,
+    wifi_pw_ssid: Option<String>,
+    wifi_pw_text: String,
+    bt_op_gen: usize,
+    bt_op_busy: bool,
+    wifi_op_gen: usize,
+    wifi_op_busy: bool,
+    speed_handle: Option<SpeedTestHandle>,
+    speed_snapshot: SpeedTestSnapshot,
+    speed_gen: usize,
+    speed_return_page: ControlPage,
+    radio_poll_ticks: u32,
+
+    // Liquid-Glass Multi-Window Picker popup state (e.g. multiple RDP / Chrome / Explorer windows)
+    winlist_open: bool,
+    winlist_by_hover: bool,
+    last_winlist_close: Instant,
+    winlist_last_hover: Instant,
+    winlist_app_key: String,
+    winlist_app_label: String,
+    winlist_launch_path: String,
+    winlist_entries: Vec<WindowEntry>,
+    winlist_hover: WinListHit,
+    winlist_rect: (i32, i32, i32, i32),
+    winlist_pending_idx: Option<usize>,
+    tracking_winlist_mouse: bool,
+
+    // Live GPU DWM Window Preview popup (Window Picker row hover OR single-window dock icon hover)
+    preview_open: bool,
+    preview_from_dock: bool,
+    preview_thumb: isize,
+    preview_target_hwnd: HWND,
+    preview_rect: (i32, i32, i32, i32),
+    preview_last_hover: Instant,
+    preview_title: String,
+    preview_app_key: String,
+    preview_launch_path: String,
+    preview_close_hover: bool,
+    tracking_preview_mouse: bool,
+    preview_pending_row: Option<usize>,
+    single_preview_pending_idx: Option<usize>,
+
+    dock_dib: DibSurface,
+    launcher_dib: DibSurface,
+    tray_dib: DibSurface,
+    power_dib: DibSurface,
+    control_dib: DibSurface,
+    winlist_dib: DibSurface,
+    preview_hdr_dib: DibSurface,
+    last_dock_rect: (i32, i32, i32, i32),
+    dock_shown: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<DockApp>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut DockApp) -> R) -> Option<R> {
+    APP.with(|a| {
+        if let Ok(mut b) = a.try_borrow_mut() {
+            b.as_mut().map(f)
+        } else {
+            None
+        }
+    })
+}
+
+fn with_app_ref<R>(f: impl FnOnce(&DockApp) -> R) -> Option<R> {
+    APP.with(|a| {
+        if let Ok(b) = a.try_borrow() {
+            b.as_ref().map(f)
+        } else {
+            None
+        }
+    })
+}
+
+unsafe fn primary_monitor_rect() -> RECT {
+    let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) != 0 {
+        mi.rcMonitor
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768,
+        }
+    }
+}
+
+unsafe fn is_fullscreen_active(&mon: &RECT, own: &[HWND]) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || own.contains(&fg) || IsWindowVisible(fg) == 0 {
+        return false;
+    }
+    // Maximized normal apps (Chrome, Antigravity, VS Code, Explorer) are NOT fullscreen games!
+    if IsZoomed(fg) != 0 {
+        return false;
+    }
+    let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+    if (style & (WS_CAPTION | WS_THICKFRAME)) != 0 {
+        return false;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(fg, &mut r) == 0 {
+        return false;
+    }
+    // Exclude desktop shell & UWP system flyout windows
+    let mut cls = [0u16; 64];
+    let len = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
+        fg,
+        cls.as_mut_ptr(),
+        cls.len() as i32,
+    );
+    if len > 0 {
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        if matches!(
+            name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ApplicationManager_DesktopShellWindow"
+        ) {
+            return false;
+        }
+    }
+    // Must actually cover the primary monitor (ignores fullscreen apps on secondary monitors!)
+    r.left <= mon.left + 2
+        && r.top <= mon.top + 2
+        && r.right >= mon.right - 2
+        && r.bottom >= mon.bottom - 2
+}
+
+impl DockApp {
+    fn is_fully_hidden(&self) -> bool {
+        self.dock_hidden_for_fullscreen
+            || (self.auto_hide_dock && self.dock_slide >= 0.995 && self.dock_slide_target >= 0.995)
+    }
+
+    fn dock_origin(&self) -> (i32, i32) {
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        let x = self.screen_rect.left + (sw - self.metrics.canvas_w) / 2;
+        let base_y = self.screen_rect.bottom
+            - DOCK_BOTTOM_MARGIN
+            - self.metrics.pill_h
+            - self.metrics.pill_y;
+        let slide_px = (self.dock_slide * (self.metrics.pill_h + DOCK_BOTTOM_MARGIN + 22) as f32)
+            .round() as i32;
+        (x, base_y + slide_px)
+    }
+
+    unsafe fn sync_dock_window(&mut self, force_topmost: bool) {
+        if self.is_fully_hidden() {
+            if self.dock_shown {
+                self.dock_shown = false;
+                ShowWindow(self.dock_hwnd, SW_HIDE);
+            }
+            return;
+        }
+
+        let (dx, dy) = self.dock_origin();
+        let cw = self.metrics.canvas_w;
+        let ch = self.metrics.canvas_h;
+        let rect = (dx, dy, cw, ch);
+
+        if !self.dock_shown || force_topmost {
+            self.last_dock_rect = rect;
+            SetWindowPos(self.dock_hwnd, HWND_TOPMOST, dx, dy, cw, ch, SWP_NOACTIVATE);
+            if !self.dock_shown {
+                self.dock_shown = true;
+                ShowWindow(self.dock_hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else if rect != self.last_dock_rect {
+            self.last_dock_rect = rect;
+            SetWindowPos(
+                self.dock_hwnd,
+                HWND_TOPMOST,
+                dx,
+                dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    unsafe fn cancel_vol_click(&mut self) {
+        if self.vol_click_pending {
+            self.vol_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_VOL_CLICK);
+        }
+    }
+
+    unsafe fn cancel_bat_click(&mut self) {
+        if self.bat_click_pending {
+            self.bat_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
+        }
+    }
+
+    unsafe fn cancel_term_click(&mut self) {
+        if self.term_click_pending {
+            self.term_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
+        }
+    }
+
+    unsafe fn cancel_winlist_hover(&mut self) {
+        if self.winlist_pending_idx.take().is_some() {
+            KillTimer(self.dock_hwnd, TIMER_WINLIST_HOVER);
+        }
+    }
+
+    /// Fast 65ms auto-hide cursor-edge watcher (0% idle CPU, instant macOS-style glide!).
+    unsafe fn check_auto_hide(&mut self) {
+        if self.dock_hidden_for_fullscreen {
+            return;
+        }
+        // If Window Picker was opened by hover, smoothly dismiss it once cursor leaves both popup & icon bridge
+        if self.winlist_open && self.winlist_by_hover {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            let (wx, wy, ww, _wh) = self.winlist_rect;
+            let dock_bot = self.screen_rect.bottom;
+            let in_popup_or_bridge = pt.x >= wx - 8
+                && pt.x <= wx + ww + 8
+                && pt.y >= wy - 6
+                && pt.y <= dock_bot;
+            if in_popup_or_bridge {
+                self.winlist_last_hover = Instant::now();
+            } else if self.winlist_last_hover.elapsed().as_millis() > 260 {
+                self.close_winlist();
+            }
+        }
+        // Single-window dock preview: keep open smoothly while cursor is over the preview card OR bridge down to dock!
+        if self.preview_open && self.preview_from_dock {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            let (px, py, pw, _ph) = self.preview_rect;
+            let in_preview_or_bridge = pt.x >= px - 10
+                && pt.x <= px + pw + 10
+                && pt.y >= py - 6
+                && pt.y <= self.screen_rect.bottom;
+            if in_preview_or_bridge {
+                self.preview_last_hover = Instant::now();
+            } else if self.preview_last_hover.elapsed().as_millis() > 260 {
+                self.stop_speed_test();
+        self.close_preview();
+            }
+        }
+        if !self.auto_hide_dock {
+            if self.dock_slide_target != 0.0 {
+                self.dock_slide_target = 0.0;
+                self.start_anim();
+            }
+            return;
+        }
+        if self.launcher_open
+            || self.tray_open
+            || self.power_open
+            || self.control_open
+            || self.winlist_open
+            || (self.preview_open && self.preview_from_dock)
+            || self.menu_open
+            || self.drag.is_some()
+        {
+            self.last_dock_active = Instant::now();
+            if self.dock_slide_target != 0.0 {
+                self.dock_slide_target = 0.0;
+                self.start_anim();
+            }
+            return;
+        }
+
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        // Only reveal a hidden/hiding dock when the cursor touches the very bottommost pixel row of the screen!
+        let at_bottom_edge = pt.y >= self.screen_rect.bottom - 1
+            && pt.y <= self.screen_rect.bottom
+            && pt.x >= self.screen_rect.left
+            && pt.x < self.screen_rect.right;
+
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        let dock_left = self.screen_rect.left + (sw - self.metrics.pill_w) / 2 - 14;
+        let dock_right = dock_left + self.metrics.pill_w + 28;
+        let dock_top = self.screen_rect.bottom - DOCK_BOTTOM_MARGIN - self.metrics.pill_h - 20;
+        let cursor_in_bounds = pt.x >= dock_left
+            && pt.x <= dock_right
+            && pt.y >= dock_top
+            && pt.y < self.screen_rect.bottom;
+
+        // Only keep the dock open via hover if it is ALREADY open (never yank a hiding/hidden dock back up!).
+        let keep_open = self.dock_slide_target < 0.5 && (cursor_in_bounds || self.cursor_inside);
+
+        // Guard against missed WM_MOUSELEAVE (e.g. after hide or another topmost popup):
+        // if cursor is clearly outside the dock bounds or dock is hiding, clear stuck hover cleanly.
+        if (!cursor_in_bounds || self.dock_slide_target >= 0.5) && self.cursor_inside {
+            self.cursor_inside = false;
+            self.tracking_mouse = false;
+            self.hover = DockHit::None;
+            self.cancel_single_preview_hover();
+            self.update_hover_targets();
+        }
+
+        if at_bottom_edge || keep_open {
+            self.last_dock_active = Instant::now();
+            if self.dock_slide_target != 0.0 {
+                self.dock_slide_target = 0.0;
+                self.start_anim();
+            }
+        } else if self.last_dock_active.elapsed().as_millis() > 260
+            && self.dock_slide_target != 1.0
+        {
+            self.dock_slide_target = 1.0;
+            self.start_anim();
+        }
+    }
+
+    unsafe fn move_dock_app(&mut self, from_idx: usize, to_idx: usize) {
+        if from_idx == to_idx || from_idx >= self.items.len() || to_idx >= self.items.len() {
+            return;
+        }
+        let pinned_len = self.pinned.len();
+        if from_idx < pinned_len {
+            // Reordering a pinned app (stay within pinned section)
+            let target = to_idx.min(pinned_len.saturating_sub(1));
+            if from_idx == target {
+                return;
+            }
+            let p_entry = self.pinned.remove(from_idx);
+            self.pinned.insert(target, p_entry);
+            let it = self.items.remove(from_idx);
+            self.items.insert(target, it);
+            let sc = self.scales.remove(from_idx);
+            self.scales.insert(target, sc);
+            let tsc = self.target_scales.remove(from_idx);
+            self.target_scales.insert(target, tsc);
+            if let Some(d) = self.drag.as_mut() {
+                d.cur_idx = target;
+            }
+            self.hover = DockHit::App(target);
+        } else if to_idx < pinned_len {
+            // Dragged an unpinned running app into the pinned zone -> auto-pin at that exact slot!
+            let mut it = self.items.remove(from_idx);
+            if !it.launch_path.is_empty() {
+                apps::remove_from_unpinned_order(&it.key);
+                it.pinned = true;
+                self.pinned
+                    .insert(to_idx, (it.label.clone(), it.launch_path.clone()));
+                self.items.insert(to_idx, it);
+                let sc = self.scales.remove(from_idx);
+                self.scales.insert(to_idx, sc);
+                let tsc = self.target_scales.remove(from_idx);
+                self.target_scales.insert(to_idx, tsc);
+                if let Some(d) = self.drag.as_mut() {
+                    d.cur_idx = to_idx;
+                }
+                self.hover = DockHit::App(to_idx);
+            } else {
+                self.items.insert(from_idx, it);
+            }
+        } else {
+            // Reordering within unpinned running apps
+            let from_rel = from_idx - pinned_len;
+            let to_rel = to_idx - pinned_len;
+            apps::move_unpinned_order(from_rel, to_rel);
+            let it = self.items.remove(from_idx);
+            self.items.insert(to_idx, it);
+            let sc = self.scales.remove(from_idx);
+            self.scales.insert(to_idx, sc);
+            let tsc = self.target_scales.remove(from_idx);
+            self.target_scales.insert(to_idx, tsc);
+            if let Some(d) = self.drag.as_mut() {
+                d.cur_idx = to_idx;
+            }
+            self.hover = DockHit::App(to_idx);
+        }
+        self.redraw_dock();
+    }
+
+    unsafe fn pin_app_path(&mut self, label: String, path: String) {
+        let key = path.to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let already = self
+            .pinned
+            .iter()
+            .any(|(_, p)| p.to_ascii_lowercase() == key);
+        if !already {
+            self.pinned.push((label, path));
+            apps::save_pinned(&self.pinned);
+        }
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.start_anim();
+        self.refresh_data();
+    }
+
+    unsafe fn redraw_dock(&mut self) {
+        if self.is_fully_hidden() {
+            self.sync_dock_window(false);
+            return;
+        }
+        let cw = self.metrics.canvas_w;
+        let ch = self.metrics.canvas_h;
+        self.dock_dib.ensure(cw, ch);
+        if !self.dock_dib.bits.is_null() {
+            let out = std::slice::from_raw_parts_mut(self.dock_dib.bits, (cw * ch * 4) as usize);
+            render_dock(
+                out,
+                &self.metrics,
+                &self.items,
+                &mut self.icons,
+                &self.scales,
+                &self.sys,
+                self.hover,
+                self.auto_hide_dock,
+                self.launcher_open,
+                self.tray_open,
+                self.power_open,
+                self.control_open,
+                self.winlist_open || self.preview_from_dock,
+                &self.text,
+            );
+            let pos = self.dock_origin();
+            push_dib(self.dock_hwnd, &self.dock_dib, Some(pos));
+            self.last_dock_rect = (pos.0, pos.1, cw, ch);
+        }
+        self.sync_dock_window(false);
+    }
+
+    unsafe fn refresh_data(&mut self) {
+        taskbar::enforce_hidden();
+        self.screen_rect = primary_monitor_rect();
+        let own = [
+            self.dock_hwnd,
+            self.launcher_hwnd,
+            self.tray_hwnd,
+            self.power_hwnd,
+            self.control_hwnd,
+            self.winlist_hwnd,
+            self.preview_hwnd,
+        ];
+        let fs = is_fullscreen_active(&self.screen_rect, &own);
+        if fs != self.dock_hidden_for_fullscreen {
+            self.dock_hidden_for_fullscreen = fs;
+            if fs {
+                self.close_launcher();
+                self.close_tray();
+                self.close_power();
+                self.close_control();
+                self.close_winlist();
+                self.cancel_vol_click();
+                self.cancel_bat_click();
+                self.cancel_term_click();
+                self.cancel_winlist_hover();
+                self.cursor_inside = false;
+                self.tracking_mouse = false;
+                self.hover = DockHit::None;
+                if self.drag.take().is_some() {
+                    ReleaseCapture();
+                }
+                self.dock_shown = false;
+                ShowWindow(self.dock_hwnd, SW_HIDE);
+                return;
+            }
+        }
+        if fs {
+            return;
+        }
+
+        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
+        let prev_bt = self.sys.bt_on;
+        self.sys = self.telemetry.read();
+        if self.control_open {
+            if self.control_page != ControlPage::SpeedTest {
+                self.refresh_control_wireless(false);
+            } else {
+                self.sys.wifi_on = prev_wifi.0;
+                self.sys.wifi_connected = prev_wifi.1;
+                self.sys.wifi_ssid = prev_wifi.2;
+                self.sys.bt_on = prev_bt;
+            }
+        } else if !self.is_fully_hidden() {
+            self.radio_poll_ticks = self.radio_poll_ticks.wrapping_add(1);
+            if self.radio_poll_ticks % 3 == 1 {
+                if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
+                    self.sys.wifi_on = w_on;
+                    self.sys.bt_on = b_on;
+                } else {
+                    self.sys.wifi_on = prev_wifi.0;
+                    self.sys.bt_on = prev_bt;
+                }
+            } else {
+                self.sys.wifi_on = prev_wifi.0;
+                self.sys.bt_on = prev_bt;
+            }
+            self.sys.wifi_connected = prev_wifi.1;
+            self.sys.wifi_ssid = prev_wifi.2;
+        } else {
+            self.sys.wifi_on = prev_wifi.0;
+            self.sys.bt_on = prev_bt;
+            self.sys.wifi_connected = prev_wifi.1;
+            self.sys.wifi_ssid = prev_wifi.2;
+        }
+        if self.drag.is_none() {
+            self.items = apps::collect_dock_items(&self.pinned);
+        }
+
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw);
+        if self.scales.len() != self.items.len() {
+            self.scales.resize(self.items.len(), 1.0);
+            self.target_scales.resize(self.items.len(), 1.0);
+        }
+
+        // Check auto-hide cursor state cleanly
+        self.check_auto_hide();
+
+        // Only redraw if currently visible (skip drawing while fully hidden!)
+        if self.dock_shown || !self.is_fully_hidden() {
+            self.redraw_dock();
+        }
+        if self.power_open {
+            self.redraw_power(None);
+        }
+        if self.control_open {
+            self.redraw_control(None);
+        }
+        if self.winlist_open {
+            if let Some(item) = self.items.iter().find(|it| it.key == self.winlist_app_key).cloned() {
+                let fresh = apps::collect_window_entries(&item);
+                if fresh.is_empty() {
+                    self.close_winlist();
+                } else {
+                    let old_len = self.winlist_entries.len();
+                    self.winlist_entries = fresh;
+                    if old_len != self.winlist_entries.len() {
+                        if let Some(idx) = self.items.iter().position(|it| it.key == self.winlist_app_key) {
+                            self.reposition_and_redraw_winlist(idx);
+                        }
+                    } else {
+                        self.redraw_winlist(None);
+                    }
+                }
+            } else {
+                self.close_winlist();
+            }
+        }
+    }
+
+    unsafe fn handle_display_change(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_winlist();
+        self.screen_rect = primary_monitor_rect();
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw);
+        self.last_dock_rect = (0, 0, 0, 0);
+        if !self.is_fully_hidden() {
+            self.redraw_dock();
+            self.sync_dock_window(true);
+        }
+    }
+
+    unsafe fn update_hover_targets(&mut self) {
+        let slot_stride = render::SLOT_W + render::SLOT_GAP;
+        for (i, t) in self.target_scales.iter_mut().enumerate() {
+            if self.cursor_inside {
+                let cx = self.metrics.app_center_x(i);
+                let dist_slots = (self.cursor_x - cx) / slot_stride;
+                // Only magnify when cursor is over the apps strip
+                let apps_end = self.metrics.apps_start_x
+                    + (self.items.len() as f32) * slot_stride
+                    - render::SLOT_GAP;
+                if self.cursor_x >= self.metrics.apps_start_x - 10.0
+                    && self.cursor_x <= apps_end + 10.0
+                {
+                    *t = magnify_scale(dist_slots);
+                } else {
+                    *t = 1.0;
+                }
+            } else {
+                *t = 1.0;
+            }
+        }
+        self.start_anim();
+    }
+
+    unsafe fn start_anim(&mut self) {
+        if !self.animating {
+            self.animating = true;
+            self.last_anim = Instant::now();
+            SetTimer(self.dock_hwnd, TIMER_ANIM, 16, None);
+        }
+    }
+
+    unsafe fn step_anim(&mut self) {
+        let dt = self.last_anim.elapsed().as_secs_f32().clamp(0.004, 0.05);
+        self.last_anim = Instant::now();
+        let k = 1.0 - (-18.0 * dt).exp();
+
+        let mut settled = true;
+        let mut scales_changed = false;
+        for (s, &t) in self.scales.iter_mut().zip(self.target_scales.iter()) {
+            let diff = t - *s;
+            if diff.abs() > 0.003 {
+                *s += diff * k;
+                settled = false;
+                scales_changed = true;
+            } else if (*s - t).abs() > f32::EPSILON {
+                *s = t;
+                scales_changed = true;
+            }
+        }
+
+        let mut slide_changed = false;
+        let sdiff = self.dock_slide_target - self.dock_slide;
+        if sdiff.abs() > 0.004 {
+            let speed = if sdiff < 0.0 { 19.0 } else { 14.0 };
+            self.dock_slide += sdiff * (1.0 - (-speed * dt).exp());
+            settled = false;
+            slide_changed = true;
+        } else if (self.dock_slide - self.dock_slide_target).abs() > f32::EPSILON {
+            self.dock_slide = self.dock_slide_target;
+            slide_changed = true;
+        }
+
+        if self.is_fully_hidden() {
+            self.sync_dock_window(false);
+        } else if !self.dock_shown
+            || scales_changed
+            || self.dock_dib.dc.is_null()
+            || self.dock_dib.w != self.metrics.canvas_w
+            || self.dock_dib.h != self.metrics.canvas_h
+        {
+            self.redraw_dock();
+        } else if slide_changed {
+            // Pure slide glide: move existing layered surface on GPU compositor with zero pixel redraw!
+            self.sync_dock_window(false);
+        }
+
+        if settled {
+            self.animating = false;
+            KillTimer(self.dock_hwnd, TIMER_ANIM);
+        }
+    }
+
+    // ------------------------------------------------------------ Quick App Search Launcher
+
+    unsafe fn toggle_launcher(&mut self) {
+        if self.launcher_open {
+            self.close_launcher();
+        } else if self.last_launcher_close.elapsed().as_millis() > 220 {
+            self.open_launcher();
+        }
+    }
+
+    unsafe fn open_launcher(&mut self) {
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_winlist();
+        if self.search_index.is_empty() {
+            self.search_index = apps::build_search_index();
+        }
+        self.launcher_open = true;
+        self.search_query.clear();
+        self.search_selected = 0;
+        self.launcher_hover = LauncherHit::None;
+        self.tracking_launcher_mouse = false;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        let (dx, dy) = self.dock_origin();
+        let lx = (dx + self.metrics.pill_x).clamp(
+            self.screen_rect.left + 8,
+            self.screen_rect.right - LAUNCHER_W - 8,
+        );
+        let ly = (dy + self.metrics.pill_y - LAUNCHER_H - 2).max(self.screen_rect.top + 8);
+
+        SetWindowPos(
+            self.launcher_hwnd,
+            HWND_TOPMOST,
+            lx,
+            ly,
+            LAUNCHER_W,
+            LAUNCHER_H,
+            SWP_NOACTIVATE,
+        );
+        self.redraw_launcher(Some((lx, ly)));
+        ShowWindow(self.launcher_hwnd, SW_SHOW);
+        SetForegroundWindow(self.launcher_hwnd);
+        self.redraw_dock();
+    }
+
+    unsafe fn close_launcher(&mut self) {
+        if !self.launcher_open {
+            return;
+        }
+        self.launcher_open = false;
+        self.tracking_launcher_mouse = false;
+        self.launcher_hover = LauncherHit::None;
+        self.last_launcher_close = Instant::now();
+        ShowWindow(self.launcher_hwnd, SW_HIDE);
+        self.redraw_dock();
+    }
+
+    // ------------------------------------------------------------ Hidden Tray Icons Popup (`^`)
+
+    unsafe fn toggle_tray(&mut self) {
+        if self.tray_open {
+            self.close_tray();
+        } else if self.last_tray_close.elapsed().as_millis() > 220 {
+            self.open_tray();
+        }
+    }
+
+    unsafe fn open_tray(&mut self) {
+        self.close_launcher();
+        self.close_power();
+        self.close_control();
+        self.close_winlist();
+        self.tray_entries = apps::collect_tray_entries();
+        self.tray_hover = None;
+        self.tracking_tray_mouse = false;
+        self.tray_open = true;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        let (tw, th) = tray_popup_size(self.tray_entries.len());
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx + (self.metrics.tray_rect[0] + self.metrics.tray_rect[2] * 0.5) as i32;
+        let tx = (anchor_cx - tw / 2).clamp(
+            self.screen_rect.left + 8,
+            self.screen_rect.right - tw - 8,
+        );
+        let ty = (dy + self.metrics.pill_y - th + 4).max(self.screen_rect.top + 8);
+
+        SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
+        self.redraw_tray(Some((tx, ty)));
+        ShowWindow(self.tray_hwnd, SW_SHOW);
+        SetForegroundWindow(self.tray_hwnd);
+        self.redraw_dock();
+    }
+
+    unsafe fn close_tray(&mut self) {
+        if !self.tray_open {
+            return;
+        }
+        self.tray_open = false;
+        self.tracking_tray_mouse = false;
+        self.tray_hover = None;
+        self.last_tray_close = Instant::now();
+        ShowWindow(self.tray_hwnd, SW_HIDE);
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_tray(&mut self, pos: Option<(i32, i32)>) {
+        let (tw, th) = tray_popup_size(self.tray_entries.len());
+        self.tray_dib.ensure(tw, th);
+        if self.tray_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.tray_dib.bits, (tw * th * 4) as usize);
+        render_tray_popup(
+            out,
+            tw,
+            th,
+            &self.tray_entries,
+            self.tray_hover,
+            &mut self.icons,
+            &self.text,
+        );
+        push_dib(self.tray_hwnd, &self.tray_dib, pos);
+    }
+
+    // ------------------------------------------------------------ Liquid-Glass Battery & Power Popup
+
+    unsafe fn toggle_power(&mut self) {
+        if self.power_open {
+            self.close_power();
+        } else if self.last_power_close.elapsed().as_millis() > 220 {
+            self.open_power();
+        }
+    }
+
+    unsafe fn open_power(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_control();
+        self.close_winlist();
+        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
+        let prev_bt = self.sys.bt_on;
+        self.sys = self.telemetry.read();
+        self.sys.wifi_on = prev_wifi.0;
+        self.sys.wifi_connected = prev_wifi.1;
+        self.sys.wifi_ssid = prev_wifi.2;
+        self.sys.bt_on = prev_bt;
+        self.power_hover = PowerHit::None;
+        self.power_confirm = None;
+        self.tracking_power_mouse = false;
+        self.power_open = true;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx + (self.metrics.bat_rect[0] + self.metrics.bat_rect[2] * 0.5) as i32;
+        let px = (anchor_cx - POWER_W / 2).clamp(
+            self.screen_rect.left + 8,
+            self.screen_rect.right - POWER_W - 8,
+        );
+        let py = (dy + self.metrics.pill_y - POWER_H + 4).max(self.screen_rect.top + 8);
+
+        SetWindowPos(
+            self.power_hwnd,
+            HWND_TOPMOST,
+            px,
+            py,
+            POWER_W,
+            POWER_H,
+            SWP_NOACTIVATE,
+        );
+        self.redraw_power(Some((px, py)));
+        ShowWindow(self.power_hwnd, SW_SHOW);
+        SetForegroundWindow(self.power_hwnd);
+        self.redraw_dock();
+    }
+
+    unsafe fn close_power(&mut self) {
+        if !self.power_open {
+            return;
+        }
+        self.power_open = false;
+        self.power_confirm = None;
+        self.power_hover = PowerHit::None;
+        if self.brightness_dragging {
+            self.brightness_dragging = false;
+            ReleaseCapture();
+        }
+        self.tracking_power_mouse = false;
+        self.last_power_close = Instant::now();
+        ShowWindow(self.power_hwnd, SW_HIDE);
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_power(&mut self, pos: Option<(i32, i32)>) {
+        self.power_dib.ensure(POWER_W, POWER_H);
+        if self.power_dib.bits.is_null() {
+            return;
+        }
+        let out =
+            std::slice::from_raw_parts_mut(self.power_dib.bits, (POWER_W * POWER_H * 4) as usize);
+        render_power_popup(
+            out,
+            &self.sys,
+            self.power_hover,
+            self.power_confirm,
+            &self.text,
+        );
+        push_dib(self.power_hwnd, &self.power_dib, pos);
+    }
+
+    // ------------------------------------------------------------ Liquid-Glass Quick Control Center Popup
+
+    unsafe fn toggle_control(&mut self) {
+        if self.control_open {
+            self.close_control();
+        } else if self.last_control_close.elapsed().as_millis() > 220 {
+            self.open_control();
+        }
+    }
+
+    unsafe fn refresh_control_wireless(&mut self, trigger_scan: bool) {
+        if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
+            self.sys.wifi_on = w_on;
+            self.sys.bt_on = b_on;
+        } else {
+            self.sys.bt_on = sysinfo::read_bluetooth_state();
+        }
+        let (wc, ssid) = sysinfo::read_wifi_state();
+        self.sys.wifi_connected = wc;
+        self.sys.wifi_ssid = ssid;
+        if wc {
+            self.sys.wifi_on = true;
+        }
+        match self.control_page {
+            ControlPage::Wifi => {
+                if self.sys.wifi_on {
+                    let fresh = sysinfo::list_wifi_networks(trigger_scan);
+                    if self.wifi_networks.is_empty() || trigger_scan {
+                        self.wifi_networks = fresh;
+                    } else {
+                        // Preserve Wi-Fi row order while open so fluctuating signal bars never jump rows under your cursor!
+                        for existing in &mut self.wifi_networks {
+                            if let Some(f) = fresh.iter().find(|n| n.ssid == existing.ssid) {
+                                existing.connected = f.connected;
+                                existing.signal_pct = f.signal_pct;
+                                existing.has_profile = f.has_profile;
+                                existing.secured = f.secured;
+                                if !f.profile_name.is_empty() {
+                                    existing.profile_name = f.profile_name.clone();
+                                } else if !f.has_profile {
+                                    existing.profile_name.clear();
+                                }
+                            }
+                        }
+                        self.wifi_networks
+                            .retain(|n| fresh.iter().any(|f| f.ssid == n.ssid));
+                        for f in fresh {
+                            if !self.wifi_networks.iter().any(|n| n.ssid == f.ssid) {
+                                self.wifi_networks.push(f);
+                            }
+                        }
+                    }
+                    let max_sc = self.wifi_networks.len().saturating_sub(CTRL_SUB_MAX_ROWS);
+                    self.control_sub_scroll = self.control_sub_scroll.min(max_sc);
+                } else {
+                    self.wifi_networks.clear();
+                    self.control_sub_scroll = 0;
+                }
+            }
+            ControlPage::Bluetooth => {
+                if self.sys.bt_on {
+                    let fresh = sysinfo::list_bluetooth_devices();
+                    if self.bt_devices.is_empty() || trigger_scan {
+                        self.bt_devices = fresh;
+                    } else {
+                        // Preserve row order while the Bluetooth popup is open so devices NEVER jump under your cursor!
+                        for existing in &mut self.bt_devices {
+                            if let Some(f) = fresh.iter().find(|d| d.address == existing.address) {
+                                existing.connected = f.connected;
+                                existing.name = f.name.clone();
+                            }
+                        }
+                        self.bt_devices
+                            .retain(|d| fresh.iter().any(|f| f.address == d.address));
+                        for f in fresh {
+                            if !self.bt_devices.iter().any(|d| d.address == f.address) {
+                                self.bt_devices.push(f);
+                            }
+                        }
+                    }
+                    let max_sc = self.bt_devices.len().saturating_sub(CTRL_SUB_MAX_ROWS);
+                    self.control_sub_scroll = self.control_sub_scroll.min(max_sc);
+                } else {
+                    self.bt_devices.clear();
+                    self.control_sub_scroll = 0;
+                }
+            }
+            ControlPage::Main | ControlPage::SpeedTest => {}
+        }
+    }
+
+    fn control_sub_radio_on(&self) -> bool {
+        match self.control_page {
+            ControlPage::Wifi => self.sys.wifi_on,
+            ControlPage::Bluetooth => self.sys.bt_on,
+            ControlPage::Main | ControlPage::SpeedTest => true,
+        }
+    }
+
+    fn control_sub_item_count(&self) -> usize {
+        match self.control_page {
+            ControlPage::Wifi => self.wifi_networks.len(),
+            ControlPage::Bluetooth => self.bt_devices.len(),
+            ControlPage::Main | ControlPage::SpeedTest => 0,
+        }
+    }
+
+    unsafe fn open_control(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_winlist();
+        self.sys = self.telemetry.read();
+        self.control_page = ControlPage::Main;
+        self.control_hover = ControlHit::None;
+        self.control_expanded = false;
+        self.control_sub_scroll = 0;
+        self.control_status.clear();
+        self.wifi_pw_ssid = None;
+        self.wifi_pw_text.clear();
+        self.volume_dragging = false;
+        self.tracking_control_mouse = false;
+        self.control_open = true;
+        self.refresh_control_wireless(false);
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        self.reposition_and_redraw_control();
+        ShowWindow(self.control_hwnd, SW_SHOW);
+        SetForegroundWindow(self.control_hwnd);
+        self.redraw_dock();
+    }
+
+    unsafe fn reposition_and_redraw_control(&mut self) {
+        let (cw, ch) = control_popup_size(self.control_page, self.control_expanded);
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx + (self.metrics.vol_rect[0] + self.metrics.vol_rect[2] * 0.5) as i32;
+        let cx = (anchor_cx - cw / 2).clamp(
+            self.screen_rect.left + 8,
+            self.screen_rect.right - cw - 8,
+        );
+        let cy = (dy + self.metrics.pill_y - ch + 4).max(self.screen_rect.top + 8);
+        SetWindowPos(self.control_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
+        self.redraw_control(Some((cx, cy)));
+    }
+
+    unsafe fn close_control(&mut self) {
+        if !self.control_open {
+            return;
+        }
+        self.stop_speed_test();
+        self.control_open = false;
+        self.control_page = ControlPage::Main;
+        self.control_expanded = false;
+        self.control_hover = ControlHit::None;
+        self.control_sub_scroll = 0;
+        self.control_status.clear();
+        self.wifi_pw_ssid = None;
+        self.wifi_pw_text.clear();
+        if self.volume_dragging {
+            self.volume_dragging = false;
+            ReleaseCapture();
+        }
+        self.tracking_control_mouse = false;
+        self.last_control_close = Instant::now();
+        ShowWindow(self.control_hwnd, SW_HIDE);
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_control(&mut self, pos: Option<(i32, i32)>) {
+        let (cw, ch) = control_popup_size(self.control_page, self.control_expanded);
+        self.control_dib.ensure(cw, ch);
+        if self.control_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.control_dib.bits, (cw * ch * 4) as usize);
+        render_control_popup(
+            out,
+            &self.sys,
+            self.control_page,
+            self.control_hover,
+            self.control_expanded,
+            &self.wifi_networks,
+            &self.bt_devices,
+            self.control_sub_scroll,
+            &self.control_status,
+            self.wifi_pw_ssid.as_deref(),
+            self.wifi_pw_text.chars().count(),
+            &self.speed_snapshot,
+            &self.text,
+        );
+        push_dib(self.control_hwnd, &self.control_dib, pos);
+    }
+
+    fn stop_speed_test(&mut self) {
+        self.speed_gen = self.speed_gen.wrapping_add(1).max(1);
+        if let Some(h) = self.speed_handle.take() {
+            h.stop();
+        }
+    }
+
+    unsafe fn start_or_restart_speed_test(&mut self) {
+        self.stop_speed_test();
+        let gen = self.speed_gen;
+        let handle = speedtest::start_speed_test(self.control_hwnd, WM_SPEED_UPDATE, gen);
+        self.speed_snapshot = handle.snapshot();
+        self.speed_handle = Some(handle);
+        self.redraw_control(None);
+    }
+
+    unsafe fn open_speed_test(&mut self) {
+        self.speed_return_page = if self.control_page == ControlPage::Wifi {
+            ControlPage::Wifi
+        } else {
+            ControlPage::Main
+        };
+        self.control_page = ControlPage::SpeedTest;
+        self.control_hover = ControlHit::None;
+        self.wifi_pw_ssid = None;
+        self.wifi_pw_text.clear();
+        self.stop_speed_test();
+        let gen = self.speed_gen;
+        let handle = speedtest::start_speed_test(self.control_hwnd, WM_SPEED_UPDATE, gen);
+        self.speed_snapshot = handle.snapshot();
+        self.speed_handle = Some(handle);
+        self.reposition_and_redraw_control();
+    }
+
+    unsafe fn spawn_radio_toggle(&mut self, kind: i32, target_on: bool) {
+        if kind == 1 {
+            self.sys.wifi_on = target_on;
+            if !target_on {
+                self.sys.wifi_connected = false;
+                self.sys.wifi_ssid.clear();
+                self.wifi_networks.clear();
+                self.wifi_pw_ssid = None;
+                self.wifi_pw_text.clear();
+            }
+            self.control_status = if target_on {
+                "Turning Wi-Fi on...".to_string()
+            } else {
+                "Turning Wi-Fi off...".to_string()
+            };
+        } else {
+            self.sys.bt_on = target_on;
+            if !target_on {
+                self.bt_devices.clear();
+            }
+            self.control_status = if target_on {
+                "Turning Bluetooth on...".to_string()
+            } else {
+                "Turning Bluetooth off...".to_string()
+            };
+        }
+        self.redraw_control(None);
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new().name("lucent-radio".into()).spawn(move || {
+            let _ = sysinfo::set_radio_state(kind, target_on);
+            std::thread::sleep(std::time::Duration::from_millis(if kind == 3 { 550 } else { 400 }));
+            PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, 0, 0);
+        });
+    }
+
+    unsafe fn start_wifi_connect(
+        &mut self,
+        ssid: String,
+        profile_name: String,
+        password: Option<String>,
+        secured: bool,
+    ) {
+        if self.wifi_op_busy {
+            return;
+        }
+        self.wifi_op_busy = true;
+        self.wifi_op_gen = (self.wifi_op_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
+        let token = CTRL_OP_WIFI_MASK | self.wifi_op_gen;
+        self.control_status = format!("Connecting to {ssid}...");
+        self.redraw_control(None);
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new().name("lucent-wifi".into()).spawn(move || {
+            let initiated = sysinfo::connect_wifi_network(&ssid, &profile_name, password.as_deref(), secured);
+            let mut connected = false;
+            if initiated {
+                // Poll up to ~3.2s so WPA2/DHCP handshakes show Connected cleanly without premature clear
+                for _ in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    let (wc, cur_ssid) = sysinfo::read_wifi_state();
+                    if wc && cur_ssid.eq_ignore_ascii_case(&ssid) {
+                        connected = true;
+                        break;
+                    }
+                }
+            }
+            PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, token, if connected { 1 } else { 0 });
+        });
+    }
+
+    unsafe fn start_wifi_disconnect(&mut self, ssid: String) {
+        if self.wifi_op_busy {
+            return;
+        }
+        self.wifi_op_busy = true;
+        self.wifi_op_gen = (self.wifi_op_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
+        let token = CTRL_OP_WIFI_MASK | self.wifi_op_gen;
+        self.control_status = format!("Disconnecting {ssid}...");
+        self.redraw_control(None);
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new().name("lucent-wifi".into()).spawn(move || {
+            let _ = sysinfo::disconnect_wifi();
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, token, 1);
+        });
+    }
+
+    unsafe fn start_wifi_forget(&mut self, ssid: String, profile_name: String) {
+        if self.wifi_op_busy {
+            return;
+        }
+        let prof = if !profile_name.is_empty() { profile_name } else { ssid.clone() };
+        self.wifi_op_busy = true;
+        self.wifi_op_gen = (self.wifi_op_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
+        let token = CTRL_OP_WIFI_MASK | self.wifi_op_gen;
+        self.control_status = format!("Forgetting {ssid}...");
+        self.redraw_control(None);
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new().name("lucent-wifi".into()).spawn(move || {
+            let _ = sysinfo::forget_wifi_profile(&prof);
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, token, 1);
+        });
+    }
+
+    unsafe fn submit_wifi_password(&mut self) {
+        let Some(ssid) = self.wifi_pw_ssid.take() else {
+            return;
+        };
+        let pw = std::mem::take(&mut self.wifi_pw_text);
+        if pw.is_empty() {
+            self.redraw_control(None);
+            return;
+        }
+        self.start_wifi_connect(ssid, String::new(), Some(pw), true);
+    }
+
+    // ------------------------------------------------------------ Liquid-Glass Multi-Window Picker Popup
+
+    unsafe fn open_winlist(&mut self, app_idx: usize, by_hover: bool) {
+        let Some(item) = self.items.get(app_idx).cloned() else {
+            return;
+        };
+        let entries = apps::collect_window_entries(&item);
+        if entries.len() < 2 {
+            return;
+        }
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.cancel_winlist_hover();
+
+        self.winlist_app_key = item.key;
+        self.winlist_app_label = item.label;
+        self.winlist_launch_path = item.launch_path;
+        self.winlist_entries = entries;
+        self.winlist_hover = WinListHit::None;
+        self.tracking_winlist_mouse = false;
+        self.winlist_open = true;
+        self.winlist_by_hover = by_hover;
+        self.winlist_last_hover = Instant::now();
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        self.reposition_and_redraw_winlist(app_idx);
+        if by_hover {
+            ShowWindow(self.winlist_hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(self.winlist_hwnd, SW_SHOW);
+            SetForegroundWindow(self.winlist_hwnd);
+        }
+        self.redraw_dock();
+    }
+
+    unsafe fn reposition_and_redraw_winlist(&mut self, app_idx: usize) {
+        let (ww, wh) = winlist_popup_size(self.winlist_entries.len());
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx + self.metrics.app_center_x(app_idx).round() as i32;
+        let wx = (anchor_cx - ww / 2).clamp(
+            self.screen_rect.left + 8,
+            self.screen_rect.right - ww - 8,
+        );
+        let wy = (dy + self.metrics.pill_y - wh + 2).max(self.screen_rect.top + 8);
+        self.winlist_rect = (wx, wy, ww, wh);
+        SetWindowPos(self.winlist_hwnd, HWND_TOPMOST, wx, wy, ww, wh, SWP_NOACTIVATE);
+        self.redraw_winlist(Some((wx, wy)));
+    }
+
+    unsafe fn close_winlist(&mut self) {
+        self.stop_speed_test();
+        self.close_preview();
+        if !self.winlist_open {
+            return;
+        }
+        self.winlist_open = false;
+        self.winlist_by_hover = false;
+        self.winlist_hover = WinListHit::None;
+        self.tracking_winlist_mouse = false;
+        self.last_winlist_close = Instant::now();
+        ShowWindow(self.winlist_hwnd, SW_HIDE);
+        self.redraw_dock();
+    }
+
+    // ------------------------------------------------------------ Live GPU DWM Window Preview Card
+
+    unsafe fn cancel_preview_hover(&mut self) {
+        if self.preview_pending_row.take().is_some() {
+            KillTimer(self.dock_hwnd, TIMER_PREVIEW_HOVER);
+        }
+    }
+
+    unsafe fn cancel_single_preview_hover(&mut self) {
+        if self.single_preview_pending_idx.take().is_some() {
+            KillTimer(self.dock_hwnd, TIMER_SINGLE_PREVIEW);
+        }
+    }
+
+    unsafe fn show_preview_hwnd(&mut self, target_hwnd: HWND, from_dock: bool, anchor_dock_idx: Option<usize>) {
+        if target_hwnd.is_null() || self.preview_hwnd.is_null() {
+            self.stop_speed_test();
+        self.close_preview();
+            return;
+        }
+        if self.preview_open
+            && self.preview_target_hwnd == target_hwnd
+            && self.preview_from_dock == from_dock
+        {
+            return;
+        }
+
+        // Unregister any previous DWM thumbnail cleanly before registering the new window
+        if self.preview_thumb != 0 {
+            let _ = DwmUnregisterThumbnail(self.preview_thumb);
+            self.preview_thumb = 0;
+        }
+
+        let mut hthumb: isize = 0;
+        if DwmRegisterThumbnail(self.preview_hwnd, target_hwnd, &mut hthumb) != 0 || hthumb == 0 {
+            self.stop_speed_test();
+        self.close_preview();
+            return;
+        }
+
+        let mut src_sz = SIZE { cx: 16, cy: 9 };
+        let _ = DwmQueryThumbnailSourceSize(hthumb, &mut src_sz);
+        let sw = src_sz.cx.max(1) as f32;
+        let sh = src_sz.cy.max(1) as f32;
+
+        // Fit live preview cleanly inside 340x210 while preserving exact window aspect ratio
+        let max_w = 340.0f32;
+        let max_h = 210.0f32;
+        let scale = (max_w / sw).min(max_h / sh).min(1.0);
+        let thumb_w = (sw * scale).round().clamp(180.0, max_w) as i32;
+        let thumb_h = (sh * scale).round().clamp(90.0, max_h) as i32;
+        let pad = 6;
+        let hdr_h = if from_dock { PREVIEW_HEADER_H } else { 0 };
+        let pw = thumb_w + pad * 2;
+        let ph = hdr_h + thumb_h + pad * 2;
+
+        let (px, py) = if let Some(idx) = anchor_dock_idx {
+            // Single-window dock icon preview: centered cleanly right above the magnified dock icon!
+            let (dx, dy) = self.dock_origin();
+            let anchor_cx = dx + self.metrics.app_center_x(idx).round() as i32;
+            let x = (anchor_cx - pw / 2).clamp(
+                self.screen_rect.left + 8,
+                (self.screen_rect.right - pw - 8).max(self.screen_rect.left + 8),
+            );
+            let y = (dy + self.metrics.pill_y - ph - 10).max(self.screen_rect.top + 8);
+            (x, y)
+        } else {
+            // Multi-window picker row preview: beside the Window Picker (right side, or flip left)
+            let (wx, wy, ww, wh) = self.winlist_rect;
+            let right_x = wx + ww - 4;
+            let x = if right_x + pw <= self.screen_rect.right - 8 {
+                right_x
+            } else {
+                (wx - pw + 4).max(self.screen_rect.left + 8)
+            };
+            let y = (wy + wh - ph - 8).clamp(
+                self.screen_rect.top + 8,
+                (self.screen_rect.bottom - ph - 8).max(self.screen_rect.top + 8),
+            );
+            (x, y)
+        };
+
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+            rcDestination: RECT {
+                left: pad,
+                top: hdr_h + pad,
+                right: pad + thumb_w,
+                bottom: hdr_h + pad + thumb_h,
+            },
+            rcSource: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            opacity: 255,
+            fVisible: 1,
+            fSourceClientAreaOnly: 0,
+        };
+        if DwmUpdateThumbnailProperties(hthumb, &props) != 0 {
+            let _ = DwmUnregisterThumbnail(hthumb);
+            self.stop_speed_test();
+        self.close_preview();
+            return;
+        }
+
+        let was_dock_prev = self.preview_from_dock;
+        self.preview_thumb = hthumb;
+        self.preview_target_hwnd = target_hwnd;
+        self.preview_open = true;
+        self.preview_from_dock = from_dock;
+        self.preview_rect = (px, py, pw, ph);
+        self.preview_last_hover = Instant::now();
+        self.preview_close_hover = false;
+        self.tracking_preview_mouse = false;
+
+        if from_dock {
+            self.rebuild_preview_header();
+        }
+
+        SetWindowPos(self.preview_hwnd, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE);
+        ShowWindow(self.preview_hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(self.preview_hwnd, null(), 0);
+        if from_dock != was_dock_prev {
+            self.redraw_dock();
+        }
+    }
+
+    unsafe fn rebuild_preview_header(&mut self) {
+        if !self.preview_from_dock {
+            return;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        let cw = if GetClientRect(self.preview_hwnd, &mut rc) != 0 && (rc.right - rc.left) > 20 {
+            rc.right - rc.left
+        } else {
+            self.preview_rect.2.max(180)
+        };
+        self.preview_hdr_dib.ensure(cw, PREVIEW_HEADER_H);
+        if self.preview_hdr_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(
+            self.preview_hdr_dib.bits,
+            (cw * PREVIEW_HEADER_H * 4) as usize,
+        );
+        render_preview_header(
+            out,
+            cw,
+            PREVIEW_HEADER_H,
+            &self.preview_title,
+            &self.preview_app_key,
+            &self.preview_launch_path,
+            self.preview_target_hwnd,
+            self.preview_close_hover,
+            &mut self.icons,
+            &self.text,
+        );
+    }
+
+    unsafe fn show_preview_for_row(&mut self, row_idx: usize) {
+        if let Some(entry) = self.winlist_entries.get(row_idx).cloned() {
+            self.show_preview_hwnd(entry.hwnd, false, None);
+        } else {
+            self.stop_speed_test();
+        self.close_preview();
+        }
+    }
+
+    unsafe fn show_preview_for_dock_app(&mut self, app_idx: usize) {
+        let item = self.items.get(app_idx).filter(|it| it.hwnds.len() == 1).cloned();
+        if let Some(it) = item {
+            let h = it.hwnds[0];
+            let raw_t = apps::get_window_title(h);
+            self.preview_title = if raw_t.trim().is_empty() {
+                it.label.clone()
+            } else {
+                raw_t
+            };
+            self.preview_app_key = it.key;
+            self.preview_launch_path = it.launch_path;
+            self.show_preview_hwnd(h, true, Some(app_idx));
+        } else {
+            self.stop_speed_test();
+        self.close_preview();
+        }
+    }
+
+    unsafe fn close_preview(&mut self) {
+        self.cancel_preview_hover();
+        self.cancel_single_preview_hover();
+        if self.preview_thumb != 0 {
+            let _ = DwmUnregisterThumbnail(self.preview_thumb);
+            self.preview_thumb = 0;
+        }
+        self.preview_target_hwnd = null_mut();
+        self.preview_close_hover = false;
+        self.tracking_preview_mouse = false;
+        let was_from_dock = self.preview_from_dock;
+        self.preview_from_dock = false;
+        if self.preview_open {
+            self.preview_open = false;
+            if !self.preview_hwnd.is_null() {
+                ShowWindow(self.preview_hwnd, SW_HIDE);
+            }
+            if was_from_dock && self.dock_shown {
+                self.redraw_dock();
+            }
+        }
+    }
+
+    unsafe fn redraw_winlist(&mut self, pos: Option<(i32, i32)>) {
+        let (ww, wh) = winlist_popup_size(self.winlist_entries.len());
+        self.winlist_dib.ensure(ww, wh);
+        if self.winlist_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.winlist_dib.bits, (ww * wh * 4) as usize);
+        render_winlist_popup(
+            out,
+            ww,
+            wh,
+            &self.winlist_app_label,
+            &self.winlist_app_key,
+            &self.winlist_launch_path,
+            &self.winlist_entries,
+            self.winlist_hover,
+            &mut self.icons,
+            &self.text,
+        );
+        push_dib(self.winlist_hwnd, &self.winlist_dib, pos);
+    }
+
+    unsafe fn redraw_launcher(&mut self, pos: Option<(i32, i32)>) {
+        self.launcher_dib.ensure(LAUNCHER_W, LAUNCHER_H);
+        if self.launcher_dib.bits.is_null() {
+            return;
+        }
+        let results = apps::filter_search(&self.search_index, &self.search_query, LAUNCHER_MAX_ROWS);
+        if !results.is_empty() && self.search_selected >= results.len() {
+            self.search_selected = results.len() - 1;
+        }
+        let out = std::slice::from_raw_parts_mut(
+            self.launcher_dib.bits,
+            (LAUNCHER_W * LAUNCHER_H * 4) as usize,
+        );
+        render_launcher(
+            out,
+            &self.search_query,
+            &results,
+            self.search_selected,
+            self.launcher_hover,
+            &mut self.icons,
+            &self.text,
+        );
+        push_dib(self.launcher_hwnd, &self.launcher_dib, pos);
+    }
+
+    unsafe fn take_selected_search_result(&mut self, idx: usize) -> Option<String> {
+        let target = {
+            let results =
+                apps::filter_search(&self.search_index, &self.search_query, LAUNCHER_MAX_ROWS);
+            results.get(idx).map(|e| e.path.clone())
+        };
+        self.close_launcher();
+        target
+    }
+
+    unsafe fn build_dock_menu(&mut self, app_idx: Option<usize>) -> *mut c_void {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return null_mut();
+        }
+        let add = |id: usize, text: &str, checked: bool| {
+            let w = wide(text);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(menu, flags, id, w.as_ptr());
+        };
+
+        self.context_app_idx = app_idx;
+        if let Some(i) = app_idx {
+            if let Some(item) = self.items.get(i) {
+                add(CMD_APP_NEW, &format!("Open {}", item.label), false);
+                add(
+                    CMD_APP_PIN,
+                    if item.pinned {
+                        "Unpin from Dock"
+                    } else {
+                        "Pin to Dock"
+                    },
+                    false,
+                );
+                if !item.hwnds.is_empty() {
+                    add(CMD_APP_CLOSE, "Close Window", false);
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+        }
+
+        let mode = taskbar::current_mode();
+        add(
+            CMD_TB_HIDDEN,
+            "Windows Taskbar: Hidden",
+            mode == TaskbarMode::CompletelyHidden,
+        );
+        add(
+            CMD_TB_AUTOHIDE,
+            "Windows Taskbar: Auto-Hide",
+            mode == TaskbarMode::AutoHide,
+        );
+        add(
+            CMD_TB_NATIVE,
+            "Windows Taskbar: Visible",
+            mode == TaskbarMode::Native,
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(CMD_TOGGLE_AUTOHIDE_DOCK, "Auto-Hide Dock", self.auto_hide_dock);
+        add(
+            CMD_TOGGLE_WINKEY,
+            "Use Custom Quick Search (Win Key)",
+            winkey::is_winkey_enabled(),
+        );
+        add(
+            CMD_TOGGLE_AUTOSTART,
+            "Instant Auto-Start on Login",
+            autostart::is_enabled(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(CMD_RESTORE_TB_NOW, "Restore Windows Taskbar Now", false);
+        add(CMD_EXIT, "Exit Lucent Rust", false);
+        menu
+    }
+
+    unsafe fn handle_menu_cmd(&mut self, cmd: usize) -> MenuPostAction {
+        match cmd {
+            CMD_APP_NEW => {
+                if let Some(i) = self.context_app_idx {
+                    if let Some(item) = self.items.get(i) {
+                        return MenuPostAction::Launch(item.launch_path.clone());
+                    }
+                }
+            }
+            CMD_APP_PIN => {
+                if let Some(i) = self.context_app_idx {
+                    if let Some(item) = self.items.get(i).cloned() {
+                        if item.pinned {
+                            self.pinned.retain(|(_, p)| p.to_ascii_lowercase() != item.key);
+                        } else if !item.launch_path.is_empty() {
+                            self.pinned.push((item.label, item.launch_path));
+                        }
+                        apps::save_pinned(&self.pinned);
+                        self.refresh_data();
+                    }
+                }
+            }
+            CMD_APP_CLOSE => {
+                if let Some(i) = self.context_app_idx {
+                    if let Some(item) = self.items.get(i) {
+                        apps::close_item_windows(item);
+                    }
+                }
+            }
+            CMD_TB_HIDDEN => return MenuPostAction::SetTaskbar(TaskbarMode::CompletelyHidden),
+            CMD_TB_AUTOHIDE => return MenuPostAction::SetTaskbar(TaskbarMode::AutoHide),
+            CMD_TB_NATIVE | CMD_RESTORE_TB_NOW => {
+                return MenuPostAction::SetTaskbar(TaskbarMode::Native);
+            }
+            CMD_TOGGLE_AUTOHIDE_DOCK => {
+                self.auto_hide_dock = !self.auto_hide_dock;
+                apps::save_auto_hide_dock(self.auto_hide_dock);
+                self.last_dock_active = Instant::now();
+                if !self.auto_hide_dock {
+                    self.dock_slide_target = 0.0;
+                    self.start_anim();
+                }
+                self.redraw_dock();
+            }
+            CMD_TOGGLE_WINKEY => {
+                winkey::set_winkey_enabled(!winkey::is_winkey_enabled());
+            }
+            CMD_TOGGLE_AUTOSTART => return MenuPostAction::ToggleAutostart,
+            CMD_EXIT => return MenuPostAction::Exit(self.dock_hwnd),
+            _ => {}
+        }
+        MenuPostAction::None
+    }
+
+    unsafe fn cleanup(&mut self) {
+        KillTimer(self.dock_hwnd, TIMER_ANIM);
+        KillTimer(self.dock_hwnd, TIMER_POLL);
+        KillTimer(self.dock_hwnd, TIMER_PEEK);
+        KillTimer(self.dock_hwnd, TIMER_VOL_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_WINLIST_HOVER);
+        KillTimer(self.dock_hwnd, TIMER_PREVIEW_HOVER);
+        KillTimer(self.dock_hwnd, TIMER_SINGLE_PREVIEW);
+        KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
+        self.stop_speed_test();
+        self.close_preview();
+        self.animating = false;
+        self.vol_click_pending = false;
+        self.bat_click_pending = false;
+        self.term_click_pending = false;
+        self.winlist_pending_idx = None;
+        winkey::stop();
+        taskbar::restore_for_exit();
+        for h in [
+            self.launcher_hwnd,
+            self.tray_hwnd,
+            self.power_hwnd,
+            self.control_hwnd,
+            self.winlist_hwnd,
+            self.preview_hwnd,
+        ] {
+            if !h.is_null() {
+                DestroyWindow(h);
+            }
+        }
+        self.launcher_hwnd = null_mut();
+        self.tray_hwnd = null_mut();
+        self.power_hwnd = null_mut();
+        self.control_hwnd = null_mut();
+        self.winlist_hwnd = null_mut();
+        self.preview_hwnd = null_mut();
+        if !self.preview_brush.is_null() {
+            DeleteObject(self.preview_brush as _);
+            self.preview_brush = null_mut();
+        }
+        self.dock_dib.destroy();
+        self.launcher_dib.destroy();
+        self.tray_dib.destroy();
+        self.power_dib.destroy();
+        self.control_dib.destroy();
+        self.winlist_dib.destroy();
+        self.preview_hdr_dib.destroy();
+    }
+}
+
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+
+        WM_ERASEBKGND => return 1,
+
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                with_app(|app| {
+                    if !app.preview_brush.is_null() {
+                        FillRect(hdc, &rc, app.preview_brush);
+                    }
+                    if app.preview_from_dock {
+                        let cw = (rc.right - rc.left).max(1);
+                        if app.preview_hdr_dib.w != cw || app.preview_hdr_dib.dc.is_null() {
+                            app.rebuild_preview_header();
+                        }
+                        if !app.preview_hdr_dib.dc.is_null() {
+                            BitBlt(
+                                hdc,
+                                0,
+                                0,
+                                app.preview_hdr_dib.w,
+                                app.preview_hdr_dib.h,
+                                app.preview_hdr_dib.dc,
+                                0,
+                                0,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                });
+                EndPaint(hwnd, &ps);
+            }
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.preview_from_dock {
+                    return;
+                }
+                if !app.tracking_preview_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_preview_mouse = true;
+                }
+                app.preview_last_hover = Instant::now();
+                app.last_dock_active = Instant::now();
+                let mut rc: RECT = std::mem::zeroed();
+                let cw = if GetClientRect(hwnd, &mut rc) != 0 {
+                    rc.right - rc.left
+                } else {
+                    app.preview_rect.2
+                };
+                let over_x = preview_close_hit(x, y, cw);
+                if over_x != app.preview_close_hover {
+                    app.preview_close_hover = over_x;
+                    app.rebuild_preview_header();
+                    let hdr_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: cw,
+                        bottom: PREVIEW_HEADER_H,
+                    };
+                    InvalidateRect(hwnd, &hdr_rc, 0);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_preview_mouse = false;
+                if app.preview_close_hover {
+                    app.preview_close_hover = false;
+                    app.rebuild_preview_header();
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive = with_app_ref(|app| app.preview_from_dock).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            enum PreviewClick {
+                None,
+                Close(HWND),
+                Focus(HWND, String),
+            }
+            let act = with_app(|app| {
+                if !app.preview_from_dock || app.preview_target_hwnd.is_null() {
+                    return PreviewClick::None;
+                }
+                let mut rc: RECT = std::mem::zeroed();
+                let cw = if GetClientRect(hwnd, &mut rc) != 0 {
+                    rc.right - rc.left
+                } else {
+                    app.preview_rect.2
+                };
+                let target = app.preview_target_hwnd;
+                let lp = app.preview_launch_path.clone();
+                if preview_close_hit(x, y, cw) {
+                    app.close_preview();
+                    PreviewClick::Close(target)
+                } else {
+                    app.close_preview();
+                    PreviewClick::Focus(target, lp)
+                }
+            })
+            .unwrap_or(PreviewClick::None);
+
+            match act {
+                PreviewClick::Close(h) => apps::close_specific_window(h),
+                PreviewClick::Focus(h, lp) => apps::activate_specific_window(h, &lp),
+                PreviewClick::None => {}
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn winlist_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => {
+            // Keep hover-opened picker non-activating until clicked so it never steals typing focus
+            let by_hover = with_app_ref(|app| app.winlist_by_hover).unwrap_or(false);
+            if by_hover {
+                return MA_NOACTIVATE as LRESULT;
+            }
+        }
+
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| {
+                    if !app.winlist_by_hover {
+                        app.close_winlist();
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| app.close_winlist());
+            }
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.tracking_winlist_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_winlist_mouse = true;
+                }
+                app.winlist_last_hover = Instant::now();
+                app.last_dock_active = Instant::now();
+                let h = winlist_popup_hit_test(x, y, app.winlist_entries.len());
+                if h != app.winlist_hover {
+                    app.winlist_hover = h;
+                    app.redraw_winlist(None);
+                    // Trigger live GPU window preview after 750ms hover (or switch instantly once already open!)
+                    match h {
+                        WinListHit::Row(idx) | WinListHit::CloseRow(idx) => {
+                            if app.preview_open {
+                                app.cancel_preview_hover();
+                                app.show_preview_for_row(idx);
+                            } else {
+                                app.preview_pending_row = Some(idx);
+                                SetTimer(app.dock_hwnd, TIMER_PREVIEW_HOVER, 750, None);
+                            }
+                        }
+                        _ => {
+                            app.close_preview();
+                        }
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_winlist_mouse = false;
+                app.close_preview();
+                if app.winlist_hover != WinListHit::None {
+                    app.winlist_hover = WinListHit::None;
+                    if app.winlist_open {
+                        app.redraw_winlist(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.winlist_hover != WinListHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            enum WinListAction {
+                None,
+                Focus(HWND, String),
+                CloseOne(HWND),
+                NewWin(String),
+                CloseAll(Vec<HWND>),
+            }
+            let act = with_app(|app| {
+                match winlist_popup_hit_test(x, y, app.winlist_entries.len()) {
+                    WinListHit::Row(idx) => {
+                        if let Some(w) = app.winlist_entries.get(idx).cloned() {
+                            let lp = app.winlist_launch_path.clone();
+                            app.close_winlist();
+                            WinListAction::Focus(w.hwnd, lp)
+                        } else {
+                            WinListAction::None
+                        }
+                    }
+                    WinListHit::CloseRow(idx) => {
+                        app.close_preview();
+                        if let Some(w) = app.winlist_entries.get(idx).cloned() {
+                            app.winlist_entries.remove(idx);
+                            if app.winlist_entries.is_empty() {
+                                app.close_winlist();
+                            } else if let Some(app_i) =
+                                app.items.iter().position(|it| it.key == app.winlist_app_key)
+                            {
+                                app.winlist_hover = WinListHit::None;
+                                app.reposition_and_redraw_winlist(app_i);
+                            } else {
+                                app.redraw_winlist(None);
+                            }
+                            WinListAction::CloseOne(w.hwnd)
+                        } else {
+                            WinListAction::None
+                        }
+                    }
+                    WinListHit::NewWindow => {
+                        let lp = app.winlist_launch_path.clone();
+                        app.close_winlist();
+                        WinListAction::NewWin(lp)
+                    }
+                    WinListHit::CloseAll => {
+                        let hs: Vec<HWND> = app.winlist_entries.iter().map(|w| w.hwnd).collect();
+                        app.close_winlist();
+                        WinListAction::CloseAll(hs)
+                    }
+                    WinListHit::None => WinListAction::None,
+                }
+            })
+            .unwrap_or(WinListAction::None);
+
+            match act {
+                WinListAction::Focus(h, lp) => apps::activate_specific_window(h, &lp),
+                WinListAction::CloseOne(h) => apps::close_specific_window(h),
+                WinListAction::NewWin(lp) => apps::launch_path(&lp),
+                WinListAction::CloseAll(hs) => {
+                    for h in hs {
+                        apps::close_specific_window(h);
+                    }
+                }
+                WinListAction::None => {}
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+enum MenuPostAction {
+    None,
+    Launch(String),
+    SetTaskbar(TaskbarMode),
+    ToggleAutostart,
+    Exit(HWND),
+}
+
+unsafe extern "system" fn power_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| app.close_power());
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| app.close_power());
+            }
+            return 0;
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let start_br = with_app(|app| {
+                if power_popup_hit_test(x, y) == PowerHit::Brightness {
+                    app.brightness_dragging = true;
+                    app.power_hover = PowerHit::Brightness;
+                    let target = brightness_pct_from_x(x);
+                    if let Some(applied) = sysinfo::set_brightness(target) {
+                        app.sys.brightness_pct = Some(applied);
+                        app.redraw_power(None);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if start_br {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                app.brightness_dragging = false;
+            });
+            return 0;
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                let cur = app.sys.brightness_pct.unwrap_or(100) as i32;
+                let step = if delta > 0 { 5 } else { -5 };
+                let next = (cur + step).clamp(0, 100) as u32;
+                if let Some(applied) = sysinfo::set_brightness(next) {
+                    app.sys.brightness_pct = Some(applied);
+                    app.redraw_power(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.tracking_power_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_power_mouse = true;
+                }
+                if app.brightness_dragging {
+                    let target = brightness_pct_from_x(x);
+                    if app.sys.brightness_pct != Some(target) {
+                        if let Some(applied) = sysinfo::set_brightness(target) {
+                            app.sys.brightness_pct = Some(applied);
+                            app.redraw_power(None);
+                        }
+                    }
+                    return;
+                }
+                let h = power_popup_hit_test(x, y);
+                if h != app.power_hover {
+                    app.power_hover = h;
+                    app.redraw_power(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_power_mouse = false;
+                if !app.brightness_dragging && app.power_hover != PowerHit::None {
+                    app.power_hover = PowerHit::None;
+                    if app.power_open {
+                        app.redraw_power(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive = with_app_ref(|app| {
+                app.brightness_dragging || app.power_hover != PowerHit::None
+            })
+            .unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let was_br = with_app(|app| {
+                if app.brightness_dragging {
+                    app.brightness_dragging = false;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if was_br {
+                ReleaseCapture();
+                return 0;
+            }
+            enum PowerAction {
+                None,
+                Sleep,
+                Lock,
+                Hibernate,
+                Restart,
+                Shutdown,
+                Settings,
+            }
+            let act = with_app(|app| match power_popup_hit_test(x, y) {
+                PowerHit::Brightness => PowerAction::None,
+                PowerHit::EnergySaver => {
+                    let bat = app.sys.battery_pct.unwrap_or(100);
+                    app.sys.energy_saver =
+                        sysinfo::toggle_energy_saver(app.sys.energy_saver, app.sys.charging, bat);
+                    app.redraw_power(None);
+                    app.redraw_dock();
+                    PowerAction::None
+                }
+                PowerHit::NightLight => {
+                    app.sys.night_light = sysinfo::toggle_night_light();
+                    app.redraw_power(None);
+                    PowerAction::None
+                }
+                PowerHit::Sleep => {
+                    app.close_power();
+                    PowerAction::Sleep
+                }
+                PowerHit::Lock => {
+                    app.close_power();
+                    PowerAction::Lock
+                }
+                PowerHit::Hibernate => {
+                    app.close_power();
+                    PowerAction::Hibernate
+                }
+                PowerHit::Restart => {
+                    if app.power_confirm == Some(PowerHit::Restart) {
+                        app.close_power();
+                        PowerAction::Restart
+                    } else {
+                        app.power_confirm = Some(PowerHit::Restart);
+                        app.redraw_power(None);
+                        PowerAction::None
+                    }
+                }
+                PowerHit::Shutdown => {
+                    if app.power_confirm == Some(PowerHit::Shutdown) {
+                        app.close_power();
+                        PowerAction::Shutdown
+                    } else {
+                        app.power_confirm = Some(PowerHit::Shutdown);
+                        app.redraw_power(None);
+                        PowerAction::None
+                    }
+                }
+                PowerHit::Settings => {
+                    app.close_power();
+                    PowerAction::Settings
+                }
+                PowerHit::None => {
+                    if app.power_confirm.is_some() {
+                        app.power_confirm = None;
+                        app.redraw_power(None);
+                    }
+                    PowerAction::None
+                }
+            })
+            .unwrap_or(PowerAction::None);
+
+            match act {
+                PowerAction::Sleep => {
+                    SetSuspendState(0, 0, 0);
+                }
+                PowerAction::Lock => {
+                    LockWorkStation();
+                }
+                PowerAction::Hibernate => {
+                    SetSuspendState(1, 0, 0);
+                }
+                PowerAction::Restart => {
+                    taskbar::restore_for_exit();
+                    let _ = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
+                        .args(["/r", "/t", "0"])
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+                PowerAction::Shutdown => {
+                    taskbar::restore_for_exit();
+                    let _ = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
+                        .args(["/s", "/t", "0"])
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+                PowerAction::Settings => {
+                    apps::launch_path("ms-settings:powersleep");
+                }
+                PowerAction::None => {}
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn control_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SPEED_UPDATE => {
+            let gen = wparam;
+            with_app(|app| {
+                if gen == app.speed_gen {
+                    if let Some(ref h) = app.speed_handle {
+                        app.speed_snapshot = h.snapshot();
+                        if matches!(app.speed_snapshot.phase, SpeedPhase::Done | SpeedPhase::Error) {
+                            app.speed_handle = None;
+                        }
+                    }
+                    if app.control_open && app.control_page == ControlPage::SpeedTest {
+                        app.redraw_control(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_CTRL_REFRESH => {
+            let token = wparam;
+            with_app(|app| {
+                if (token & CTRL_OP_BT_MASK) != 0 {
+                    let gen = token & !CTRL_OP_BT_MASK;
+                    if gen == app.bt_op_gen {
+                        app.bt_op_busy = false;
+                        if lparam == 0 {
+                            app.control_status = "Connection timed out — try again".to_string();
+                        } else {
+                            app.control_status.clear();
+                        }
+                    }
+                } else if (token & CTRL_OP_WIFI_MASK) != 0 {
+                    let gen = token & !CTRL_OP_WIFI_MASK;
+                    if gen == app.wifi_op_gen {
+                        app.wifi_op_busy = false;
+                        if lparam == 0 {
+                            app.control_status = "Could not connect — check password or signal".to_string();
+                        } else {
+                            app.control_status.clear();
+                        }
+                    }
+                } else if !app.bt_op_busy && !app.wifi_op_busy {
+                    app.control_status.clear();
+                }
+                if app.control_open {
+                    app.refresh_control_wireless(false);
+                    app.redraw_control(None);
+                    app.redraw_dock();
+                }
+            });
+            return 0;
+        }
+
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| {
+                    if !app.menu_open {
+                        app.close_control();
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            with_app(|app| match vk {
+                VK_ESCAPE => {
+                    if app.wifi_pw_ssid.is_some() {
+                        app.wifi_pw_ssid = None;
+                        app.wifi_pw_text.clear();
+                        app.redraw_control(None);
+                    } else if app.control_page == ControlPage::SpeedTest {
+                        app.stop_speed_test();
+                        app.control_page = app.speed_return_page;
+                        app.control_hover = ControlHit::None;
+                        app.reposition_and_redraw_control();
+                    } else if app.control_page != ControlPage::Main {
+                        app.control_page = ControlPage::Main;
+                        app.control_hover = ControlHit::None;
+                        app.control_status.clear();
+                        app.reposition_and_redraw_control();
+                    } else {
+                        app.close_control();
+                    }
+                }
+                VK_RETURN => {
+                    if app.control_page == ControlPage::Wifi && app.wifi_pw_ssid.is_some() {
+                        app.submit_wifi_password();
+                    }
+                }
+                VK_BACK => {
+                    if app.control_page == ControlPage::Wifi && app.wifi_pw_ssid.is_some() {
+                        app.wifi_pw_text.pop();
+                        app.redraw_control(None);
+                    }
+                }
+                0x56 /* 'V' */ => {
+                    if app.control_page == ControlPage::Wifi
+                        && app.wifi_pw_ssid.is_some()
+                        && (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
+                    {
+                        if let Some(clip) = read_clipboard_text(hwnd) {
+                            for c in clip.chars() {
+                                if app.wifi_pw_text.chars().count() >= 64 {
+                                    break;
+                                }
+                                if !c.is_control() {
+                                    app.wifi_pw_text.push(c);
+                                }
+                            }
+                            app.redraw_control(None);
+                        }
+                    }
+                }
+                _ => {}
+            });
+            return 0;
+        }
+
+        WM_CHAR => {
+            let ch = wparam as u32;
+            if (0x20..0x7F).contains(&ch) {
+                if let Some(c) = char::from_u32(ch) {
+                    with_app(|app| {
+                        if app.control_page == ControlPage::Wifi
+                            && app.wifi_pw_ssid.is_some()
+                            && app.wifi_pw_text.len() < 64
+                        {
+                            app.wifi_pw_text.push(c);
+                            app.redraw_control(None);
+                        }
+                    });
+                }
+            }
+            return 0;
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let start_vol = with_app(|app| {
+                let hit = control_popup_hit_test(
+                    x,
+                    y,
+                    app.control_page,
+                    app.control_expanded,
+                    app.control_sub_radio_on(),
+                    app.control_sub_item_count(),
+                    app.control_sub_scroll,
+                    app.wifi_pw_ssid.is_some(),
+                );
+                if hit == ControlHit::VolSlider {
+                    app.volume_dragging = true;
+                    app.control_hover = ControlHit::VolSlider;
+                    let target = control_volume_pct_from_x(x, app.control_expanded);
+                    if let Some((vol, muted)) = app.telemetry.set_volume(target) {
+                        app.sys.volume_pct = vol;
+                        app.sys.muted = muted;
+                        app.redraw_control(None);
+                        app.redraw_dock();
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if start_vol {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                app.volume_dragging = false;
+            });
+            return 0;
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                if app.control_page == ControlPage::Main {
+                    let step = if delta > 0 { 4 } else { -4 };
+                    if let Some((vol, muted)) = app.telemetry.adjust_volume(step) {
+                        app.sys.volume_pct = vol;
+                        app.sys.muted = muted;
+                        app.redraw_control(None);
+                        app.redraw_dock();
+                    }
+                } else if app.wifi_pw_ssid.is_none() {
+                    let max_sc = app.control_sub_item_count().saturating_sub(CTRL_SUB_MAX_ROWS);
+                    let next = if delta > 0 {
+                        app.control_sub_scroll.saturating_sub(1)
+                    } else {
+                        (app.control_sub_scroll + 1).min(max_sc)
+                    };
+                    if next != app.control_sub_scroll {
+                        app.control_sub_scroll = next;
+                        app.redraw_control(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.tracking_control_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_control_mouse = true;
+                }
+                if app.volume_dragging {
+                    let target = control_volume_pct_from_x(x, app.control_expanded);
+                    if app.sys.volume_pct != target || app.sys.muted {
+                        if let Some((vol, muted)) = app.telemetry.set_volume(target) {
+                            app.sys.volume_pct = vol;
+                            app.sys.muted = muted;
+                            app.redraw_control(None);
+                            app.redraw_dock();
+                        }
+                    }
+                    return;
+                }
+                let h = control_popup_hit_test(
+                    x,
+                    y,
+                    app.control_page,
+                    app.control_expanded,
+                    app.control_sub_radio_on(),
+                    app.control_sub_item_count(),
+                    app.control_sub_scroll,
+                    app.wifi_pw_ssid.is_some(),
+                );
+                if h != app.control_hover {
+                    app.control_hover = h;
+                    app.redraw_control(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_control_mouse = false;
+                if !app.volume_dragging && app.control_hover != ControlHit::None {
+                    app.control_hover = ControlHit::None;
+                    if app.control_open {
+                        app.redraw_control(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive = with_app_ref(|app| {
+                app.volume_dragging || app.control_hover != ControlHit::None
+            })
+            .unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let was_vol = with_app(|app| {
+                if app.volume_dragging {
+                    app.volume_dragging = false;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if was_vol {
+                ReleaseCapture();
+                return 0;
+            }
+
+            enum CtrlAction {
+                None,
+                Uri(&'static str),
+                Cast,
+                Project,
+                LiveCaptions,
+            }
+
+            let act = with_app(|app| {
+                let hit = control_popup_hit_test(
+                    x,
+                    y,
+                    app.control_page,
+                    app.control_expanded,
+                    app.control_sub_radio_on(),
+                    app.control_sub_item_count(),
+                    app.control_sub_scroll,
+                    app.wifi_pw_ssid.is_some(),
+                );
+                match hit {
+                    ControlHit::WifiToggle => {
+                        let target = !app.sys.wifi_on;
+                        app.spawn_radio_toggle(1, target);
+                        CtrlAction::None
+                    }
+                    ControlHit::WifiSub => {
+                        app.control_page = ControlPage::Wifi;
+                        app.control_hover = ControlHit::None;
+                        app.control_sub_scroll = 0;
+                        app.wifi_networks.clear();
+                        if !app.wifi_op_busy {
+                            app.control_status.clear();
+                        }
+                        app.wifi_pw_ssid = None;
+                        app.wifi_pw_text.clear();
+                        app.refresh_control_wireless(true);
+                        app.reposition_and_redraw_control();
+                        if app.sys.wifi_on {
+                            let hwnd_raw = app.control_hwnd as isize;
+                            let _ = std::thread::Builder::new().name("lucent-wscan".into()).spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(1600));
+                                PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, 0, 0);
+                            });
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::BtToggle => {
+                        let target = !app.sys.bt_on;
+                        app.spawn_radio_toggle(3, target);
+                        CtrlAction::None
+                    }
+                    ControlHit::BtSub => {
+                        app.control_page = ControlPage::Bluetooth;
+                        app.control_hover = ControlHit::None;
+                        app.control_sub_scroll = 0;
+                        app.bt_devices.clear();
+                        if !app.bt_op_busy {
+                            app.control_status.clear();
+                        }
+                        app.refresh_control_wireless(true);
+                        app.reposition_and_redraw_control();
+                        CtrlAction::None
+                    }
+                    ControlHit::SpeedTest => {
+                        app.open_speed_test();
+                        CtrlAction::None
+                    }
+                    ControlHit::SpeedAction => {
+                        let running = matches!(
+                            app.speed_snapshot.phase,
+                            SpeedPhase::Latency | SpeedPhase::Download | SpeedPhase::Upload
+                        );
+                        if running {
+                            app.stop_speed_test();
+                            app.speed_snapshot.phase = SpeedPhase::Idle;
+                            app.speed_snapshot.progress = 0.0;
+                            app.redraw_control(None);
+                        } else {
+                            app.start_or_restart_speed_test();
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::SubBack => {
+                        if app.control_page == ControlPage::SpeedTest {
+                            app.stop_speed_test();
+                            app.control_page = app.speed_return_page;
+                            app.control_hover = ControlHit::None;
+                            if app.control_page == ControlPage::Wifi {
+                                app.refresh_control_wireless(false);
+                            }
+                            app.reposition_and_redraw_control();
+                        } else if app.wifi_pw_ssid.is_some() {
+                            app.wifi_pw_ssid = None;
+                            app.wifi_pw_text.clear();
+                            app.redraw_control(None);
+                        } else {
+                            app.control_page = ControlPage::Main;
+                            app.control_hover = ControlHit::None;
+                            app.control_status.clear();
+                            app.reposition_and_redraw_control();
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::SubRefresh => {
+                        app.control_status = "Scanning...".to_string();
+                        app.redraw_control(None);
+                        app.refresh_control_wireless(true);
+                        app.redraw_control(None);
+                        let hwnd_raw = app.control_hwnd as isize;
+                        let delay = if app.control_page == ControlPage::Wifi { 1600 } else { 400 };
+                        let _ = std::thread::Builder::new().name("lucent-wscan".into()).spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                            PostMessageW(hwnd_raw as HWND, WM_CTRL_REFRESH, 0, 0);
+                        });
+                        CtrlAction::None
+                    }
+                    ControlHit::SubToggle => {
+                        match app.control_page {
+                            ControlPage::Wifi => {
+                                let target = !app.sys.wifi_on;
+                                app.spawn_radio_toggle(1, target);
+                            }
+                            ControlPage::Bluetooth => {
+                                let target = !app.sys.bt_on;
+                                app.spawn_radio_toggle(3, target);
+                            }
+                            ControlPage::Main | ControlPage::SpeedTest => {}
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::SubItem(idx) => {
+                        match app.control_page {
+                            ControlPage::Wifi => {
+                                if let Some(net) = app.wifi_networks.get(idx).cloned() {
+                                    if net.connected {
+                                        app.start_wifi_disconnect(net.ssid);
+                                    } else if net.has_profile || !net.secured {
+                                        app.start_wifi_connect(
+                                            net.ssid,
+                                            net.profile_name,
+                                            None,
+                                            net.secured,
+                                        );
+                                    } else {
+                                        // Unsaved secured Wi-Fi network -> show inline password prompt right inside popup!
+                                        app.wifi_pw_ssid = Some(net.ssid);
+                                        app.wifi_pw_text.clear();
+                                        app.control_status.clear();
+                                        app.control_hover = ControlHit::None;
+                                        app.redraw_control(None);
+                                    }
+                                }
+                            }
+                            ControlPage::Bluetooth => {
+                                if app.bt_op_busy {
+                                    // Avoid colliding radio calls while a connect/disconnect is already in progress
+                                    return CtrlAction::None;
+                                }
+                                if let Some(dev) = app.bt_devices.get(idx).cloned() {
+                                    let connect = !dev.connected;
+                                    let dev_addr = dev.address;
+                                    app.bt_op_busy = true;
+                                    app.bt_op_gen = (app.bt_op_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
+                                    let token = CTRL_OP_BT_MASK | app.bt_op_gen;
+                                    app.control_status = if connect {
+                                        format!("Connecting to {}...", dev.name)
+                                    } else {
+                                        format!("Disconnecting {}...", dev.name)
+                                    };
+                                    app.redraw_control(None);
+                                    let hwnd_raw = app.control_hwnd as isize;
+                                    let _ = std::thread::Builder::new().name("lucent-bt".into()).spawn(move || {
+                                        let ok = sysinfo::set_bluetooth_audio_connected(dev_addr, connect);
+                                        PostMessageW(
+                                            hwnd_raw as HWND,
+                                            WM_CTRL_REFRESH,
+                                            token,
+                                            if ok { 1 } else { 0 },
+                                        );
+                                    });
+                                }
+                            }
+                            ControlPage::Main | ControlPage::SpeedTest => {}
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::WifiPwConnect => {
+                        app.submit_wifi_password();
+                        CtrlAction::None
+                    }
+                    ControlHit::WifiPwCancel => {
+                        app.wifi_pw_ssid = None;
+                        app.wifi_pw_text.clear();
+                        app.control_hover = ControlHit::None;
+                        app.redraw_control(None);
+                        CtrlAction::None
+                    }
+                    ControlHit::SubMoreSettings => {
+                        let uri = if app.control_page == ControlPage::Wifi {
+                            "ms-settings:network-wifi"
+                        } else {
+                            "ms-settings:bluetooth"
+                        };
+                        app.close_control();
+                        CtrlAction::Uri(uri)
+                    }
+                    ControlHit::More => {
+                        app.control_expanded = !app.control_expanded;
+                        app.control_hover = ControlHit::More;
+                        app.reposition_and_redraw_control();
+                        CtrlAction::None
+                    }
+                    ControlHit::VolMute => {
+                        if let Some((vol, muted)) = app.telemetry.toggle_mute() {
+                            app.sys.volume_pct = vol;
+                            app.sys.muted = muted;
+                            app.redraw_control(None);
+                            app.redraw_dock();
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::VolSlider | ControlHit::None => CtrlAction::None,
+                    ControlHit::Airplane => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:network-airplanemode")
+                    }
+                    ControlHit::Accessibility => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:easeofaccess")
+                    }
+                    ControlHit::LiveCaptions => {
+                        app.close_control();
+                        CtrlAction::LiveCaptions
+                    }
+                    ControlHit::Hotspot => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:network-mobilehotspot")
+                    }
+                    ControlHit::NearbyShare => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:crossdevice")
+                    }
+                    ControlHit::Cast => {
+                        app.close_control();
+                        CtrlAction::Cast
+                    }
+                    ControlHit::Project => {
+                        app.close_control();
+                        CtrlAction::Project
+                    }
+                    ControlHit::VolMixer => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:apps-volume")
+                    }
+                    ControlHit::Settings => {
+                        app.close_control();
+                        CtrlAction::Uri("ms-settings:")
+                    }
+                }
+            })
+            .unwrap_or(CtrlAction::None);
+
+            match act {
+                CtrlAction::Uri(uri) => apps::launch_path(uri),
+                CtrlAction::Cast => winkey::trigger_cast(),
+                CtrlAction::Project => winkey::trigger_project(),
+                CtrlAction::LiveCaptions => winkey::trigger_live_captions(),
+                CtrlAction::None => {}
+            }
+            return 0;
+        }
+
+        WM_RBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let target_net = with_app_ref(|app| {
+                if app.control_page != ControlPage::Wifi || app.wifi_pw_ssid.is_some() {
+                    return None;
+                }
+                if let ControlHit::SubItem(idx) = control_popup_hit_test(
+                    x,
+                    y,
+                    app.control_page,
+                    app.control_expanded,
+                    app.control_sub_radio_on(),
+                    app.control_sub_item_count(),
+                    app.control_sub_scroll,
+                    false,
+                ) {
+                    app.wifi_networks.get(idx).cloned()
+                } else {
+                    None
+                }
+            })
+            .flatten();
+
+            if let Some(net) = target_net {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let conn_txt = wide(if net.connected { "Disconnect" } else { "Connect" });
+                    let props_txt = wide("Properties");
+                    AppendMenuW(menu, MF_STRING, CMD_WIFI_CONN, conn_txt.as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_WIFI_PROPS, props_txt.as_ptr());
+                    if net.has_profile {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                        let forget_txt = wide("Forget");
+                        AppendMenuW(menu, MF_STRING, CMD_WIFI_FORGET, forget_txt.as_ptr());
+                    }
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    with_app(|app| app.menu_open = true);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    ) as usize;
+                    DestroyMenu(menu);
+                    with_app(|app| {
+                        app.menu_open = false;
+                        app.last_dock_active = Instant::now();
+                    });
+
+                    if cmd == CMD_WIFI_CONN {
+                        with_app(|app| {
+                            if net.connected {
+                                app.start_wifi_disconnect(net.ssid.clone());
+                            } else if net.has_profile || !net.secured {
+                                app.start_wifi_connect(
+                                    net.ssid.clone(),
+                                    net.profile_name.clone(),
+                                    None,
+                                    net.secured,
+                                );
+                            } else {
+                                app.wifi_pw_ssid = Some(net.ssid.clone());
+                                app.wifi_pw_text.clear();
+                                app.control_status.clear();
+                                app.redraw_control(None);
+                            }
+                        });
+                    } else if cmd == CMD_WIFI_PROPS {
+                        with_app(|app| app.close_control());
+                        apps::launch_path("ms-settings:network-wifi");
+                    } else if cmd == CMD_WIFI_FORGET {
+                        with_app(|app| {
+                            app.start_wifi_forget(net.ssid.clone(), net.profile_name.clone());
+                        });
+                    } else if GetForegroundWindow() != hwnd {
+                        with_app(|app| app.close_control());
+                    }
+                }
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| {
+                    if !app.menu_open {
+                        app.close_tray();
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| app.close_tray());
+            }
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.tracking_tray_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_tray_mouse = true;
+                }
+                let h = tray_popup_hit_test(x, y, app.tray_entries.len());
+                if h != app.tray_hover {
+                    app.tray_hover = h;
+                    app.redraw_tray(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_tray_mouse = false;
+                if app.tray_hover.is_some() {
+                    app.tray_hover = None;
+                    if app.tray_open {
+                        app.redraw_tray(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive = with_app_ref(|app| app.tray_hover.is_some()).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let target = with_app(|app| {
+                let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
+                let entry = app.tray_entries.get(idx).cloned();
+                app.close_tray();
+                entry
+            })
+            .flatten();
+            if let Some(entry) = target {
+                apps::activate_tray_entry(&entry);
+            }
+            return 0;
+        }
+
+        WM_RBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let entry = with_app_ref(|app| {
+                let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
+                app.tray_entries.get(idx).cloned()
+            })
+            .flatten();
+            if let Some(e) = entry {
+                let already_pinned = with_app_ref(|app| {
+                    let key = e.exe_path.to_ascii_lowercase();
+                    app.pinned
+                        .iter()
+                        .any(|(_, p)| p.to_ascii_lowercase() == key)
+                })
+                .unwrap_or(false);
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let open_txt = wide(&format!("Open {}", e.name));
+                    let pin_txt = wide(if already_pinned {
+                        "Unpin from Dock"
+                    } else {
+                        "Pin to Dock"
+                    });
+                    let quit_txt = wide(&format!("Quit {}", e.name));
+                    AppendMenuW(menu, MF_STRING, CMD_TRAY_OPEN, open_txt.as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TRAY_PIN, pin_txt.as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT, quit_txt.as_ptr());
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    with_app(|app| app.menu_open = true);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    ) as usize;
+                    DestroyMenu(menu);
+                    with_app(|app| {
+                        app.menu_open = false;
+                        app.last_dock_active = Instant::now();
+                    });
+                    if cmd == CMD_TRAY_OPEN {
+                        with_app(|app| app.close_tray());
+                        apps::activate_tray_entry(&e);
+                    } else if cmd == CMD_TRAY_PIN {
+                        with_app(|app| {
+                            let key = e.exe_path.to_ascii_lowercase();
+                            if already_pinned {
+                                app.pinned.retain(|(_, p)| p.to_ascii_lowercase() != key);
+                                apps::save_pinned(&app.pinned);
+                                app.refresh_data();
+                            } else {
+                                app.pin_app_path(e.name.clone(), e.exe_path.clone());
+                            }
+                            app.close_tray();
+                        });
+                    } else if cmd == CMD_TRAY_QUIT {
+                        apps::quit_tray_entry(&e);
+                        with_app(|app| app.close_tray());
+                    } else if GetForegroundWindow() != hwnd {
+                        with_app(|app| app.close_tray());
+                    }
+                }
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn dock_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let tb_created = WM_TASKBARCREATED.load(Ordering::Relaxed);
+    if tb_created != 0 && msg == tb_created {
+        taskbar::on_taskbar_created();
+        with_app(|app| {
+            app.last_dock_rect = (0, 0, 0, 0);
+            if !app.is_fully_hidden() {
+                app.sync_dock_window(true);
+            }
+        });
+        return 0;
+    }
+
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            taskbar::restore_for_exit();
+            return 1;
+        }
+
+        WM_DISPLAYCHANGE => {
+            with_app(|app| app.handle_display_change());
+            return 0;
+        }
+
+        WM_POWERBROADCAST => {
+            taskbar::enforce_hidden();
+            with_app(|app| app.refresh_data());
+            return 1;
+        }
+
+        WM_TOGGLE_LAUNCHER => {
+            with_app(|app| app.toggle_launcher());
+            return 0;
+        }
+
+        WM_EMERGENCY_RESTORE => {
+            taskbar::apply(TaskbarMode::Native);
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive = with_app_ref(|app| !matches!(app.hover, DockHit::None | DockHit::PillBg))
+                .unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let start_drag = with_app(|app| {
+                if let DockHit::App(idx) = app.metrics.hit_test(x, y) {
+                    app.drag = Some(DragState {
+                        cur_idx: idx,
+                        start_x: x,
+                        active: false,
+                    });
+                    app.last_dock_active = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if start_drag {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if let Some(d) = app.drag.take() {
+                    if d.active {
+                        apps::save_pinned(&app.pinned);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                // If auto-hide is actively sliding the dock away, ignore stray mouse moves over the retreating window
+                if app.auto_hide_dock && app.dock_slide_target >= 0.5 {
+                    return;
+                }
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_mouse = true;
+                }
+                app.cursor_inside = true;
+                app.cursor_x = x;
+                app.last_dock_active = Instant::now();
+
+                // Drag-to-reorder app icons (works with both click-hold-drag & touchpad double-tap-hold-drag!)
+                if let Some(mut d) = app.drag {
+                    if !d.active && (x - d.start_x).abs() > 6.0 {
+                        d.active = true;
+                        app.drag = Some(d);
+                        app.close_winlist();
+                        app.close_preview();
+                    }
+                    if d.active && !app.items.is_empty() {
+                        let stride = render::SLOT_W + render::SLOT_GAP;
+                        let rel = ((x - app.metrics.apps_start_x) / stride).floor() as isize;
+                        let target = rel.clamp(0, (app.items.len() - 1) as isize) as usize;
+                        if target != d.cur_idx {
+                            app.move_dock_app(d.cur_idx, target);
+                        } else {
+                            app.hover = DockHit::App(d.cur_idx);
+                        }
+                        app.update_hover_targets();
+                        return;
+                    }
+                }
+
+                let h = app.metrics.hit_test(x, y);
+                app.hover = h;
+                // Auto-preview multi-window apps (220ms -> Window Picker) AND single-window running apps (550ms -> Live GPU Preview)!
+                if !app.launcher_open
+                    && !app.tray_open
+                    && !app.power_open
+                    && !app.control_open
+                    && !app.menu_open
+                {
+                    if let DockHit::App(idx) = h {
+                        let win_count = app
+                            .items
+                            .get(idx)
+                            .map(|it| it.hwnds.len())
+                            .unwrap_or(0);
+                        if win_count >= 2 {
+                            app.cancel_single_preview_hover();
+                            if app.preview_from_dock {
+                                app.close_preview();
+                            }
+                            let same_open = app.winlist_open
+                                && app
+                                    .items
+                                    .get(idx)
+                                    .map(|it| it.key == app.winlist_app_key)
+                                    .unwrap_or(false);
+                            if same_open {
+                                app.winlist_last_hover = Instant::now();
+                                app.cancel_winlist_hover();
+                            } else if app.winlist_pending_idx != Some(idx) {
+                                app.winlist_pending_idx = Some(idx);
+                                SetTimer(hwnd, TIMER_WINLIST_HOVER, 220, None);
+                            }
+                        } else if win_count == 1 {
+                            app.cancel_winlist_hover();
+                            if app.winlist_open && app.winlist_by_hover {
+                                app.close_winlist();
+                            }
+                            let h_win = app.items[idx].hwnds[0];
+                            if app.preview_open && app.preview_from_dock {
+                                if app.preview_target_hwnd != h_win {
+                                    app.show_preview_for_dock_app(idx);
+                                }
+                            } else if app.single_preview_pending_idx != Some(idx) {
+                                app.single_preview_pending_idx = Some(idx);
+                                SetTimer(hwnd, TIMER_SINGLE_PREVIEW, 550, None);
+                            }
+                        } else {
+                            app.cancel_winlist_hover();
+                            app.cancel_single_preview_hover();
+                            if app.preview_from_dock {
+                                app.close_preview();
+                            }
+                        }
+                    } else {
+                        app.cancel_winlist_hover();
+                        app.cancel_single_preview_hover();
+                        if app.preview_from_dock {
+                            app.close_preview();
+                        }
+                    }
+                }
+                app.update_hover_targets();
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_mouse = false;
+                app.cursor_inside = false;
+                app.hover = DockHit::None;
+                app.cancel_winlist_hover();
+                app.cancel_single_preview_hover();
+                // Do NOT immediately close preview_from_dock on dock mouseleave so the user can move UP into the preview card!
+                // check_auto_hide() closes it cleanly ~260ms after cursor leaves both preview card and bridge.
+                app.update_hover_targets();
+            });
+            return 0;
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                if matches!(app.hover, DockHit::Volume | DockHit::SysStats) {
+                    app.cancel_vol_click();
+                    app.last_dock_active = Instant::now();
+                    let step = if delta > 0 { 4 } else { -4 };
+                    if let Some((vol, muted)) = app.telemetry.adjust_volume(step) {
+                        app.sys.volume_pct = vol;
+                        app.sys.muted = muted;
+                        app.redraw_dock();
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_LBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let (had_drag, was_dragged) = with_app(|app| {
+                if let Some(d) = app.drag.take() {
+                    if d.active {
+                        apps::save_pinned(&app.pinned);
+                        app.redraw_dock();
+                        return (true, true);
+                    }
+                    return (true, false);
+                }
+                (false, false)
+            })
+            .unwrap_or((false, false));
+            if had_drag {
+                ReleaseCapture();
+            }
+            if was_dragged {
+                return 0;
+            }
+            enum PostClick {
+                None,
+                NativeStart,
+                ActivateApp(DockItem),
+                LaunchPath(&'static str),
+                LaunchShell(&'static str, bool),
+                Calendar,
+                ShowDesktop,
+            }
+            let action = with_app(|app| {
+                let hit = app.metrics.hit_test(x, y);
+                if hit != DockHit::Volume {
+                    app.cancel_vol_click();
+                }
+                if hit != DockHit::Battery {
+                    app.cancel_bat_click();
+                }
+                if hit != DockHit::TermBtn {
+                    app.cancel_term_click();
+                }
+                match hit {
+                    DockHit::StartBtn => {
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        if winkey::is_winkey_enabled() {
+                            app.toggle_launcher();
+                            PostClick::None
+                        } else {
+                            PostClick::NativeStart
+                        }
+                    }
+                    DockHit::App(idx) => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.cancel_winlist_hover();
+                        app.cancel_single_preview_hover();
+                        if app.preview_from_dock {
+                            app.close_preview();
+                        }
+                        if let Some(item) = app.items.get(idx).cloned() {
+                            if item.hwnds.len() >= 2 {
+                                // Multi-window app (e.g. multiple RDP / Chrome / Explorer windows):
+                                // open or toggle the Liquid-Glass Window Picker so you can pick any window!
+                                let same_open = app.winlist_open && app.winlist_app_key == item.key;
+                                if same_open && !app.winlist_by_hover {
+                                    app.close_winlist();
+                                } else if same_open && app.winlist_by_hover {
+                                    // Promote hover-opened picker to click-pinned so it stays open cleanly
+                                    app.winlist_by_hover = false;
+                                    SetForegroundWindow(app.winlist_hwnd);
+                                } else if app.last_winlist_close.elapsed().as_millis() > 200 {
+                                    app.open_winlist(idx, false);
+                                }
+                                PostClick::None
+                            } else {
+                                app.close_winlist();
+                                PostClick::ActivateApp(item)
+                            }
+                        } else {
+                            PostClick::None
+                        }
+                    }
+                    DockHit::TrayBtn => {
+                        app.toggle_tray();
+                        PostClick::None
+                    }
+                    DockHit::TermBtn => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        if app.term_click_pending {
+                            // Double-click on `>_` -> launch PowerShell as Administrator!
+                            app.term_click_pending = false;
+                            KillTimer(hwnd, TIMER_TERM_CLICK);
+                            PostClick::LaunchShell("powershell.exe", true)
+                        } else {
+                            // Wait 260ms to distinguish single-click (PowerShell) vs double-click (PowerShell Admin)
+                            app.term_click_pending = true;
+                            SetTimer(hwnd, TIMER_TERM_CLICK, 260, None);
+                            PostClick::None
+                        }
+                    }
+                    DockHit::Battery => {
+                        if app.bat_click_pending {
+                            // Double-click on Battery -> toggle Energy Saver ON/OFF immediately!
+                            app.bat_click_pending = false;
+                            KillTimer(hwnd, TIMER_BAT_CLICK);
+                            let bat = app.sys.battery_pct.unwrap_or(100);
+                            app.sys.energy_saver = sysinfo::toggle_energy_saver(
+                                app.sys.energy_saver,
+                                app.sys.charging,
+                                bat,
+                            );
+                            app.redraw_dock();
+                            if app.power_open {
+                                app.redraw_power(None);
+                            }
+                        } else {
+                            // Wait 260ms to distinguish single-click (Battery & Power popup) vs double-click (Energy Saver)
+                            app.bat_click_pending = true;
+                            SetTimer(hwnd, TIMER_BAT_CLICK, 260, None);
+                        }
+                        PostClick::None
+                    }
+                    DockHit::Volume => {
+                        if app.vol_click_pending {
+                            // Double-click on Volume -> toggle Mute / Unmute cleanly!
+                            app.vol_click_pending = false;
+                            KillTimer(hwnd, TIMER_VOL_CLICK);
+                            if let Some((vol, muted)) = app.telemetry.toggle_mute() {
+                                app.sys.volume_pct = vol;
+                                app.sys.muted = muted;
+                                app.redraw_dock();
+                                if app.control_open {
+                                    app.redraw_control(None);
+                                }
+                            }
+                        } else {
+                            // Wait 260ms to distinguish single-click (Volume/Quick Settings) vs double-click (Mute)
+                            app.vol_click_pending = true;
+                            SetTimer(hwnd, TIMER_VOL_CLICK, 260, None);
+                        }
+                        PostClick::None
+                    }
+                    DockHit::SysStats => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        PostClick::LaunchPath("C:\\Windows\\System32\\Taskmgr.exe")
+                    }
+                    DockHit::Clock => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        PostClick::Calendar
+                    }
+                    DockHit::PinDock => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        app.auto_hide_dock = !app.auto_hide_dock;
+                        apps::save_auto_hide_dock(app.auto_hide_dock);
+                        app.last_dock_active = Instant::now();
+                        if !app.auto_hide_dock {
+                            app.dock_slide_target = 0.0;
+                            app.start_anim();
+                        }
+                        app.redraw_dock();
+                        PostClick::None
+                    }
+                    DockHit::ShowDesktop => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        PostClick::ShowDesktop
+                    }
+                    DockHit::PillBg | DockHit::None => {
+                        app.close_launcher();
+                        app.close_tray();
+                        app.close_power();
+                        app.close_control();
+                        app.close_winlist();
+                        PostClick::None
+                    }
+                }
+            })
+            .unwrap_or(PostClick::None);
+
+            match action {
+                PostClick::NativeStart => winkey::trigger_start_menu(),
+                PostClick::ActivateApp(item) => apps::activate_or_launch(&item),
+                PostClick::LaunchPath(path) => apps::launch_path(path),
+                PostClick::LaunchShell(exe, admin) => apps::launch_shell(exe, admin),
+                PostClick::Calendar => winkey::trigger_calendar(),
+                PostClick::ShowDesktop => winkey::trigger_show_desktop(),
+                PostClick::None => {}
+            }
+            return 0;
+        }
+
+        WM_DROPFILES => {
+            let hdrop = wparam as HDROP;
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
+            let mut dropped_items: Vec<(String, String)> = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                    let path = String::from_utf16_lossy(&buf[..len as usize]);
+                    if let Some(resolved) = apps::resolve_dropped_app(&path) {
+                        dropped_items.push(resolved);
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !dropped_items.is_empty() {
+                with_app(|app| {
+                    for (label, path) in dropped_items {
+                        app.pin_app_path(label, path);
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_RBUTTONUP => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            // Check if user right-clicked the Quick Terminal (`>_`) button -> dedicated Shell picker menu!
+            let is_term = with_app(|app| {
+                app.cancel_vol_click();
+                app.cancel_bat_click();
+                app.cancel_term_click();
+                app.close_launcher();
+                app.close_tray();
+                app.close_power();
+                app.close_control();
+                app.close_winlist();
+                app.cancel_winlist_hover();
+                app.metrics.hit_test(x, y) == DockHit::TermBtn
+            })
+            .unwrap_or(false);
+
+            if is_term {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let s_cmd = wide("Command Prompt");
+                    let s_cmd_a = wide("Command Prompt (Admin)");
+                    let s_ps = wide("PowerShell");
+                    let s_ps_a = wide("PowerShell (Admin)");
+                    AppendMenuW(menu, MF_STRING, CMD_TERM_CMD, s_cmd.as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TERM_CMD_ADMIN, s_cmd_a.as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, CMD_TERM_PS, s_ps.as_ptr());
+                    AppendMenuW(menu, MF_STRING, CMD_TERM_PS_ADMIN, s_ps_a.as_ptr());
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    with_app(|app| app.menu_open = true);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        null(),
+                    ) as usize;
+                    DestroyMenu(menu);
+                    with_app(|app| {
+                        app.menu_open = false;
+                        app.last_dock_active = Instant::now();
+                    });
+                    match cmd {
+                        CMD_TERM_CMD => apps::launch_shell("cmd.exe", false),
+                        CMD_TERM_CMD_ADMIN => apps::launch_shell("cmd.exe", true),
+                        CMD_TERM_PS => apps::launch_shell("powershell.exe", false),
+                        CMD_TERM_PS_ADMIN => apps::launch_shell("powershell.exe", true),
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+
+            // Build standard dock menu inside a short borrow, then drop borrow BEFORE modal TrackPopupMenu!
+            let menu = with_app(|app| {
+                app.menu_open = true;
+                let app_idx = match app.metrics.hit_test(x, y) {
+                    DockHit::App(i) => Some(i),
+                    _ => None,
+                };
+                app.build_dock_menu(app_idx)
+            })
+            .unwrap_or(null_mut());
+            if !menu.is_null() {
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                ) as usize;
+                DestroyMenu(menu);
+                let post = with_app(|app| {
+                    app.menu_open = false;
+                    app.last_dock_active = Instant::now();
+                    if cmd != 0 {
+                        app.handle_menu_cmd(cmd)
+                    } else {
+                        MenuPostAction::None
+                    }
+                })
+                .unwrap_or(MenuPostAction::None);
+
+                // Execute re-entrant / external actions OUTSIDE `with_app` so WM_DESTROY / ShellExecuteW
+                // never contend with APP's RefCell borrow!
+                match post {
+                    MenuPostAction::Launch(path) => apps::launch_path(&path),
+                    MenuPostAction::SetTaskbar(mode) => taskbar::apply(mode),
+                    MenuPostAction::ToggleAutostart => {
+                        if autostart::is_enabled() {
+                            let _ = autostart::disable();
+                        } else {
+                            let _ = autostart::enable();
+                        }
+                    }
+                    MenuPostAction::Exit(dock_h) => {
+                        DestroyWindow(dock_h);
+                    }
+                    MenuPostAction::None => {}
+                }
+            } else {
+                with_app(|app| app.menu_open = false);
+            }
+            return 0;
+        }
+
+        WM_TIMER => {
+            if wparam == TIMER_ANIM {
+                with_app(|app| app.step_anim());
+            } else if wparam == TIMER_POLL {
+                with_app(|app| app.refresh_data());
+            } else if wparam == TIMER_PEEK {
+                with_app(|app| app.check_auto_hide());
+            } else if wparam == TIMER_VOL_CLICK {
+                KillTimer(hwnd, TIMER_VOL_CLICK);
+                with_app(|app| {
+                    if app.vol_click_pending {
+                        app.vol_click_pending = false;
+                        app.toggle_control();
+                    }
+                });
+            } else if wparam == TIMER_BAT_CLICK {
+                KillTimer(hwnd, TIMER_BAT_CLICK);
+                with_app(|app| {
+                    if app.bat_click_pending {
+                        app.bat_click_pending = false;
+                        app.toggle_power();
+                    }
+                });
+            } else if wparam == TIMER_TERM_CLICK {
+                KillTimer(hwnd, TIMER_TERM_CLICK);
+                let fire = with_app(|app| {
+                    if app.term_click_pending {
+                        app.term_click_pending = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if fire {
+                    apps::launch_shell("powershell.exe", false);
+                }
+            } else if wparam == TIMER_WINLIST_HOVER {
+                KillTimer(hwnd, TIMER_WINLIST_HOVER);
+                with_app(|app| {
+                    if let Some(idx) = app.winlist_pending_idx.take() {
+                        if app.hover == DockHit::App(idx)
+                            && app.drag.is_none()
+                            && !app.launcher_open
+                            && !app.tray_open
+                            && !app.power_open
+                            && !app.control_open
+                            && !app.menu_open
+                        {
+                            app.open_winlist(idx, true);
+                        }
+                    }
+                });
+            } else if wparam == TIMER_PREVIEW_HOVER {
+                KillTimer(hwnd, TIMER_PREVIEW_HOVER);
+                with_app(|app| {
+                    if let Some(row_idx) = app.preview_pending_row.take() {
+                        if app.winlist_open
+                            && matches!(
+                                app.winlist_hover,
+                                WinListHit::Row(i) | WinListHit::CloseRow(i) if i == row_idx
+                            )
+                        {
+                            app.show_preview_for_row(row_idx);
+                        }
+                    }
+                });
+            } else if wparam == TIMER_SINGLE_PREVIEW {
+                KillTimer(hwnd, TIMER_SINGLE_PREVIEW);
+                with_app(|app| {
+                    if let Some(idx) = app.single_preview_pending_idx.take() {
+                        if app.hover == DockHit::App(idx)
+                            && app.drag.is_none()
+                            && !app.launcher_open
+                            && !app.tray_open
+                            && !app.power_open
+                            && !app.control_open
+                            && !app.winlist_open
+                            && !app.menu_open
+                        {
+                            app.show_preview_for_dock_app(idx);
+                        }
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_DESTROY => {
+            with_app(|app| app.cleanup());
+            PostQuitMessage(0);
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn launcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| app.close_launcher());
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            let launch_target = with_app(|app| match vk {
+                VK_ESCAPE | VK_LWIN | VK_RWIN => {
+                    app.close_launcher();
+                    None
+                }
+                VK_BACK => {
+                    if app.search_query.pop().is_some() {
+                        app.search_selected = 0;
+                        app.redraw_launcher(None);
+                    }
+                    None
+                }
+                VK_UP => {
+                    if app.search_selected > 0 {
+                        app.search_selected -= 1;
+                        app.redraw_launcher(None);
+                    }
+                    None
+                }
+                VK_DOWN => {
+                    let count = apps::filter_search(
+                        &app.search_index,
+                        &app.search_query,
+                        LAUNCHER_MAX_ROWS,
+                    )
+                    .len();
+                    if app.search_selected + 1 < count {
+                        app.search_selected += 1;
+                        app.redraw_launcher(None);
+                    }
+                    None
+                }
+                VK_RETURN => {
+                    let idx = app.search_selected;
+                    app.take_selected_search_result(idx)
+                }
+                _ => None,
+            })
+            .flatten();
+            if let Some(path) = launch_target {
+                apps::launch_path(&path);
+            }
+            return 0;
+        }
+
+        WM_CHAR => {
+            let ch = wparam as u32;
+            if ch >= 0x20 && ch != 0x7F {
+                if let Some(c) = char::from_u32(ch) {
+                    with_app(|app| {
+                        if app.search_query.len() < 48 {
+                            app.search_query.push(c);
+                            app.search_selected = 0;
+                            app.redraw_launcher(None);
+                        }
+                    });
+                }
+            }
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.tracking_launcher_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_launcher_mouse = true;
+                }
+                let count = apps::filter_search(
+                    &app.search_index,
+                    &app.search_query,
+                    LAUNCHER_MAX_ROWS,
+                )
+                .len();
+                let h = launcher_hit_test(x, y, count);
+                if h != app.launcher_hover {
+                    app.launcher_hover = h;
+                    app.redraw_launcher(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_launcher_mouse = false;
+                if app.launcher_hover != LauncherHit::None {
+                    app.launcher_hover = LauncherHit::None;
+                    if app.launcher_open {
+                        app.redraw_launcher(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.launcher_hover != LauncherHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if msg == WM_LBUTTONUP {
+                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                enum LauncherAction {
+                    None,
+                    Launch(String),
+                    Lock,
+                    Sleep,
+                    RestoreTaskbar,
+                }
+                let act = with_app(|app| {
+                    let count = apps::filter_search(
+                        &app.search_index,
+                        &app.search_query,
+                        LAUNCHER_MAX_ROWS,
+                    )
+                    .len();
+                    match launcher_hit_test(x, y, count) {
+                        LauncherHit::Row(idx) => app
+                            .take_selected_search_result(idx)
+                            .map(LauncherAction::Launch)
+                            .unwrap_or(LauncherAction::None),
+                        LauncherHit::LockBtn => {
+                            app.close_launcher();
+                            LauncherAction::Lock
+                        }
+                        LauncherHit::SleepBtn => {
+                            app.close_launcher();
+                            LauncherAction::Sleep
+                        }
+                        LauncherHit::RestoreTaskbarBtn => {
+                            app.close_launcher();
+                            LauncherAction::RestoreTaskbar
+                        }
+                        LauncherHit::None => LauncherAction::None,
+                    }
+                })
+                .unwrap_or(LauncherAction::None);
+
+                match act {
+                    LauncherAction::Launch(path) => apps::launch_path(&path),
+                    LauncherAction::Lock => {
+                        LockWorkStation();
+                    }
+                    LauncherAction::Sleep => {
+                        SetSuspendState(0, 0, 0);
+                    }
+                    LauncherAction::RestoreTaskbar => taskbar::apply(TaskbarMode::Native),
+                    LauncherAction::None => {}
+                }
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 {
+        match args[1].as_str() {
+            "--install-autostart" => {
+                if let Err(e) = autostart::enable() {
+                    eprintln!("autostart error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--install-autostart-elevated" => {
+                if let Err(e) = autostart::enable_with_elevation(true) {
+                    eprintln!("autostart elevated error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--remove-autostart" => {
+                let _ = autostart::disable();
+                return;
+            }
+            "--restore-taskbar" => {
+                taskbar::init();
+                taskbar::restore();
+                return;
+            }
+            "--render-preview" => {
+                if let Some(out_path) = args.get(2) {
+                    render_preview_bmp(out_path);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Panic safety net: always restore Windows taskbar and write crash log if anything panics!
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            let p = std::path::PathBuf::from(dir).join("lucent-rust");
+            let _ = std::fs::create_dir_all(&p);
+            let _ = std::fs::write(p.join("crash.log"), format!("{info}\n"));
+        }
+        taskbar::restore_for_exit();
+        prev_hook(info);
+    }));
+
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let mutex_name = wide("Local\\LucentRustSingleInstance");
+        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+            return;
+        }
+
+        // Hide the native Windows taskbar as early as possible on boot/login so it never flashes!
+        taskbar::init();
+        taskbar::apply(TaskbarMode::CompletelyHidden);
+
+        // Register Explorer restart notification so taskbar stays hidden if Explorer restarts
+        let tb_created_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        WM_TASKBARCREATED.store(tb_created_msg, Ordering::SeqCst);
+
+        let hinst = GetModuleHandleW(null());
+
+        let dock_cls = wide("LucentDockClass");
+        let wc_dock = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(dock_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: dock_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_dock);
+
+        let launcher_cls = wide("LucentLauncherClass");
+        let wc_launch = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(launcher_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: launcher_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_launch);
+
+        let tray_cls = wide("LucentTrayClass");
+        let wc_tray = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(tray_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: tray_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_tray);
+
+        let power_cls = wide("LucentPowerClass");
+        let wc_power = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(power_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: power_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_power);
+
+        let control_cls = wide("LucentControlClass");
+        let wc_control = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(control_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: control_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_control);
+
+        let winlist_cls = wide("LucentWinListClass");
+        let wc_winlist = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(winlist_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: winlist_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_winlist);
+
+        let preview_brush = CreateSolidBrush(0x001E_1816); // Dark obsidian #16181E frame behind live GPU preview
+        let preview_cls = wide("LucentPreviewClass");
+        let wc_preview = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(preview_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: preview_brush,
+            lpszMenuName: null(),
+            lpszClassName: preview_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_preview);
+
+        let dock_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            dock_cls.as_ptr(),
+            wide("Lucent Rust Dock").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            680,
+            96,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let launcher_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            launcher_cls.as_ptr(),
+            wide("Lucent Quick Search").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            LAUNCHER_W,
+            LAUNCHER_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let tray_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            tray_cls.as_ptr(),
+            wide("Lucent Hidden Icons").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            200,
+            120,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let power_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            power_cls.as_ptr(),
+            wide("Lucent Battery & Power").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            POWER_W,
+            POWER_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let control_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            control_cls.as_ptr(),
+            wide("Lucent Quick Controls").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            CTRL_W,
+            CTRL_H_COMPACT,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let winlist_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            winlist_cls.as_ptr(),
+            wide("Lucent Window Picker").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            WINLIST_W,
+            180,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let preview_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            preview_cls.as_ptr(),
+            wide("Lucent Live Preview").as_ptr(),
+            WS_POPUP | WS_BORDER,
+            0,
+            0,
+            352,
+            240,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if !preview_hwnd.is_null() {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                preview_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &corner as *const _ as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let border_col: u32 = 0x0058_4B42; // Subtle cool glass border (BGR)
+            let _ = DwmSetWindowAttribute(
+                preview_hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                &border_col as *const _ as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+
+        if dock_hwnd.is_null() {
+            taskbar::restore_for_exit();
+            CloseHandle(mutex);
+            return;
+        }
+
+        // Enable Drag & Drop pinning onto the dock (also allow drops from standard Explorer even if elevated!)
+        DragAcceptFiles(dock_hwnd, 1);
+        ChangeWindowMessageFilterEx(dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
+        ChangeWindowMessageFilterEx(dock_hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
+
+        // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar)
+        winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE);
+
+        let mut telemetry = Telemetry::new();
+        let mut sys = telemetry.read();
+        if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
+            sys.wifi_on = w_on;
+            sys.bt_on = b_on;
+        }
+        let pinned = apps::load_pinned();
+        let items = apps::collect_dock_items(&pinned);
+        let screen_rect = primary_monitor_rect();
+        let sw = screen_rect.right - screen_rect.left;
+        let metrics = DockMetrics::compute(items.len(), sys.battery_pct.is_some(), sw);
+        let scales = vec![1.0; items.len()];
+        let target_scales = vec![1.0; items.len()];
+
+        let auto_hide_dock = apps::load_auto_hide_dock();
+        APP.with(|a| {
+            *a.borrow_mut() = Some(DockApp {
+                dock_hwnd,
+                launcher_hwnd,
+                tray_hwnd,
+                power_hwnd,
+                control_hwnd,
+                winlist_hwnd,
+                preview_hwnd,
+                preview_brush,
+                text: TextPainter::new(),
+                telemetry,
+                sys,
+                icons: IconCache::new(),
+                pinned,
+                items,
+                metrics,
+                scales,
+                target_scales,
+                screen_rect,
+                hover: DockHit::None,
+                cursor_x: 0.0,
+                cursor_inside: false,
+                tracking_mouse: false,
+                animating: false,
+                last_anim: Instant::now(),
+                auto_hide_dock,
+                dock_hidden_for_fullscreen: false,
+                dock_slide: 0.0,
+                dock_slide_target: 0.0,
+                last_dock_active: Instant::now(),
+                menu_open: false,
+                vol_click_pending: false,
+                bat_click_pending: false,
+                term_click_pending: false,
+                drag: None,
+                context_app_idx: None,
+                launcher_open: false,
+                last_launcher_close: Instant::now() - std::time::Duration::from_secs(5),
+                search_index: Vec::new(),
+                search_query: String::new(),
+                search_selected: 0,
+                launcher_hover: LauncherHit::None,
+                tracking_launcher_mouse: false,
+                tray_open: false,
+                last_tray_close: Instant::now() - std::time::Duration::from_secs(5),
+                tray_entries: Vec::new(),
+                tray_hover: None,
+                tracking_tray_mouse: false,
+                power_open: false,
+                last_power_close: Instant::now() - std::time::Duration::from_secs(5),
+                power_hover: PowerHit::None,
+                power_confirm: None,
+                brightness_dragging: false,
+                tracking_power_mouse: false,
+                control_open: false,
+                control_page: ControlPage::Main,
+                control_expanded: false,
+                last_control_close: Instant::now() - std::time::Duration::from_secs(5),
+                control_hover: ControlHit::None,
+                volume_dragging: false,
+                tracking_control_mouse: false,
+                wifi_networks: Vec::new(),
+                bt_devices: Vec::new(),
+                control_sub_scroll: 0,
+                control_status: String::new(),
+                wifi_pw_ssid: None,
+                wifi_pw_text: String::new(),
+                bt_op_gen: 0,
+                bt_op_busy: false,
+                wifi_op_gen: 0,
+                wifi_op_busy: false,
+                speed_handle: None,
+                speed_snapshot: SpeedTestSnapshot::default(),
+                speed_gen: 0,
+                speed_return_page: ControlPage::Main,
+                radio_poll_ticks: 0,
+                winlist_open: false,
+                winlist_by_hover: false,
+                last_winlist_close: Instant::now() - std::time::Duration::from_secs(5),
+                winlist_last_hover: Instant::now(),
+                winlist_app_key: String::new(),
+                winlist_app_label: String::new(),
+                winlist_launch_path: String::new(),
+                winlist_entries: Vec::new(),
+                winlist_hover: WinListHit::None,
+                winlist_rect: (0, 0, 0, 0),
+                winlist_pending_idx: None,
+                tracking_winlist_mouse: false,
+                preview_open: false,
+                preview_from_dock: false,
+                preview_thumb: 0,
+                preview_target_hwnd: null_mut(),
+                preview_rect: (0, 0, 0, 0),
+                preview_last_hover: Instant::now(),
+                preview_title: String::new(),
+                preview_app_key: String::new(),
+                preview_launch_path: String::new(),
+                preview_close_hover: false,
+                tracking_preview_mouse: false,
+                preview_pending_row: None,
+                single_preview_pending_idx: None,
+                dock_dib: DibSurface::empty(),
+                launcher_dib: DibSurface::empty(),
+                tray_dib: DibSurface::empty(),
+                power_dib: DibSurface::empty(),
+                control_dib: DibSurface::empty(),
+                winlist_dib: DibSurface::empty(),
+                preview_hdr_dib: DibSurface::empty(),
+                last_dock_rect: (0, 0, 0, 0),
+                dock_shown: false,
+            });
+        });
+
+        with_app(|app| app.redraw_dock());
+
+        // Gentle 1 Hz poll for live clock/stats/apps + crisp 65 ms edge-peek watcher for instant auto-hide
+        SetTimer(dock_hwnd, TIMER_POLL, 1000, None);
+        SetTimer(dock_hwnd, TIMER_PEEK, 65, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        winkey::stop();
+        taskbar::restore_for_exit();
+        CloseHandle(mutex);
+    }
+}
+
+fn render_preview_bmp(path: &str) {
+    let w: i32 = 1280;
+    let h: i32 = 540;
+    let make_bg = || -> Vec<u8> {
+        let mut bg = vec![0u8; (w * h * 4) as usize];
+        // Stylized dark-teal & deep-indigo desktop wallpaper gradient
+        for y in 0..h {
+            let fy = y as f32 / h as f32;
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let glow1 =
+                    (1.0 - ((fx - 0.25).powi(2) + (fy - 0.42).powi(2)).sqrt() * 1.45).max(0.0);
+                let glow2 =
+                    (1.0 - ((fx - 0.78).powi(2) + (fy - 0.62).powi(2)).sqrt() * 1.35).max(0.0);
+                let r = (14.0 + glow1 * 38.0 + glow2 * 52.0 + fy * 12.0).min(255.0) as u8;
+                let g = (20.0 + glow1 * 76.0 + glow2 * 26.0 + fy * 16.0).min(255.0) as u8;
+                let b = (34.0 + glow1 * 96.0 + glow2 * 84.0 + (1.0 - fy) * 18.0).min(255.0) as u8;
+                let idx = ((y * w + x) * 4) as usize;
+                bg[idx] = b;
+                bg[idx + 1] = g;
+                bg[idx + 2] = r;
+                bg[idx + 3] = 255;
+            }
+        }
+        bg
+    };
+
+    // Privacy-safe demo dock items (standard Windows apps only, no personal windows or PFPs)
+    let mut demo_pinned: Vec<(String, String)> = vec![
+        ("File Explorer".into(), "C:\\Windows\\explorer.exe".into()),
+    ];
+    for (name, candidates) in [
+        (
+            "Google Chrome",
+            &[
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+            ][..],
+        ),
+        (
+            "Microsoft Edge",
+            &["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"][..],
+        ),
+        ("Notepad", &["C:\\Windows\\System32\\notepad.exe"][..]),
+        ("Task Manager", &["C:\\Windows\\System32\\Taskmgr.exe"][..]),
+    ] {
+        if let Some(p) = candidates.iter().find(|p| std::path::Path::new(p).exists()) {
+            demo_pinned.push((name.into(), (*p).into()));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let wt = format!("{local}\\Microsoft\\WindowsApps\\wt.exe");
+        if std::path::Path::new(&wt).exists() {
+            demo_pinned.push(("Terminal".into(), wt));
+        }
+    }
+    let items: Vec<DockItem> = demo_pinned
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, lp))| DockItem {
+            key: lp.to_ascii_lowercase(),
+            label,
+            launch_path: lp,
+            pinned: true,
+            hwnds: if i == 1 {
+                vec![1 as HWND, 2 as HWND]
+            } else if i == 0 || i == 2 {
+                vec![3 as HWND]
+            } else {
+                Vec::new()
+            },
+            active: i == 1,
+            profile_aumid: None,
+            live_hicon: 0,
+        })
+        .collect();
+
+    let metrics = DockMetrics::compute(items.len(), true, w);
+    let mut scales = vec![1.0f32; items.len()];
+    if items.len() > 2 {
+        scales[0] = 0.92;
+        scales[1] = 1.24;
+        scales[2] = 0.92;
+    }
+
+    let sys_demo = SysSnapshot {
+        cpu_pct: 6,
+        ram_pct: 42,
+        battery_pct: Some(78),
+        charging: false,
+        battery_life_secs: Some(4 * 3600 + 25 * 60),
+        energy_saver: false,
+        night_light: true,
+        brightness_pct: Some(72),
+        wifi_on: true,
+        wifi_connected: true,
+        wifi_ssid: "Home_5G".to_string(),
+        bt_on: true,
+        volume_pct: 64,
+        muted: false,
+        time_str: "2:15 PM".to_string(),
+        date_str: "Mon, Dec 14".to_string(),
+    };
+
+    let demo_nets = vec![
+        sysinfo::WifiNetwork {
+            ssid: "Home_5G".to_string(),
+            profile_name: "Home_5G".to_string(),
+            signal_pct: 96,
+            secured: true,
+            connected: true,
+            has_profile: true,
+        },
+        sysinfo::WifiNetwork {
+            ssid: "Studio_WiFi".to_string(),
+            profile_name: "Studio_WiFi".to_string(),
+            signal_pct: 74,
+            secured: true,
+            connected: false,
+            has_profile: true,
+        },
+        sysinfo::WifiNetwork {
+            ssid: "Workspace_5G".to_string(),
+            profile_name: String::new(),
+            signal_pct: 58,
+            secured: true,
+            connected: false,
+            has_profile: false,
+        },
+        sysinfo::WifiNetwork {
+            ssid: "Cafe_Guest".to_string(),
+            profile_name: String::new(),
+            signal_pct: 42,
+            secured: false,
+            connected: false,
+            has_profile: false,
+        },
+    ];
+    let demo_bt = vec![
+        BtDevice {
+            name: "WH-1000XM5".to_string(),
+            address: 0,
+            connected: true,
+            is_audio: true,
+        },
+        BtDevice {
+            name: "Studio Buds Pro".to_string(),
+            address: 1,
+            connected: false,
+            is_audio: true,
+        },
+        BtDevice {
+            name: "Keychron K2".to_string(),
+            address: 2,
+            connected: false,
+            is_audio: false,
+        },
+    ];
+    let demo_speed = SpeedTestSnapshot {
+        phase: SpeedPhase::Done,
+        progress: 1.0,
+        hero_mbps: 248.0,
+        download_mbps: Some(248.0),
+        upload_mbps: Some(112.0),
+        idle_ms: Some(11.0),
+        loaded_ms: Some(24.0),
+        error_msg: String::new(),
+    };
+
+    let composite = |dst: &mut [u8], dw: i32, dh: i32, src: &[u8], sw: i32, sh: i32, ox: i32, oy: i32| {
+        for sy in 0..sh {
+            let dy = oy + sy;
+            if dy < 0 || dy >= dh {
+                continue;
+            }
+            for sx in 0..sw {
+                let dx = ox + sx;
+                if dx < 0 || dx >= dw {
+                    continue;
+                }
+                let si = ((sy * sw + sx) * 4) as usize;
+                let sa = src[si + 3] as f32 / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let inv = 1.0 - sa;
+                let di = ((dy * dw + dx) * 4) as usize;
+                dst[di] = (src[si] as f32 + dst[di] as f32 * inv).min(255.0) as u8;
+                dst[di + 1] = (src[si + 1] as f32 + dst[di + 1] as f32 * inv).min(255.0) as u8;
+                dst[di + 2] = (src[si + 2] as f32 + dst[di + 2] as f32 * inv).min(255.0) as u8;
+            }
+        }
+    };
+
+    let write_bmp = |out_path: &str, bg: &[u8]| {
+        let img_bytes = (w * h * 4) as u32;
+        let file_size = 54 + img_bytes;
+        let mut bmp = Vec::with_capacity(file_size as usize);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&(-h).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&img_bytes.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(bg);
+        let _ = std::fs::write(out_path, bmp);
+    };
+
+    let mut icons = IconCache::new();
+    let mut dock_buf = vec![0u8; (metrics.canvas_w * metrics.canvas_h * 4) as usize];
+    let (cw_m, ch_m) = control_popup_size(ControlPage::Main, false);
+    let (cw_e, ch_e) = control_popup_size(ControlPage::Main, true);
+    let (cw_s, ch_s) = control_popup_size(ControlPage::Wifi, false);
+    let mut ctrl_main = vec![0u8; (cw_m * ch_m * 4) as usize];
+    let mut ctrl_exp = vec![0u8; (cw_e * ch_e * 4) as usize];
+    let mut ctrl_wifi = vec![0u8; (cw_s * ch_s * 4) as usize];
+    let mut ctrl_bt = vec![0u8; (cw_s * ch_s * 4) as usize];
+    let mut ctrl_speed = vec![0u8; (cw_s * ch_s * 4) as usize];
+    let mut power_buf = vec![0u8; (POWER_W * POWER_H * 4) as usize];
+
+    let dock_x = (w - metrics.canvas_w) / 2;
+    let dock_y = h - metrics.canvas_h - DOCK_BOTTOM_MARGIN;
+
+    unsafe {
+        let text = TextPainter::new();
+
+        // Image 1: Hero Showcase (Quick Controls + Inline Wi-Fi + Built-in Speed Test + Dock)
+        render_dock(
+            &mut dock_buf,
+            &metrics,
+            &items,
+            &mut icons,
+            &scales,
+            &sys_demo,
+            DockHit::Volume,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            &text,
+        );
+        render_control_popup(
+            &mut ctrl_main,
+            &sys_demo,
+            ControlPage::Main,
+            ControlHit::SpeedTest,
+            false,
+            &demo_nets,
+            &demo_bt,
+            0,
+            "",
+            None,
+            0,
+            &demo_speed,
+            &text,
+        );
+        render_control_popup(
+            &mut ctrl_wifi,
+            &sys_demo,
+            ControlPage::Wifi,
+            ControlHit::SubItem(1),
+            false,
+            &demo_nets,
+            &demo_bt,
+            0,
+            "",
+            None,
+            0,
+            &demo_speed,
+            &text,
+        );
+        render_control_popup(
+            &mut ctrl_speed,
+            &sys_demo,
+            ControlPage::SpeedTest,
+            ControlHit::None,
+            false,
+            &demo_nets,
+            &demo_bt,
+            0,
+            "",
+            None,
+            0,
+            &demo_speed,
+            &text,
+        );
+
+        let mut bg1 = make_bg();
+        composite(&mut bg1, w, h, &ctrl_main, cw_m, ch_m, 45, dock_y + metrics.pill_y - ch_m + 4);
+        composite(&mut bg1, w, h, &ctrl_wifi, cw_s, ch_s, 460, dock_y + metrics.pill_y - ch_s + 4);
+        composite(&mut bg1, w, h, &ctrl_speed, cw_s, ch_s, 875, dock_y + metrics.pill_y - ch_s + 4);
+        composite(&mut bg1, w, h, &dock_buf, metrics.canvas_w, metrics.canvas_h, dock_x, dock_y);
+        write_bmp(path, &bg1);
+
+        // Image 2: Power & Controls Showcase (Battery/Brightness/NightLight + Expanded Quick Controls + Bluetooth + Pinned Dock)
+        let mut sys_es = sys_demo.clone();
+        sys_es.energy_saver = true;
+        render_dock(
+            &mut dock_buf,
+            &metrics,
+            &items,
+            &mut icons,
+            &vec![1.0f32; items.len()],
+            &sys_es,
+            DockHit::Battery,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            &text,
+        );
+        render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, &text);
+        render_control_popup(
+            &mut ctrl_exp,
+            &sys_demo,
+            ControlPage::Main,
+            ControlHit::More,
+            true,
+            &demo_nets,
+            &demo_bt,
+            0,
+            "",
+            None,
+            0,
+            &demo_speed,
+            &text,
+        );
+        render_control_popup(
+            &mut ctrl_bt,
+            &sys_demo,
+            ControlPage::Bluetooth,
+            ControlHit::SubItem(1),
+            false,
+            &demo_nets,
+            &demo_bt,
+            0,
+            "",
+            None,
+            0,
+            &demo_speed,
+            &text,
+        );
+
+        let mut bg2 = make_bg();
+        composite(&mut bg2, w, h, &power_buf, POWER_W, POWER_H, 40, dock_y + metrics.pill_y - POWER_H + 4);
+        composite(&mut bg2, w, h, &ctrl_exp, cw_e, ch_e, 460, dock_y + metrics.pill_y - ch_e + 4);
+        composite(&mut bg2, w, h, &ctrl_bt, cw_s, ch_s, 875, dock_y + metrics.pill_y - ch_s + 4);
+        composite(&mut bg2, w, h, &dock_buf, metrics.canvas_w, metrics.canvas_h, dock_x, dock_y);
+
+        let alt_path = if let Some(stem) = path.strip_suffix(".bmp") {
+            format!("{stem}_power.bmp")
+        } else {
+            format!("{path}_power.bmp")
+        };
+        write_bmp(&alt_path, &bg2);
+    }
+}

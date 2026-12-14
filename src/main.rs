@@ -141,12 +141,12 @@ const CMD_TB_NATIVE: usize = 2003;
 const CMD_TOGGLE_AUTOHIDE_DOCK: usize = 2004;
 const CMD_TOGGLE_WINKEY: usize = 2005;
 const CMD_TOGGLE_AUTOSTART: usize = 2006;
-const CMD_RESTORE_TB_NOW: usize = 2007;
 const CMD_EXIT: usize = 2008;
 const CMD_SIZE_85: usize = 2009;
 const CMD_SIZE_100: usize = 2010;
 const CMD_SIZE_115: usize = 2011;
 const CMD_SIZE_130: usize = 2012;
+const CMD_TOGGLE_SHOW_PIN_TAB: usize = 2013;
 
 const CMD_APP_NEW: usize = 3001;
 const CMD_APP_PIN: usize = 3002;
@@ -332,6 +332,7 @@ struct DockApp {
 
     auto_hide_dock: bool,
     dock_size_pct: u32,
+    show_pin_tab: bool,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -746,11 +747,15 @@ impl DockApp {
         // Guard against missed WM_MOUSELEAVE (e.g. after hide or another topmost popup):
         // if cursor is clearly outside the dock bounds or dock is hiding, clear stuck hover cleanly.
         if (!cursor_in_bounds || self.dock_slide_target >= 0.5) && self.cursor_inside {
+            let had_hover = self.hover != DockHit::None;
             self.cursor_inside = false;
             self.tracking_mouse = false;
             self.hover = DockHit::None;
             self.cancel_single_preview_hover();
             self.update_hover_targets();
+            if had_hover && self.dock_shown {
+                self.redraw_dock();
+            }
         }
 
         if at_bottom_edge || keep_open {
@@ -867,6 +872,7 @@ impl DockApp {
                 &self.sys,
                 self.hover,
                 self.auto_hide_dock,
+                self.show_pin_tab,
                 self.launcher_open,
                 self.tray_open,
                 self.power_open,
@@ -2072,11 +2078,26 @@ impl DockApp {
         );
         add(
             CMD_TB_NATIVE,
-            "Windows Taskbar: Visible",
+            "Windows Taskbar: Visible (Ctrl+Alt+Shift+R)",
             mode == TaskbarMode::Native,
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        add(CMD_TOGGLE_AUTOHIDE_DOCK, "Auto-Hide Dock", self.auto_hide_dock);
+        add(
+            CMD_TOGGLE_WINKEY,
+            "Use Custom Quick Search (Win Key)",
+            winkey::is_winkey_enabled(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(
+            CMD_TOGGLE_AUTOHIDE_DOCK,
+            "Pin Dock (Always Visible)",
+            !self.auto_hide_dock,
+        );
+        add(
+            CMD_TOGGLE_SHOW_PIN_TAB,
+            "Show Top Pin Tab",
+            self.show_pin_tab,
+        );
         let size_menu = CreatePopupMenu();
         if !size_menu.is_null() {
             for (id, label, pct) in [
@@ -2093,17 +2114,11 @@ impl DockApp {
             AppendMenuW(menu, MF_POPUP, size_menu as usize, sz_lbl.as_ptr());
         }
         add(
-            CMD_TOGGLE_WINKEY,
-            "Use Custom Quick Search (Win Key)",
-            winkey::is_winkey_enabled(),
-        );
-        add(
             CMD_TOGGLE_AUTOSTART,
             "Instant Auto-Start on Login",
             autostart::is_enabled(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        add(CMD_RESTORE_TB_NOW, "Restore Windows Taskbar Now", false);
         add(CMD_EXIT, "Exit Lucent Rust", false);
         menu
     }
@@ -2139,17 +2154,25 @@ impl DockApp {
             }
             CMD_TB_HIDDEN => return MenuPostAction::SetTaskbar(TaskbarMode::CompletelyHidden),
             CMD_TB_AUTOHIDE => return MenuPostAction::SetTaskbar(TaskbarMode::AutoHide),
-            CMD_TB_NATIVE | CMD_RESTORE_TB_NOW => {
+            CMD_TB_NATIVE => {
                 return MenuPostAction::SetTaskbar(TaskbarMode::Native);
             }
             CMD_TOGGLE_AUTOHIDE_DOCK => {
                 self.auto_hide_dock = !self.auto_hide_dock;
-                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct);
+                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
                 self.last_dock_active = Instant::now();
                 if !self.auto_hide_dock {
                     self.dock_slide_target = 0.0;
                     self.start_anim();
                 }
+                self.redraw_dock();
+            }
+            CMD_TOGGLE_SHOW_PIN_TAB => {
+                self.show_pin_tab = !self.show_pin_tab;
+                if !self.show_pin_tab && self.hover == DockHit::PinDock {
+                    self.hover = DockHit::None;
+                }
+                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
                 self.redraw_dock();
             }
             CMD_SIZE_85 | CMD_SIZE_100 | CMD_SIZE_115 | CMD_SIZE_130 => {
@@ -2161,7 +2184,7 @@ impl DockApp {
                 };
                 if self.dock_size_pct != pct {
                     self.dock_size_pct = pct;
-                    apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct);
+                    apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
                     self.handle_display_change();
                 }
             }
@@ -3678,7 +3701,7 @@ unsafe extern "system" fn dock_wnd_proc(
             let x = to_logical_f32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_f32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let start_drag = with_app(|app| {
-                if let DockHit::App(idx) = app.metrics.hit_test(x, y) {
+                if let DockHit::App(idx) = app.metrics.hit_test(x, y, app.show_pin_tab) {
                     app.drag = Some(DragState {
                         cur_idx: idx,
                         start_x: x,
@@ -3752,7 +3775,8 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
 
-                let h = app.metrics.hit_test(x, y);
+                let prev_hover = app.hover;
+                let h = app.metrics.hit_test(x, y, app.show_pin_tab);
                 app.hover = h;
                 // Auto-preview multi-window apps (220ms -> Window Picker) AND single-window running apps (550ms -> Live GPU Preview)!
                 if !app.launcher_open
@@ -3815,12 +3839,17 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
                 app.update_hover_targets();
+                if h != prev_hover {
+                    // Instant zero-latency hover highlight & tooltip redraw for ALL buttons (^, >_, CPU/RAM, Battery, Volume, Clock, Start, Pin, Desktop)!
+                    app.redraw_dock();
+                }
             });
             return 0;
         }
 
         WM_MOUSELEAVE => {
             with_app(|app| {
+                let had_hover = app.hover != DockHit::None;
                 app.tracking_mouse = false;
                 app.cursor_inside = false;
                 app.hover = DockHit::None;
@@ -3829,22 +3858,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 // Do NOT immediately close preview_from_dock on dock mouseleave so the user can move UP into the preview card!
                 // check_auto_hide() closes it cleanly ~260ms after cursor leaves both preview card and bridge.
                 app.update_hover_targets();
-            });
-            return 0;
-        }
-
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as u16 as i16) as i32;
-            with_app(|app| {
-                if matches!(app.hover, DockHit::Volume | DockHit::SysStats) {
-                    app.cancel_vol_click();
-                    app.last_dock_active = Instant::now();
-                    let step = if delta > 0 { 4 } else { -4 };
-                    if let Some((vol, muted)) = app.telemetry.adjust_volume(step) {
-                        app.sys.volume_pct = vol;
-                        app.sys.muted = muted;
-                        app.redraw_dock();
-                    }
+                if had_hover && app.dock_shown {
+                    app.redraw_dock();
                 }
             });
             return 0;
@@ -3881,7 +3896,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 ShowDesktop,
             }
             let action = with_app(|app| {
-                let hit = app.metrics.hit_test(x, y);
+                let hit = app.metrics.hit_test(x, y, app.show_pin_tab);
                 if hit != DockHit::Volume {
                     app.cancel_vol_click();
                 }
@@ -4037,7 +4052,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_control();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
-                        apps::save_dock_settings(app.auto_hide_dock, app.dock_size_pct);
+                        apps::save_dock_settings(app.auto_hide_dock, app.dock_size_pct, app.show_pin_tab);
                         app.last_dock_active = Instant::now();
                         if !app.auto_hide_dock {
                             app.dock_slide_target = 0.0;
@@ -4119,7 +4134,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.close_control();
                 app.close_winlist();
                 app.cancel_winlist_hover();
-                app.metrics.hit_test(x, y) == DockHit::TermBtn
+                app.metrics.hit_test(x, y, app.show_pin_tab) == DockHit::TermBtn
             })
             .unwrap_or(false);
 
@@ -4167,7 +4182,7 @@ unsafe extern "system" fn dock_wnd_proc(
             // Build standard dock menu inside a short borrow, then drop borrow BEFORE modal TrackPopupMenu!
             let menu = with_app(|app| {
                 app.menu_open = true;
-                let app_idx = match app.metrics.hit_test(x, y) {
+                let app_idx = match app.metrics.hit_test(x, y, app.show_pin_tab) {
                     DockHit::App(i) => Some(i),
                     _ => None,
                 };
@@ -4900,6 +4915,7 @@ fn main() {
                 last_anim: Instant::now(),
                 auto_hide_dock: dock_settings.auto_hide_dock,
                 dock_size_pct: dock_settings.dock_size_pct,
+                show_pin_tab: dock_settings.show_pin_tab,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -5261,6 +5277,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &sys_demo,
             DockHit::Volume,
             true,
+            true,
             false,
             false,
             false,
@@ -5333,6 +5350,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &sys_es,
             DockHit::Battery,
             false,
+            true,
             false,
             false,
             true,

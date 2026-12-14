@@ -43,9 +43,9 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 1. **Run:** launch `lucent-rust.exe`. Your native Windows taskbar is hidden automatically without modifying system files.
 2. **Pin & arrange apps:** drag `.exe` / `.lnk` shortcuts onto the dock to pin them, or click-and-hold (or touchpad double-tap-and-hold) any dock icon to reorder it.
-3. **Auto-hide or pin the dock:** click the small **Yellow / Green pin tab** protruding above the divider between the Clock and Show Desktop — **Yellow** = Auto-Hide (reveals only when your cursor hits the bottommost pixel of the screen), **Green** = Always Visible.
+3. **Pin or auto-hide the dock:** click the small **Yellow / Green pin tab** protruding above the divider between the Clock and Show Desktop — **Yellow** = Auto-Hide (reveals only when your cursor hits the bottommost pixel of the screen), **Green** = Always Visible — or right-click the dock → **Pin Dock (Always Visible)** (you can also hide the top pin tab via **Show Top Pin Tab**).
 4. **Instant auto-start (optional):** right-click the dock → **Instant Auto-Start on Login** to register a zero-delay Windows Scheduled Task (`LucentRustInstantStart`) so the dock appears before the native taskbar can flash on boot.
-5. **Emergency taskbar restore:** press **`Ctrl + Alt + Shift + R`** at any time, right-click → **Restore Windows Taskbar Now**, or run `lucent-rust.exe --restore-taskbar`.
+5. **Show or restore the Windows taskbar:** press **`Ctrl + Alt + Shift + R`** at any time, right-click the dock → **Windows Taskbar: Visible (Ctrl+Alt+Shift+R)**, or run `lucent-rust.exe --restore-taskbar`.
 
 <p align="center">
   <img src="docs/previews/power-and-bluetooth.png" alt="Lucent Rust Battery and Power popup with brightness slider, Energy Saver, Night Light, expanded Quick Controls drawer, and Bluetooth audio controls" width="880">
@@ -69,19 +69,19 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 ## Controls
 
-| Element | Single-Click | Double-Click | Right-Click / Scroll |
+| Element | Single-Click | Double-Click | Right-Click |
 | --- | --- | --- | --- |
 | **Start button** | Native Windows Start Menu *(or optional built-in Quick Search)* | — | Dock menu |
 | **App icons** | Focus / minimize / open Window Picker (multi-window) | — | Open new / Pin / Unpin / Close; drag to reorder or auto-pin |
-| **Hidden Icons (`^`)** | Open hidden tray apps popup | — | Tray app menu (Open / Pin / Quit) |
+| **Hidden Icons (`^`)** | Open hidden tray apps popup | — | Dock menu *(right-click icons inside popup for Open / Pin / Quit)* |
 | **Quick Terminal (`>_`)** | Open PowerShell | Open PowerShell (Admin) | Choose Command Prompt or PowerShell (normal / Admin) |
-| **CPU / RAM** | Open Task Manager (Processes) | Open Task Manager on **Performance** tab | Scroll wheel adjusts master volume (`±4%`) |
+| **CPU / RAM** | Open Task Manager (Processes) | Open Task Manager on **Performance** tab | Dock menu |
 | **Battery** | Open Battery & Power popup (Brightness, Energy Saver, Night Light, Power) | Toggle **Energy Saver** ON / OFF | Dock menu *(scroll inside popup adjusts brightness ±5%)* |
-| **Volume / Wireless** | Open Quick Control Center | Toggle **Mute / Unmute** | Scroll wheel adjusts master volume (`±4%`) |
+| **Volume / Wireless** | Open Quick Control Center *(slider & scroll adjust volume inside popup)* | Toggle **Mute / Unmute** | Dock menu |
 | **Clock / Date** | Open Windows Calendar & Notifications (`Win+N`) | — | Dock menu |
-| **Top Pin Tab (Yellow / Green)** | Toggle **Auto-Hide** (Yellow) vs **Always Visible** (Green) | — | Dock menu |
+| **Top Pin Tab (Yellow / Green)** | Toggle **Auto-Hide** (Yellow) vs **Always Visible** (Green) *(can be hidden in Dock menu)* | — | Dock menu |
 | **Far-Right Sliver** | Show Desktop (`Win+D`) | — | Dock menu |
-| **Emergency Escape** | — | — | **`Ctrl + Alt + Shift + R`** restores native Windows taskbar immediately |
+| **Emergency Escape** | — | — | **`Ctrl + Alt + Shift + R`** switches Windows Taskbar to Visible immediately |
 
 ## Safety & native taskbar recovery
 

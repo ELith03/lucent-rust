@@ -1812,11 +1812,13 @@ fn settings_file() -> Option<PathBuf> {
 pub struct DockSettings {
     pub auto_hide_dock: bool,
     pub dock_size_pct: u32, // 85, 100, 115, or 130 (multiplied on top of Windows monitor DPI)
+    pub show_pin_tab: bool, // Show/hide the protruding Yellow/Green auto-hide pin tab on top of dock
 }
 
 pub fn load_dock_settings() -> DockSettings {
     let mut auto_hide_dock = true;
     let mut dock_size_pct = 100u32;
+    let mut show_pin_tab = true;
     if let Some(path) = settings_file() {
         if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
@@ -1828,6 +1830,8 @@ pub fn load_dock_settings() -> DockSettings {
                             dock_size_pct = n;
                         }
                     }
+                } else if let Some(val) = line.strip_prefix("show_pin_tab=") {
+                    show_pin_tab = val.trim() != "0" && !val.trim().eq_ignore_ascii_case("false");
                 }
             }
         }
@@ -1835,10 +1839,11 @@ pub fn load_dock_settings() -> DockSettings {
     DockSettings {
         auto_hide_dock,
         dock_size_pct,
+        show_pin_tab,
     }
 }
 
-pub fn save_dock_settings(auto_hide_dock: bool, dock_size_pct: u32) {
+pub fn save_dock_settings(auto_hide_dock: bool, dock_size_pct: u32, show_pin_tab: bool) {
     if let Some(path) = settings_file() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1846,9 +1851,10 @@ pub fn save_dock_settings(auto_hide_dock: bool, dock_size_pct: u32) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\n",
                 if auto_hide_dock { 1 } else { 0 },
-                dock_size_pct
+                dock_size_pct,
+                if show_pin_tab { 1 } else { 0 }
             ),
         );
     }

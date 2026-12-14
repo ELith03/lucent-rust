@@ -191,7 +191,7 @@ impl DockMetrics {
         self.apps_start_x + (idx as f32) * (SLOT_W + SLOT_GAP) + SLOT_W * 0.5
     }
 
-    pub fn hit_test(&self, px: f32, py: f32) -> DockHit {
+    pub fn hit_test(&self, px: f32, py: f32, show_pin_tab: bool) -> DockHit {
         let in_r = |r: [f32; 4]| {
             r[2] > 0.0 && px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3]
         };
@@ -221,7 +221,7 @@ impl DockMetrics {
         }
 
         // Check top-edge Auto-Hide/Pin toggle tab BEFORE Clock/ShowDesktop so it's always easy to click!
-        if in_r(self.pin_rect) {
+        if show_pin_tab && in_r(self.pin_rect) {
             return DockHit::PinDock;
         }
         if in_r(self.start_rect) {
@@ -1414,6 +1414,7 @@ pub unsafe fn render_dock(
     sys: &SysSnapshot,
     hover: DockHit,
     auto_hide_dock: bool,
+    show_pin_tab: bool,
     launcher_open: bool,
     tray_open: bool,
     power_open: bool,
@@ -1953,53 +1954,55 @@ pub unsafe fn render_dock(
 
     // 6c. Top-edge popping Auto-Hide / Never-Hide Toggle Tab right above the `|` divider:
     //     Yellow = Auto-Hide | Green = Never Hide (Pinned)
-    let pr = metrics.pin_rect;
-    let pin_hov = hover == DockHit::PinDock;
-    let lift = if pin_hov { 1.5 } else { 0.0 };
-    let py_tab = pr[1] - lift;
-    let (rim_col, fill_col, icon_col) = if auto_hide_dock {
-        // Yellow: Auto-Hide
-        (
-            [255, 214, 10, if pin_hov { 235 } else { 175 }],
-            [36, 32, 18, if pin_hov { 242 } else { 228 }],
-            [255, 218, 52, 255],
-        )
-    } else {
-        // Green: Never Hide (Pinned)
-        (
-            [48, 209, 88, if pin_hov { 235 } else { 175 }],
-            [18, 36, 24, if pin_hov { 242 } else { 228 }],
-            [72, 232, 114, 255],
-        )
-    };
-    // Subtle outer shadow + glowing colored border + dark obsidian glass core + inner tint
-    fill_rrect(dst, cw, ch, pr[0] - 1.0, py_tab - 1.0, pr[2] + 2.0, pr[3] + 2.0, 9.5, [0, 0, 0, 95]);
-    fill_rrect(dst, cw, ch, pr[0], py_tab, pr[2], pr[3], 8.5, rim_col);
-    fill_rrect(dst, cw, ch, pr[0] + 1.1, py_tab + 1.1, pr[2] - 2.2, pr[3] - 2.2, 7.5, fill_col);
-    let tint = if auto_hide_dock {
-        [255, 204, 10, if pin_hov { 58 } else { 32 }]
-    } else {
-        [48, 209, 88, if pin_hov { 62 } else { 34 }]
-    };
-    fill_rrect(dst, cw, ch, pr[0] + 1.1, py_tab + 1.1, pr[2] - 2.2, pr[3] - 2.2, 7.5, tint);
-    draw_pin_icon(
-        dst,
-        cw,
-        ch,
-        pr[0] + pr[2] * 0.5,
-        py_tab + pr[3] * 0.5,
-        !auto_hide_dock,
-        icon_col,
-    );
-    if pin_hov {
-        tooltip = Some((
+    if show_pin_tab {
+        let pr = metrics.pin_rect;
+        let pin_hov = hover == DockHit::PinDock;
+        let lift = if pin_hov { 1.5 } else { 0.0 };
+        let py_tab = pr[1] - lift;
+        let (rim_col, fill_col, icon_col) = if auto_hide_dock {
+            // Yellow: Auto-Hide
+            (
+                [255, 214, 10, if pin_hov { 235 } else { 175 }],
+                [36, 32, 18, if pin_hov { 242 } else { 228 }],
+                [255, 218, 52, 255],
+            )
+        } else {
+            // Green: Never Hide (Pinned)
+            (
+                [48, 209, 88, if pin_hov { 235 } else { 175 }],
+                [18, 36, 24, if pin_hov { 242 } else { 228 }],
+                [72, 232, 114, 255],
+            )
+        };
+        // Subtle outer shadow + glowing colored border + dark obsidian glass core + inner tint
+        fill_rrect(dst, cw, ch, pr[0] - 1.0, py_tab - 1.0, pr[2] + 2.0, pr[3] + 2.0, 9.5, [0, 0, 0, 95]);
+        fill_rrect(dst, cw, ch, pr[0], py_tab, pr[2], pr[3], 8.5, rim_col);
+        fill_rrect(dst, cw, ch, pr[0] + 1.1, py_tab + 1.1, pr[2] - 2.2, pr[3] - 2.2, 7.5, fill_col);
+        let tint = if auto_hide_dock {
+            [255, 204, 10, if pin_hov { 58 } else { 32 }]
+        } else {
+            [48, 209, 88, if pin_hov { 62 } else { 34 }]
+        };
+        fill_rrect(dst, cw, ch, pr[0] + 1.1, py_tab + 1.1, pr[2] - 2.2, pr[3] - 2.2, 7.5, tint);
+        draw_pin_icon(
+            dst,
+            cw,
+            ch,
             pr[0] + pr[2] * 0.5,
-            if auto_hide_dock {
-                "Auto-Hide (Click to Pin)"
-            } else {
-                "Always Visible (Click to Auto-Hide)"
-            },
-        ));
+            py_tab + pr[3] * 0.5,
+            !auto_hide_dock,
+            icon_col,
+        );
+        if pin_hov {
+            tooltip = Some((
+                pr[0] + pr[2] * 0.5,
+                if auto_hide_dock {
+                    "Auto-Hide (Click to Pin)"
+                } else {
+                    "Always Visible (Click to Auto-Hide)"
+                },
+            ));
+        }
     }
 
     // 7. Floating Tooltip Label Pill right above the hovered item (never clips, overflows, or panics!)

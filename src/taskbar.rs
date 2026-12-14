@@ -497,7 +497,20 @@ pub fn apply(mode: TaskbarMode) {
             // Update mode BEFORE showing taskbars so the watcher never re-hides them.
             CURRENT_MODE.store(0, Ordering::SeqCst);
             NEEDS_AUTOHIDE_SYNC.store(false, Ordering::SeqCst);
-            restore();
+            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            show_all();
+            let primary = find_primary_taskbar();
+            if !primary.is_null() {
+                // Explicitly disable Windows auto-hide so "Visible" is genuinely always visible
+                // (distinct from "Windows Taskbar: Auto-Hide")!
+                let cur = get_state_for(primary);
+                let visible_state = (cur & ABS_ALWAYSONTOP) & !ABS_AUTOHIDE;
+                if (cur & ABS_AUTOHIDE) != 0 {
+                    set_state_for(primary, visible_state);
+                }
+                ORIGINAL_STATE.store(visible_state, Ordering::SeqCst);
+            }
+            clear_persisted();
         }
         TaskbarMode::AutoHide => {
             CURRENT_MODE.store(1, Ordering::SeqCst);

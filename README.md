@@ -72,7 +72,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | **App icons** | Focus / minimize / open Window Picker (multi-window) | — | Open new / Pin / Unpin / Close; drag to reorder or auto-pin |
 | **Hidden Icons (`^`)** | Open hidden tray apps popup | — | Tray app menu (Open / Pin / Quit) |
 | **Quick Terminal (`>_`)** | Open PowerShell | Open PowerShell (Admin) | Choose Command Prompt or PowerShell (normal / Admin) |
-| **CPU / RAM** | Open Task Manager | — | Scroll wheel adjusts master volume (`±4%`) |
+| **CPU / RAM** | Open Task Manager (Processes) | Open Task Manager on **Performance** tab | Scroll wheel adjusts master volume (`±4%`) |
 | **Battery** | Open Battery & Power popup (Brightness, Energy Saver, Night Light, Power) | Toggle **Energy Saver** ON / OFF | Dock menu *(scroll inside popup adjusts brightness ±5%)* |
 | **Volume / Wireless** | Open Quick Control Center | Toggle **Mute / Unmute** | Scroll wheel adjusts master volume (`±4%`) |
 | **Clock / Date** | Open Windows Calendar & Notifications (`Win+N`) | — | Dock menu |

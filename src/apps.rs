@@ -37,12 +37,13 @@ use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
-    SwitchToThisWindow, DI_NORMAL, GCLP_HICON, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, ICON_BIG,
-    ICON_SMALL2, SC_CLOSE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
-    WM_GETICON, WM_SYSCOMMAND, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    DestroyIcon, DrawIconEx, EnumWindows, FindWindowW, GetClassLongPtrW, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindowAsync, SwitchToThisWindow, DI_NORMAL, GCLP_HICON, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HICON, ICON_BIG, ICON_SMALL2, SC_CLOSE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, WM_GETICON, WM_SYSCOMMAND, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -1134,6 +1135,65 @@ pub fn launch_shell(exe: &str, as_admin: bool) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+fn patch_taskmgr_start_page(json: &str, page_id: u8) -> String {
+    let key = "\"DefaultStartPage\":";
+    if let Some(pos) = json.find(key) {
+        let after = pos + key.len();
+        let bytes = json.as_bytes();
+        let mut end = after;
+        while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'-') {
+            end += 1;
+        }
+        let mut out = String::with_capacity(json.len() + 4);
+        out.push_str(&json[..after]);
+        out.push_str(&page_id.to_string());
+        out.push_str(&json[end..]);
+        out
+    } else if let Some(brace) = json.find('{') {
+        let mut out = String::with_capacity(json.len() + 24);
+        out.push_str(&json[..=brace]);
+        out.push_str(&format!("\"DefaultStartPage\":{page_id},"));
+        out.push_str(&json[brace + 1..]);
+        out
+    } else {
+        json.to_string()
+    }
+}
+
+/// Launches Windows 11 Task Manager. When `performance_tab == true` (double-click on CPU/RAM)
+/// and Task Manager is not already open, sets `DefaultStartPage: 1` (Performance) in Task Manager's
+/// `settings.json` before launch so it opens straight to live Performance graphs, then restores
+/// `DefaultStartPage: 0` cleanly once Task Manager has initialized.
+pub fn launch_task_manager(performance_tab: bool) {
+    let cls = wide("TaskManagerWindow");
+    let already_open = unsafe { !FindWindowW(cls.as_ptr(), null()).is_null() };
+    if !already_open {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let cfg_path = PathBuf::from(local)
+                .join("Microsoft\\Windows\\TaskManager\\settings.json");
+            if let Ok(orig) = std::fs::read_to_string(&cfg_path) {
+                let target_page: u8 = if performance_tab { 1 } else { 0 };
+                let patched = patch_taskmgr_start_page(&orig, target_page);
+                let _ = std::fs::write(&cfg_path, patched);
+                if performance_tab {
+                    let restore_path = cfg_path.clone();
+                    let _ = std::thread::Builder::new().name("lucent-tm".into()).spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(2000));
+                        if let Ok(cur) = std::fs::read_to_string(&restore_path) {
+                            let restored = patch_taskmgr_start_page(&cur, 0);
+                            let _ = std::fs::write(&restore_path, restored);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    launch_path("C:\\Windows\\System32\\Taskmgr.exe");
 }
 
 unsafe fn restore_and_focus_window(h: HWND, launch_path_str: &str) {

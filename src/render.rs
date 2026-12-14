@@ -1468,7 +1468,10 @@ pub unsafe fn render_dock(
         false,
     );
     if hover == DockHit::SysStats {
-        tooltip = Some((metrics.stats_rect[0] + 48.0, "Task Manager"));
+        tooltip = Some((
+            metrics.stats_rect[0] + 48.0,
+            "Task Manager (Double-click: Performance)",
+        ));
     }
 
     let sx = metrics.stats_rect[0] + 8.0;

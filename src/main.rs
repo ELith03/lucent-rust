@@ -130,6 +130,7 @@ const TIMER_PREVIEW_HOVER: usize = 6;
 const TIMER_SINGLE_PREVIEW: usize = 7;
 const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
+const TIMER_STATS_CLICK: usize = 10;
 
 const CMD_TB_HIDDEN: usize = 2001;
 const CMD_TB_AUTOHIDE: usize = 2002;
@@ -331,6 +332,7 @@ struct DockApp {
     vol_click_pending: bool,
     bat_click_pending: bool,
     term_click_pending: bool,
+    stats_click_pending: bool,
     drag: Option<DragState>,
     context_app_idx: Option<usize>,
 
@@ -578,6 +580,13 @@ impl DockApp {
         if self.term_click_pending {
             self.term_click_pending = false;
             KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
+        }
+    }
+
+    unsafe fn cancel_stats_click(&mut self) {
+        if self.stats_click_pending {
+            self.stats_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
         }
     }
 
@@ -830,6 +839,7 @@ impl DockApp {
                 self.cancel_vol_click();
                 self.cancel_bat_click();
                 self.cancel_term_click();
+                self.cancel_stats_click();
                 self.cancel_winlist_hover();
                 self.cursor_inside = false;
                 self.tracking_mouse = false;
@@ -2054,12 +2064,14 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_SINGLE_PREVIEW);
         KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
         self.stop_speed_test();
         self.close_preview();
         self.animating = false;
         self.vol_click_pending = false;
         self.bat_click_pending = false;
         self.term_click_pending = false;
+        self.stats_click_pending = false;
         self.winlist_pending_idx = None;
         winkey::stop();
         taskbar::restore_for_exit();
@@ -3752,7 +3764,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 None,
                 NativeStart,
                 ActivateApp(DockItem),
-                LaunchPath(&'static str),
+                LaunchTaskMgr(bool),
                 LaunchShell(&'static str, bool),
                 Calendar,
                 ShowDesktop,
@@ -3767,6 +3779,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 if hit != DockHit::TermBtn {
                     app.cancel_term_click();
+                }
+                if hit != DockHit::SysStats {
+                    app.cancel_stats_click();
                 }
                 match hit {
                     DockHit::StartBtn => {
@@ -3884,7 +3899,17 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_winlist();
-                        PostClick::LaunchPath("C:\\Windows\\System32\\Taskmgr.exe")
+                        if app.stats_click_pending {
+                            // Double-click CPU/RAM -> open Task Manager directly on the Performance tab!
+                            app.stats_click_pending = false;
+                            KillTimer(hwnd, TIMER_STATS_CLICK);
+                            PostClick::LaunchTaskMgr(true)
+                        } else {
+                            // Wait 260ms to distinguish single-click (Processes) vs double-click (Performance)
+                            app.stats_click_pending = true;
+                            SetTimer(hwnd, TIMER_STATS_CLICK, 260, None);
+                            PostClick::None
+                        }
                     }
                     DockHit::Clock => {
                         app.close_launcher();
@@ -3933,7 +3958,7 @@ unsafe extern "system" fn dock_wnd_proc(
             match action {
                 PostClick::NativeStart => winkey::trigger_start_menu(),
                 PostClick::ActivateApp(item) => apps::activate_or_launch(&item),
-                PostClick::LaunchPath(path) => apps::launch_path(path),
+                PostClick::LaunchTaskMgr(perf) => apps::launch_task_manager(perf),
                 PostClick::LaunchShell(exe, admin) => apps::launch_shell(exe, admin),
                 PostClick::Calendar => winkey::trigger_calendar(),
                 PostClick::ShowDesktop => winkey::trigger_show_desktop(),
@@ -3976,6 +4001,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.cancel_vol_click();
                 app.cancel_bat_click();
                 app.cancel_term_click();
+                app.cancel_stats_click();
                 app.close_launcher();
                 app.close_tray();
                 app.close_power();
@@ -4121,6 +4147,20 @@ unsafe extern "system" fn dock_wnd_proc(
                 .unwrap_or(false);
                 if fire {
                     apps::launch_shell("powershell.exe", false);
+                }
+            } else if wparam == TIMER_STATS_CLICK {
+                KillTimer(hwnd, TIMER_STATS_CLICK);
+                let fire = with_app(|app| {
+                    if app.stats_click_pending {
+                        app.stats_click_pending = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if fire {
+                    apps::launch_task_manager(false);
                 }
             } else if wparam == TIMER_WINLIST_HOVER {
                 KillTimer(hwnd, TIMER_WINLIST_HOVER);
@@ -4748,6 +4788,7 @@ fn main() {
                 vol_click_pending: false,
                 bat_click_pending: false,
                 term_click_pending: false,
+                stats_click_pending: false,
                 drag: None,
                 context_app_idx: None,
                 launcher_open: false,

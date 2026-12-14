@@ -452,7 +452,7 @@ impl Telemetry {
         None
     }
 
-    pub fn read_with_format(&mut self, fmt: ClockFormat) -> SysSnapshot {
+    pub fn read_with_format(&mut self, fmt: ClockFormat, include_power_details: bool) -> SysSnapshot {
         // 1. CPU %
         let mut idle: FILETIME = unsafe { std::mem::zeroed() };
         let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
@@ -574,9 +574,17 @@ impl Telemetry {
             charging,
             battery_life_secs,
             energy_saver,
-            night_light: read_night_light(),
+            night_light: if include_power_details {
+                read_night_light()
+            } else {
+                false
+            },
             dnd_on: read_dnd_state(),
-            brightness_pct: read_brightness(charging),
+            brightness_pct: if include_power_details {
+                read_brightness(charging)
+            } else {
+                None
+            },
             wifi_on: true,
             wifi_connected: false,
             wifi_ssid: String::new(),

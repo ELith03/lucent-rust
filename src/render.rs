@@ -115,7 +115,7 @@ pub fn clock_w_for_format(fmt: ClockFormat) -> f32 {
         w = w.max(if fmt.use_24h { 86.0 } else { 98.0 });
     }
     if fmt.show_year {
-        w = w.max(if fmt.show_day { 108.0 } else { 90.0 });
+        w = w.max(if fmt.show_day { 114.0 } else { 90.0 });
     }
     w
 }
@@ -142,7 +142,7 @@ impl DockMetrics {
         let bat_w = if has_battery { 44.0f32 } else { 0.0 };
         let vol_w = 50.0f32;
         let stats_w = cpu_ram_w + bat_w + vol_w + 8.0;
-        let clock_w = clock_w.clamp(82.0, 114.0);
+        let clock_w = clock_w.clamp(82.0, 118.0);
         let desktop_w = 15.0f32;
 
         let raw_pill_w = pad_left
@@ -912,6 +912,13 @@ thread_local! {
 /// Fills `dst` with a cached bit-exact pre-rendered Liquid Glass panel (replacing `dst.fill(0)` +
 /// `draw_liquid_glass_panel` with a single `copy_from_slice` on cache hit).
 #[allow(clippy::too_many_arguments)]
+/// Releases the shared cached popup glass background when all popups are closed to keep idle RAM ~3 MB.
+pub fn clear_popup_glass_cache() {
+    POPUP_GLASS_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
 fn blit_cached_liquid_glass_panel(
     cache_slot: &'static std::thread::LocalKey<RefCell<Option<GlassPanelCache>>>,
     dst: &mut [u8],

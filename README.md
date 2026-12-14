@@ -33,7 +33,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 | Metric | Lucent Rust |
 | --- | --- |
-| Private Working Set RAM | **~2.9 – 3.5 MB** |
+| Private Working Set RAM | **~3.0 – 4.8 MB** *(auto-frees popup surfaces & blur cache on close)* |
 | Idle CPU usage | **0.0%** (event-driven WinEvent hooks + cached glass surfaces) |
 | Binary size | **~750 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |

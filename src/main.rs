@@ -684,6 +684,21 @@ impl DockApp {
     }
 
     /// Fast 65ms auto-hide cursor-edge watcher (0% idle CPU, instant macOS-style glide!).
+    fn any_popup_open(&self) -> bool {
+        self.launcher_open
+            || self.tray_open
+            || self.power_open
+            || self.control_open
+            || self.calendar_open
+            || self.winlist_open
+    }
+
+    fn maybe_clear_popup_cache(&self) {
+        if !self.any_popup_open() {
+            render::clear_popup_glass_cache();
+        }
+    }
+
     unsafe fn check_auto_hide(&mut self) {
         if self.dock_hidden_for_fullscreen {
             return;
@@ -785,6 +800,9 @@ impl DockApp {
         if at_bottom_edge || keep_open {
             self.last_dock_active = Instant::now();
             if self.dock_slide_target != 0.0 {
+                if self.is_fully_hidden() {
+                    self.refresh_live_snapshot();
+                }
                 self.dock_slide_target = 0.0;
                 self.start_anim();
             }
@@ -948,6 +966,58 @@ impl DockApp {
         self.sync_dock_window(false);
     }
 
+    unsafe fn refresh_live_snapshot(&mut self) {
+        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
+        let prev_bt = self.sys.bt_on;
+        let prev_nl = self.sys.night_light;
+        let prev_br = self.sys.brightness_pct;
+        self.sys = self.telemetry.read_with_format(self.clock_fmt, self.power_open);
+        if !self.power_open {
+            self.sys.night_light = prev_nl;
+            self.sys.brightness_pct = prev_br;
+        }
+        if self.control_open {
+            if self.control_page != ControlPage::SpeedTest {
+                self.refresh_control_wireless(false);
+            } else {
+                self.sys.wifi_on = prev_wifi.0;
+                self.sys.wifi_connected = prev_wifi.1;
+                self.sys.wifi_ssid = prev_wifi.2;
+                self.sys.bt_on = prev_bt;
+            }
+        } else if !self.is_fully_hidden() {
+            self.radio_poll_ticks = self.radio_poll_ticks.wrapping_add(1);
+            if self.radio_poll_ticks % 3 == 1 {
+                if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
+                    self.sys.wifi_on = w_on;
+                    self.sys.bt_on = b_on;
+                } else {
+                    self.sys.wifi_on = prev_wifi.0;
+                    self.sys.bt_on = prev_bt;
+                }
+            } else {
+                self.sys.wifi_on = prev_wifi.0;
+                self.sys.bt_on = prev_bt;
+            }
+            self.sys.wifi_connected = prev_wifi.1;
+            self.sys.wifi_ssid = prev_wifi.2;
+        } else {
+            self.sys.wifi_on = prev_wifi.0;
+            self.sys.bt_on = prev_bt;
+            self.sys.wifi_connected = prev_wifi.1;
+            self.sys.wifi_ssid = prev_wifi.2;
+        }
+        if self.drag.is_none() {
+            self.items = apps::collect_dock_items(&self.pinned);
+        }
+
+        self.recompute_metrics();
+        if self.scales.len() != self.items.len() {
+            self.scales.resize(self.items.len(), 1.0);
+            self.target_scales.resize(self.items.len(), 1.0);
+        }
+    }
+
     unsafe fn refresh_data(&mut self) {
         taskbar::enforce_hidden();
         self.screen_rect = primary_monitor_rect();
@@ -1001,49 +1071,13 @@ impl DockApp {
             return;
         }
 
-        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
-        let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read_with_format(self.clock_fmt);
-        if self.control_open {
-            if self.control_page != ControlPage::SpeedTest {
-                self.refresh_control_wireless(false);
-            } else {
-                self.sys.wifi_on = prev_wifi.0;
-                self.sys.wifi_connected = prev_wifi.1;
-                self.sys.wifi_ssid = prev_wifi.2;
-                self.sys.bt_on = prev_bt;
-            }
-        } else if !self.is_fully_hidden() {
-            self.radio_poll_ticks = self.radio_poll_ticks.wrapping_add(1);
-            if self.radio_poll_ticks % 3 == 1 {
-                if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
-                    self.sys.wifi_on = w_on;
-                    self.sys.bt_on = b_on;
-                } else {
-                    self.sys.wifi_on = prev_wifi.0;
-                    self.sys.bt_on = prev_bt;
-                }
-            } else {
-                self.sys.wifi_on = prev_wifi.0;
-                self.sys.bt_on = prev_bt;
-            }
-            self.sys.wifi_connected = prev_wifi.1;
-            self.sys.wifi_ssid = prev_wifi.2;
-        } else {
-            self.sys.wifi_on = prev_wifi.0;
-            self.sys.bt_on = prev_bt;
-            self.sys.wifi_connected = prev_wifi.1;
-            self.sys.wifi_ssid = prev_wifi.2;
-        }
-        if self.drag.is_none() {
-            self.items = apps::collect_dock_items(&self.pinned);
+        // True zero-work idle sleep while auto-hidden off-screen with no popups open!
+        if self.is_fully_hidden() && !self.any_popup_open() {
+            self.check_auto_hide();
+            return;
         }
 
-        self.recompute_metrics();
-        if self.scales.len() != self.items.len() {
-            self.scales.resize(self.items.len(), 1.0);
-            self.target_scales.resize(self.items.len(), 1.0);
-        }
+        self.refresh_live_snapshot();
 
         // Check auto-hide cursor state cleanly
         self.check_auto_hide();
@@ -1244,6 +1278,8 @@ impl DockApp {
         self.launcher_hover = LauncherHit::None;
         self.last_launcher_close = Instant::now();
         ShowWindow(self.launcher_hwnd, SW_HIDE);
+        self.launcher_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1299,6 +1335,8 @@ impl DockApp {
         self.tray_hover = None;
         self.last_tray_close = Instant::now();
         ShowWindow(self.tray_hwnd, SW_HIDE);
+        self.tray_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1341,7 +1379,7 @@ impl DockApp {
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys = self.telemetry.read_with_format(self.clock_fmt, true);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
@@ -1363,7 +1401,7 @@ impl DockApp {
             self.screen_rect.left + 8,
             (self.screen_rect.right - pw - 8).max(self.screen_rect.left + 8),
         );
-        let py = (dy + scale_px(self.metrics.pill_y) - ph + scale_px(4)).max(self.screen_rect.top + 8);
+        let py = (dy + scale_px(self.metrics.pill_y) - ph - scale_px(6)).max(self.screen_rect.top + 8);
 
         SetWindowPos(
             self.power_hwnd,
@@ -1394,6 +1432,8 @@ impl DockApp {
         self.tracking_power_mouse = false;
         self.last_power_close = Instant::now();
         ShowWindow(self.power_hwnd, SW_HIDE);
+        self.power_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1528,7 +1568,7 @@ impl DockApp {
         self.close_power();
         self.close_calendar();
         self.close_winlist();
-        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.control_page = ControlPage::Main;
         self.control_hover = ControlHit::None;
         self.control_expanded = false;
@@ -1561,7 +1601,7 @@ impl DockApp {
             self.screen_rect.left + 8,
             (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
         );
-        let cy = (dy + scale_px(self.metrics.pill_y) - ch + scale_px(4)).max(self.screen_rect.top + 8);
+        let cy = (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
         SetWindowPos(self.control_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_control(Some((cx, cy)));
     }
@@ -1586,6 +1626,8 @@ impl DockApp {
         self.tracking_control_mouse = false;
         self.last_control_close = Instant::now();
         ShowWindow(self.control_hwnd, SW_HIDE);
+        self.control_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1785,7 +1827,7 @@ impl DockApp {
 
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
@@ -1839,16 +1881,22 @@ impl DockApp {
         if !self.calendar_open {
             return;
         }
+        // Auto-save any typed note if the user clicks outside without pressing Enter first
+        if self.calendar_note_editing {
+            let draft = std::mem::take(&mut self.calendar_note_draft);
+            self.calendar_notes.set(self.calendar_selected, &draft);
+            self.calendar_note_editing = false;
+        }
         self.calendar_open = false;
         self.calendar_page = CalendarPage::Main;
         self.calendar_hover = CalendarHit::None;
-        self.calendar_note_editing = false;
         self.calendar_note_draft.clear();
         self.tracking_calendar_mouse = false;
         self.last_calendar_close = Instant::now();
         ShowWindow(self.calendar_hwnd, SW_HIDE);
         // Free popup DIB immediately on close to keep idle Private WS locked near ~3.0 MB!
         self.calendar_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1893,7 +1941,7 @@ impl DockApp {
         self.save_settings();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
@@ -1963,7 +2011,6 @@ impl DockApp {
     }
 
     unsafe fn close_winlist(&mut self) {
-        self.stop_speed_test();
         self.close_preview();
         if !self.winlist_open {
             return;
@@ -1974,6 +2021,8 @@ impl DockApp {
         self.tracking_winlist_mouse = false;
         self.last_winlist_close = Instant::now();
         ShowWindow(self.winlist_hwnd, SW_HIDE);
+        self.winlist_dib.destroy();
+        self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
@@ -1993,8 +2042,7 @@ impl DockApp {
 
     unsafe fn show_preview_hwnd(&mut self, target_hwnd: HWND, from_dock: bool, anchor_dock_idx: Option<usize>) {
         if target_hwnd.is_null() || self.preview_hwnd.is_null() {
-            self.stop_speed_test();
-        self.close_preview();
+            self.close_preview();
             return;
         }
         if self.preview_open
@@ -2012,8 +2060,7 @@ impl DockApp {
 
         let mut hthumb: isize = 0;
         if DwmRegisterThumbnail(self.preview_hwnd, target_hwnd, &mut hthumb) != 0 || hthumb == 0 {
-            self.stop_speed_test();
-        self.close_preview();
+            self.close_preview();
             return;
         }
 
@@ -2086,8 +2133,7 @@ impl DockApp {
         };
         if DwmUpdateThumbnailProperties(hthumb, &props) != 0 {
             let _ = DwmUnregisterThumbnail(hthumb);
-            self.stop_speed_test();
-        self.close_preview();
+            self.close_preview();
             return;
         }
 
@@ -2146,8 +2192,7 @@ impl DockApp {
         if let Some(entry) = self.winlist_entries.get(row_idx).cloned() {
             self.show_preview_hwnd(entry.hwnd, false, None);
         } else {
-            self.stop_speed_test();
-        self.close_preview();
+            self.close_preview();
         }
     }
 
@@ -2165,8 +2210,7 @@ impl DockApp {
             self.preview_launch_path = it.launch_path;
             self.show_preview_hwnd(h, true, Some(app_idx));
         } else {
-            self.stop_speed_test();
-        self.close_preview();
+            self.close_preview();
         }
     }
 
@@ -2187,6 +2231,7 @@ impl DockApp {
             if !self.preview_hwnd.is_null() {
                 ShowWindow(self.preview_hwnd, SW_HIDE);
             }
+            self.preview_hdr_dib.destroy();
             if was_from_dock && self.dock_shown {
                 self.redraw_dock();
             }
@@ -2860,6 +2905,20 @@ unsafe extern "system" fn calendar_wnd_proc(
                                 app.redraw_calendar(None);
                             }
                         }
+                        0x56 if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                            // Ctrl+V: paste single-line note text from clipboard
+                            if let Some(clip) = read_clipboard_text(hwnd) {
+                                for c in clip.chars() {
+                                    if app.calendar_note_draft.chars().count() >= 64 {
+                                        break;
+                                    }
+                                    if c >= ' ' && c != '\x7F' && c != '|' {
+                                        app.calendar_note_draft.push(c);
+                                    }
+                                }
+                                app.redraw_calendar(None);
+                            }
+                        }
                         _ => {}
                     }
                 } else if vk == VK_ESCAPE {
@@ -3098,6 +3157,20 @@ unsafe extern "system" fn calendar_wnd_proc(
                     CalendarHit::FocusAutoDnd => {
                         app.focus_auto_dnd = !app.focus_auto_dnd;
                         app.save_settings();
+                        if app.focus_timer.running {
+                            if app.focus_auto_dnd {
+                                let cur_dnd = sysinfo::read_dnd_state();
+                                app.focus_timer.prev_dnd_before_focus = Some(cur_dnd);
+                                if !cur_dnd {
+                                    app.sys.dnd_on = sysinfo::set_dnd_state(true);
+                                }
+                            } else if let Some(prev_dnd) =
+                                app.focus_timer.prev_dnd_before_focus.take()
+                            {
+                                app.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
+                            }
+                            app.redraw_dock();
+                        }
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
@@ -5554,7 +5627,7 @@ fn main() {
             date_fmt: dock_settings.clock_date_fmt,
         };
         let mut telemetry = Telemetry::new();
-        let mut sys = telemetry.read_with_format(clock_fmt);
+        let mut sys = telemetry.read_with_format(clock_fmt, false);
         if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
             sys.wifi_on = w_on;
             sys.bt_on = b_on;

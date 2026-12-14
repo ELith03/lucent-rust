@@ -8,6 +8,8 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3D4456.svg)](LICENSE)
 
+> **Note on RAM usage:** Lucent Rust does **not** kill or unload Windows' built-in taskbar (`explorer.exe`), so the default taskbar stays in RAM while hidden for safety and instant recovery (`Ctrl + Alt + Shift + R`). Lucent Rust runs alongside it, adding only **~3 MB** of RAM instead of the 150–300 MB typical of Electron / WebView2 docks.
+
 ## Download
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)

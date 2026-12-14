@@ -2,14 +2,14 @@
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 
-Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~3 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~750 KB** portable `.exe`.
+Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~750 KB** portable `.exe`.
 
 [![Build Windows Release](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml/badge.svg)](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3D4456.svg)](LICENSE)
 
 >**Disclaimer:**
-> - **RAM usage.** Lucent Rust keeps the built-in Windows taskbar (`explorer.exe`) loaded in memory while it’s hidden so it can be restored immediately. The dock adds about **3 MB** of RAM usage, compared with the **150–300 MB** typical of Electron or WebView2 docks.
+> - **RAM usage.** Lucent Rust keeps the built-in Windows taskbar (`explorer.exe`) loaded in memory while it’s hidden so it can be restored immediately. The dock adds about **4 MB** of RAM usage, compared with the **150–300 MB** typical of Electron or WebView2 docks.
 > - **Restore the taskbar and reopen the dock.** Press `Ctrl + Alt + Shift + R` to restore the Windows taskbar, or right-click the dock’s Start button and select **Exit Lucent Rust**. To reopen the dock, double-click `lucent-rust.exe` or search for **Lucent Rust** in the Start menu if you have a shortcut.
 > - **Auto-start at sign-in.** Auto-start is off by default. To enable it, right-click the dock’s Start button and select **Instant Auto-Start on Login**. A checkmark confirms it’s enabled. Select it again to turn it off.
 
@@ -17,7 +17,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)
 
-**Windows 11 (64-bit) · Single portable binary (~750 KB) · ~3 MB RAM · Zero installer required**
+**Windows 11 (64-bit) · Single portable binary (~750 KB) · ~4 MB RAM · Zero installer required**
 
 [All releases & SHA-256 checksums](https://github.com/ELith03/lucent-rust/releases)
 
@@ -33,7 +33,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 | Metric | Lucent Rust |
 | --- | --- |
-| Private Working Set RAM | **~3.0 – 4.8 MB** *(auto-frees popup surfaces & blur cache on close)* |
+| Private Working Set RAM | **~3.7 – 4.7 MB** *(auto-frees popup surfaces & blur cache on close)* |
 | Idle CPU usage | **0.0%** (event-driven WinEvent hooks + cached glass surfaces) |
 | Binary size | **~750 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |

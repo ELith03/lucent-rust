@@ -8,6 +8,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3D4456.svg)](LICENSE)
 
+>**Disclaimer:**
 > - **RAM usage.** Lucent Rust keeps the built-in Windows taskbar (`explorer.exe`) loaded in memory while it’s hidden so it can be restored immediately. The dock adds about **3 MB** of RAM usage, compared with the **150–300 MB** typical of Electron or WebView2 docks.
 > - **Restore the taskbar and reopen the dock.** Press `Ctrl + Alt + Shift + R` to restore the Windows taskbar, or right-click the dock’s Start button and select **Exit Lucent Rust**. To reopen the dock, double-click `lucent-rust.exe` or search for **Lucent Rust** in the Start menu if you have a shortcut.
 > - **Auto-start at sign-in.** Auto-start is off by default. To enable it, right-click the dock’s Start button and select **Instant Auto-Start on Login**. A checkmark confirms it’s enabled. Select it again to turn it off.

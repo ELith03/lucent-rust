@@ -54,6 +54,126 @@ pub struct BtDevice {
     pub is_audio: bool,
 }
 
+/// User-customizable dock clock & date format options (saved in `settings.txt`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ClockFormat {
+    pub use_24h: bool,
+    pub show_seconds: bool,
+    pub show_day: bool,
+    pub show_year: bool,
+    pub date_fmt: u8, // 0=Dec 14, 1=14 Dec, 2=14/12, 3=12/14, 4=ISO
+}
+
+impl Default for ClockFormat {
+    fn default() -> Self {
+        Self {
+            use_24h: false,
+            show_seconds: false,
+            show_day: true,
+            show_year: false,
+            date_fmt: 0,
+        }
+    }
+}
+
+pub fn format_clock_time(hour: u16, minute: u16, second: u16, fmt: ClockFormat) -> String {
+    if fmt.use_24h {
+        if fmt.show_seconds {
+            format!("{hour:02}:{minute:02}:{second:02}")
+        } else {
+            format!("{hour:02}:{minute:02}")
+        }
+    } else {
+        let (hour12, ampm) = match hour {
+            0 => (12, "AM"),
+            1..=11 => (hour, "AM"),
+            12 => (12, "PM"),
+            h => (h - 12, "PM"),
+        };
+        if fmt.show_seconds {
+            format!("{hour12}:{minute:02}:{second:02} {ampm}")
+        } else {
+            format!("{hour12}:{minute:02} {ampm}")
+        }
+    }
+}
+
+pub fn format_clock_date(
+    year: u16,
+    month: u16,
+    day: u16,
+    dow: u16,
+    fmt: ClockFormat,
+) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 13] = [
+        "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let dow_s = DAYS.get(dow as usize).copied().unwrap_or("Mon");
+    let mon_s = MONTHS.get(month as usize).copied().unwrap_or("Jan");
+
+    let core = match fmt.date_fmt {
+        1 => {
+            if fmt.show_year {
+                format!("{day} {mon_s} {year}")
+            } else {
+                format!("{day} {mon_s}")
+            }
+        }
+        2 => {
+            if fmt.show_year {
+                format!("{day:02}/{month:02}/{year}")
+            } else {
+                format!("{day:02}/{month:02}")
+            }
+        }
+        3 => {
+            if fmt.show_year {
+                format!("{month:02}/{day:02}/{year}")
+            } else {
+                format!("{month:02}/{day:02}")
+            }
+        }
+        4 => {
+            if fmt.show_year {
+                format!("{year:04}-{month:02}-{day:02}")
+            } else {
+                format!("{month:02}-{day:02}")
+            }
+        }
+        _ => {
+            if fmt.show_year {
+                format!("{mon_s} {day}, {year}")
+            } else {
+                format!("{mon_s} {day}")
+            }
+        }
+    };
+
+    if fmt.show_day {
+        format!("{dow_s}, {core}")
+    } else {
+        core
+    }
+}
+
+/// Returns `(year, month 1..=12, day 1..=31, dow 0..=6, hour, minute, second)` in local time.
+pub fn read_local_datetime() -> (i32, u32, u32, u32, u16, u16, u16) {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        (
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wDayOfWeek as u32,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SysSnapshot {
     pub cpu_pct: u32,
@@ -63,6 +183,7 @@ pub struct SysSnapshot {
     pub battery_life_secs: Option<u32>,
     pub energy_saver: bool,
     pub night_light: bool,
+    pub dnd_on: bool,
     pub brightness_pct: Option<u32>,
     pub wifi_on: bool,
     pub wifi_connected: bool,
@@ -84,6 +205,7 @@ impl Default for SysSnapshot {
             battery_life_secs: None,
             energy_saver: false,
             night_light: false,
+            dnd_on: false,
             brightness_pct: None,
             wifi_on: true,
             wifi_connected: false,
@@ -154,8 +276,8 @@ pub struct Telemetry {
     prev_user: u64,
     last_cpu_pct: u32,
     last_vol: (u32, bool),
-    last_time_key: (u16, u16),
-    last_date_key: (u16, u16, u16, u16),
+    last_time_key: (u16, u16, u16, bool, bool),
+    last_date_key: (u16, u16, u16, u16, bool, bool, u8),
     cached_time_str: String,
     cached_date_str: String,
     com_ready: bool,
@@ -219,8 +341,8 @@ impl Telemetry {
             prev_user: ft_to_u64(user),
             last_cpu_pct: 0,
             last_vol: (50, false),
-            last_time_key: (u16::MAX, u16::MAX),
-            last_date_key: (0, 0, 0, 0),
+            last_time_key: (u16::MAX, u16::MAX, u16::MAX, false, false),
+            last_date_key: (0, 0, 0, 0, false, false, 255),
             cached_time_str: String::new(),
             cached_date_str: String::new(),
             com_ready,
@@ -330,7 +452,7 @@ impl Telemetry {
         None
     }
 
-    pub fn read(&mut self) -> SysSnapshot {
+    pub fn read_with_format(&mut self, fmt: ClockFormat) -> SysSnapshot {
         // 1. CPU %
         let mut idle: FILETIME = unsafe { std::mem::zeroed() };
         let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
@@ -419,32 +541,29 @@ impl Telemetry {
             }
         };
 
-        // 5. Local Clock & Date (reformatted only when minute or day changes)
+        // 5. Local Clock & Date (reformatted only when time/date or user format changes)
         unsafe {
             let mut st: SYSTEMTIME = std::mem::zeroed();
             GetLocalTime(&mut st);
-            let tkey = (st.wHour, st.wMinute);
+            let sec_key = if fmt.show_seconds { st.wSecond } else { 0 };
+            let tkey = (st.wHour, st.wMinute, sec_key, fmt.use_24h, fmt.show_seconds);
             if tkey != self.last_time_key {
                 self.last_time_key = tkey;
-                let (hour12, ampm) = match st.wHour {
-                    0 => (12, "AM"),
-                    1..=11 => (st.wHour, "AM"),
-                    12 => (12, "PM"),
-                    h => (h - 12, "PM"),
-                };
-                self.cached_time_str = format!("{hour12}:{:02} {ampm}", st.wMinute);
+                self.cached_time_str = format_clock_time(st.wHour, st.wMinute, st.wSecond, fmt);
             }
-            let dkey = (st.wYear, st.wMonth, st.wDay, st.wDayOfWeek);
+            let dkey = (
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                st.wDayOfWeek,
+                fmt.show_day,
+                fmt.show_year,
+                fmt.date_fmt,
+            );
             if dkey != self.last_date_key {
                 self.last_date_key = dkey;
-                const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-                const MONTHS: [&str; 13] = [
-                    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                    "Nov", "Dec",
-                ];
-                let dow = DAYS.get(st.wDayOfWeek as usize).copied().unwrap_or("Mon");
-                let mon = MONTHS.get(st.wMonth as usize).copied().unwrap_or("Jan");
-                self.cached_date_str = format!("{dow}, {mon} {}", st.wDay);
+                self.cached_date_str =
+                    format_clock_date(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek, fmt);
             }
         }
 
@@ -456,6 +575,7 @@ impl Telemetry {
             battery_life_secs,
             energy_saver,
             night_light: read_night_light(),
+            dnd_on: read_dnd_state(),
             brightness_pct: read_brightness(charging),
             wifi_on: true,
             wifi_connected: false,
@@ -1904,6 +2024,98 @@ unsafe fn send_bt_ks_oneshot(mac: &str, connect: bool) -> bool {
         (sp.destroy_list)(dev_set);
     }
     any_ok
+}
+
+/// Native Windows 11 Do Not Disturb (Focus Assist) via `ntdll.dll` WNF state
+/// `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` (`0` = Off, `1` = Priority Only / DND, `2` = Alarms Only).
+struct NtdllWnfProcs {
+    query: unsafe extern "system" fn(
+        *const u64,
+        *const c_void,
+        *const c_void,
+        *mut u32,
+        *mut c_void,
+        *mut u32,
+    ) -> i32,
+    update: unsafe extern "system" fn(
+        *const u64,
+        *const c_void,
+        u32,
+        *const c_void,
+        *const c_void,
+        u32,
+        u32,
+    ) -> i32,
+}
+
+const WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: u64 = 0x0d83_063e_a3bf_1c75;
+
+fn ntdll_wnf_procs() -> Option<&'static NtdllWnfProcs> {
+    static CACHE: OnceLock<Option<NtdllWnfProcs>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| unsafe {
+            let dll = wide_z("ntdll.dll");
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            Some(NtdllWnfProcs {
+                query: std::mem::transmute(GetProcAddress(
+                    hmod,
+                    b"NtQueryWnfStateData\0".as_ptr(),
+                )?),
+                update: std::mem::transmute(GetProcAddress(
+                    hmod,
+                    b"NtUpdateWnfStateData\0".as_ptr(),
+                )?),
+            })
+        })
+        .as_ref()
+}
+
+/// Returns `true` when Windows 11 Do Not Disturb / Focus Assist is currently active.
+pub fn read_dnd_state() -> bool {
+    let Some(wnf) = ntdll_wnf_procs() else {
+        return false;
+    };
+    unsafe {
+        let mut stamp = 0u32;
+        let mut val = 0u32;
+        let mut sz = std::mem::size_of::<u32>() as u32;
+        let st = (wnf.query)(
+            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+            null(),
+            null(),
+            &mut stamp,
+            &mut val as *mut u32 as *mut c_void,
+            &mut sz,
+        );
+        st >= 0 && sz >= 4 && val != 0
+    }
+}
+
+/// Sets Windows 11 Do Not Disturb (`true` = Priority Only / DND, `false` = Off) cleanly.
+pub fn set_dnd_state(on: bool) -> bool {
+    let Some(wnf) = ntdll_wnf_procs() else {
+        return false;
+    };
+    unsafe {
+        let val: u32 = if on { 1 } else { 0 };
+        let st = (wnf.update)(
+            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+            &val as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            null(),
+            null(),
+            0,
+            0,
+        );
+        if st >= 0 {
+            read_dnd_state()
+        } else {
+            on
+        }
+    }
 }
 
 /// Connects (`connect = true`) via `KSPROPERTY_ONESHOT_RECONNECT` with fast 500ms polling and up to

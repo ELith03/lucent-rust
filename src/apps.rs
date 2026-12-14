@@ -1809,52 +1809,102 @@ fn settings_file() -> Option<PathBuf> {
 }
 
 /// Persisted user dock preferences (`%APPDATA%\lucent-rust\settings.txt`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DockSettings {
     pub auto_hide_dock: bool,
     pub dock_size_pct: u32, // 85, 100, 115, or 130 (multiplied on top of Windows monitor DPI)
     pub show_pin_tab: bool, // Show/hide the protruding Yellow/Green auto-hide pin tab on top of dock
+    pub custom_calendar: bool, // Use Lucent Custom Calendar & Focus popup on dock clock click
+    pub clock_24h: bool,       // false = 12h AM/PM, true = 24h
+    pub clock_show_seconds: bool,
+    pub clock_show_day: bool,
+    pub clock_show_year: bool,
+    pub clock_date_fmt: u8, // 0=Dec 14, 1=14 Dec, 2=14/12, 3=12/14, 4=ISO (YYYY-MM-DD / MM-DD)
+    pub focus_auto_dnd: bool, // Automatically enable Windows DND while Focus timer runs
+}
+
+impl Default for DockSettings {
+    fn default() -> Self {
+        Self {
+            auto_hide_dock: true,
+            dock_size_pct: 100,
+            show_pin_tab: true,
+            custom_calendar: true,
+            clock_24h: false,
+            clock_show_seconds: false,
+            clock_show_day: true,
+            clock_show_year: false,
+            clock_date_fmt: 0,
+            focus_auto_dnd: true,
+        }
+    }
+}
+
+fn parse_bool_pref(val: &str) -> bool {
+    let t = val.trim();
+    t != "0" && !t.eq_ignore_ascii_case("false")
 }
 
 pub fn load_dock_settings() -> DockSettings {
-    let mut auto_hide_dock = true;
-    let mut dock_size_pct = 100u32;
-    let mut show_pin_tab = true;
+    let mut s = DockSettings::default();
     if let Some(path) = settings_file() {
         if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
                 if let Some(val) = line.strip_prefix("auto_hide_dock=") {
-                    auto_hide_dock = val.trim() != "0" && !val.trim().eq_ignore_ascii_case("false");
+                    s.auto_hide_dock = parse_bool_pref(val);
                 } else if let Some(val) = line.strip_prefix("dock_size_pct=") {
                     if let Ok(n) = val.trim().parse::<u32>() {
                         if matches!(n, 85 | 100 | 115 | 130) {
-                            dock_size_pct = n;
+                            s.dock_size_pct = n;
                         }
                     }
                 } else if let Some(val) = line.strip_prefix("show_pin_tab=") {
-                    show_pin_tab = val.trim() != "0" && !val.trim().eq_ignore_ascii_case("false");
+                    s.show_pin_tab = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("custom_calendar=") {
+                    s.custom_calendar = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("clock_24h=") {
+                    s.clock_24h = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("clock_show_seconds=") {
+                    s.clock_show_seconds = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("clock_show_day=") {
+                    s.clock_show_day = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("clock_show_year=") {
+                    s.clock_show_year = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("clock_date_fmt=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if n <= 4 {
+                            s.clock_date_fmt = n;
+                        }
+                    }
+                } else if let Some(val) = line.strip_prefix("focus_auto_dnd=") {
+                    s.focus_auto_dnd = parse_bool_pref(val);
                 }
             }
         }
     }
-    DockSettings {
-        auto_hide_dock,
-        dock_size_pct,
-        show_pin_tab,
-    }
+    s
 }
 
-pub fn save_dock_settings(auto_hide_dock: bool, dock_size_pct: u32, show_pin_tab: bool) {
+pub fn save_dock_settings(s: &DockSettings) {
     if let Some(path) = settings_file() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        let b = |v: bool| if v { 1u8 } else { 0u8 };
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\n",
-                if auto_hide_dock { 1 } else { 0 },
-                dock_size_pct,
-                if show_pin_tab { 1 } else { 0 }
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\n",
+                b(s.auto_hide_dock),
+                s.dock_size_pct,
+                b(s.show_pin_tab),
+                b(s.custom_calendar),
+                b(s.clock_24h),
+                b(s.clock_show_seconds),
+                b(s.clock_show_day),
+                b(s.clock_show_year),
+                s.clock_date_fmt.min(4),
+                b(s.focus_auto_dnd),
             ),
         );
     }

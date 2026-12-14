@@ -20,8 +20,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
+use crate::calendar::{
+    build_month_grid, date_diff_label, month_full_name, month_short_name, weekday_full_name,
+    CalendarNotes, FocusTimer, Ymd,
+};
 use crate::speedtest::{SpeedPhase, SpeedTestSnapshot};
-use crate::sysinfo::{BtDevice, SysSnapshot, WifiNetwork};
+use crate::sysinfo::{BtDevice, ClockFormat, SysSnapshot, WifiNetwork};
 
 // Lucent design constants (96 DPI logical pixels)
 pub const PILL_HEIGHT: i32 = 50;
@@ -104,8 +108,25 @@ pub struct DockMetrics {
     pub desktop_rect: [f32; 4],
 }
 
+/// Computes comfortable logical width for the dock clock capsule based on active time/date format.
+pub fn clock_w_for_format(fmt: ClockFormat) -> f32 {
+    let mut w = 82.0f32;
+    if fmt.show_seconds {
+        w = w.max(if fmt.use_24h { 86.0 } else { 98.0 });
+    }
+    if fmt.show_year {
+        w = w.max(if fmt.show_day { 108.0 } else { 90.0 });
+    }
+    w
+}
+
 impl DockMetrics {
-    pub fn compute(app_count: usize, has_battery: bool, max_screen_w: i32) -> Self {
+    pub fn compute(
+        app_count: usize,
+        has_battery: bool,
+        max_screen_w: i32,
+        clock_w: f32,
+    ) -> Self {
         let pad_left = 10.0f32;
         let pad_right = 6.0f32;
         let start_w = 38.0f32;
@@ -121,7 +142,7 @@ impl DockMetrics {
         let bat_w = if has_battery { 44.0f32 } else { 0.0 };
         let vol_w = 50.0f32;
         let stats_w = cpu_ram_w + bat_w + vol_w + 8.0;
-        let clock_w = 82.0f32;
+        let clock_w = clock_w.clamp(82.0, 114.0);
         let desktop_w = 15.0f32;
 
         let raw_pill_w = pad_left
@@ -1419,6 +1440,8 @@ pub unsafe fn render_dock(
     tray_open: bool,
     power_open: bool,
     control_open: bool,
+    calendar_open: bool,
+    focus_mmss: Option<&str>,
     winlist_open: bool,
     text: &TextPainter,
 ) {
@@ -1892,14 +1915,14 @@ pub unsafe fn render_dock(
         },
     );
 
-    // 6. Clock & Date Glass Capsule (click opens Windows Calendar & Notifications!)
+    // 6. Clock & Date Glass Capsule (click opens Custom Calendar & Focus or native Win+N!)
     draw_widget_card(
         dst,
         cw,
         ch,
         metrics.clock_rect,
         hover == DockHit::Clock,
-        false,
+        calendar_open,
     );
     let clock_cx = metrics.clock_rect[0] + metrics.clock_rect[2] * 0.5;
     text.draw_centered(
@@ -1912,16 +1935,55 @@ pub unsafe fn render_dock(
         metrics.clock_rect[1] as i32 + 5,
         [245, 245, 247, 255],
     );
-    text.draw_centered(
-        dst,
-        cw,
-        ch,
-        text.font_small_10,
-        &sys.date_str,
-        clock_cx,
-        metrics.clock_rect[1] as i32 + 21,
-        [235, 235, 245, 170],
-    );
+    if let Some(f_mmss) = focus_mmss {
+        let mut focus_lbl = String::with_capacity(14);
+        let _ = write!(&mut focus_lbl, "Focus {f_mmss}");
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            &focus_lbl,
+            clock_cx,
+            metrics.clock_rect[1] as i32 + 21,
+            [110, 210, 255, 245],
+        );
+    } else {
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            &sys.date_str,
+            clock_cx,
+            metrics.clock_rect[1] as i32 + 21,
+            [235, 235, 245, 170],
+        );
+    }
+    if sys.dnd_on {
+        // Subtle purple-indigo Do Not Disturb indicator dot in top-right of clock capsule
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            metrics.clock_rect[0] + metrics.clock_rect[2] - 8.5,
+            metrics.clock_rect[1] + 4.5,
+            4.5,
+            4.5,
+            2.25,
+            [176, 132, 255, 245],
+        );
+    }
+    if hover == DockHit::Clock {
+        let tip = if focus_mmss.is_some() {
+            "Focus Active · Calendar & Clock"
+        } else if sys.dnd_on {
+            "Do Not Disturb · Calendar & Focus"
+        } else {
+            "Calendar & Focus"
+        };
+        tooltip = Some((clock_cx, tip));
+    }
 
     // 6b. Far-right empty "Show Desktop" sliver button (minimizes all open windows -> Desktop!)
     let dr = metrics.desktop_rect;
@@ -5298,4 +5360,1122 @@ pub unsafe fn render_control_popup(
             [226, 232, 244, 225]
         },
     );
+}
+
+// ============================================================================
+// Liquid-Glass Custom Calendar, Notes, Focus Session & Clock Format Popup
+// ============================================================================
+
+pub const CAL_W: i32 = 356;
+pub const CAL_H: i32 = 516;
+const CAL_PAD: i32 = 12;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CalendarPage {
+    Main,
+    Format,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CalendarHit {
+    None,
+    DndToggle,
+    NotificationsBtn,
+    FormatBtn,
+    TodayBtn,
+    PrevMonth,
+    NextMonth,
+    DayCell(usize), // 0..42
+    NoteBox,
+    NoteClear,
+    FocusAutoDnd,
+    FocusPreset(u32), // 15, 25, 45, 60
+    FocusStartPause,
+    FocusReset,
+    // Format sub-page
+    FormatBack,
+    Toggle24h,
+    ToggleSeconds,
+    ToggleDay,
+    ToggleYear,
+    DateFmt(u8), // 0..=4
+    OpenDateTimeSettings,
+    OpenNotifSettings,
+}
+
+fn cal_hit_rect(x: i32, y: i32, r: [f32; 4]) -> bool {
+    let fx = x as f32;
+    let fy = y as f32;
+    fx >= r[0] && fx <= r[0] + r[2] && fy >= r[1] && fy <= r[1] + r[3]
+}
+
+fn cal_dnd_rect() -> [f32; 4] {
+    [236.0, 32.0, 28.0, 28.0]
+}
+fn cal_notif_rect() -> [f32; 4] {
+    [270.0, 32.0, 28.0, 28.0]
+}
+fn cal_fmt_rect() -> [f32; 4] {
+    [304.0, 32.0, 28.0, 28.0]
+}
+fn cal_today_rect() -> [f32; 4] {
+    [212.0, 90.0, 52.0, 22.0]
+}
+fn cal_prev_rect() -> [f32; 4] {
+    [272.0, 89.0, 26.0, 24.0]
+}
+fn cal_next_rect() -> [f32; 4] {
+    [304.0, 89.0, 26.0, 24.0]
+}
+fn cal_cell_rect(idx: usize) -> [f32; 4] {
+    let col = (idx % 7) as f32;
+    let row = (idx / 7) as f32;
+    [24.0 + col * 44.0 + 4.0, 138.0 + row * 30.0 + 2.0, 36.0, 26.0]
+}
+fn cal_note_box_rect() -> [f32; 4] {
+    [34.0, 351.0, 288.0, 24.0]
+}
+fn cal_note_clear_rect() -> [f32; 4] {
+    [298.0, 351.0, 24.0, 24.0]
+}
+fn cal_focus_autodnd_rect() -> [f32; 4] {
+    [248.0, 396.0, 74.0, 20.0]
+}
+fn cal_focus_preset_rect(i: usize) -> [f32; 4] {
+    let w = 67.0f32;
+    let gap = 6.66f32;
+    [34.0 + (i as f32) * (w + gap), 422.0, w, 22.0]
+}
+fn cal_focus_start_rect() -> [f32; 4] {
+    [186.0, 450.0, 72.0, 24.0]
+}
+fn cal_focus_reset_rect() -> [f32; 4] {
+    [264.0, 450.0, 58.0, 24.0]
+}
+
+// Format sub-page layout rectangles
+fn cal_fmt_back_rect() -> [f32; 4] {
+    [24.0, 27.0, 28.0, 26.0]
+}
+fn cal_fmt_row_rect(i: usize) -> [f32; 4] {
+    [24.0, 138.0 + (i as f32) * 44.0, 308.0, 38.0]
+}
+fn cal_fmt_style_rect(i: u8) -> [f32; 4] {
+    match i {
+        0 => [24.0, 352.0, 98.0, 28.0],
+        1 => [129.0, 352.0, 98.0, 28.0],
+        2 => [234.0, 352.0, 98.0, 28.0],
+        3 => [24.0, 388.0, 120.0, 28.0],
+        _ => [152.0, 388.0, 180.0, 28.0],
+    }
+}
+fn cal_fmt_dt_settings_rect() -> [f32; 4] {
+    [24.0, 448.0, 150.0, 34.0]
+}
+fn cal_fmt_notif_settings_rect() -> [f32; 4] {
+    [182.0, 448.0, 150.0, 34.0]
+}
+
+pub fn calendar_popup_hit_test(
+    x: i32,
+    y: i32,
+    page: CalendarPage,
+    has_selected_note: bool,
+    note_editing: bool,
+) -> CalendarHit {
+    match page {
+        CalendarPage::Main => {
+            if cal_hit_rect(x, y, cal_dnd_rect()) {
+                return CalendarHit::DndToggle;
+            }
+            if cal_hit_rect(x, y, cal_notif_rect()) {
+                return CalendarHit::NotificationsBtn;
+            }
+            if cal_hit_rect(x, y, cal_fmt_rect()) {
+                return CalendarHit::FormatBtn;
+            }
+            if cal_hit_rect(x, y, cal_today_rect()) {
+                return CalendarHit::TodayBtn;
+            }
+            if cal_hit_rect(x, y, cal_prev_rect()) {
+                return CalendarHit::PrevMonth;
+            }
+            if cal_hit_rect(x, y, cal_next_rect()) {
+                return CalendarHit::NextMonth;
+            }
+            for i in 0..42 {
+                if cal_hit_rect(x, y, cal_cell_rect(i)) {
+                    return CalendarHit::DayCell(i);
+                }
+            }
+            if has_selected_note && !note_editing && cal_hit_rect(x, y, cal_note_clear_rect()) {
+                return CalendarHit::NoteClear;
+            }
+            if cal_hit_rect(x, y, cal_note_box_rect()) {
+                return CalendarHit::NoteBox;
+            }
+            if cal_hit_rect(x, y, cal_focus_autodnd_rect()) {
+                return CalendarHit::FocusAutoDnd;
+            }
+            for (i, mins) in [15u32, 25, 45, 60].iter().enumerate() {
+                if cal_hit_rect(x, y, cal_focus_preset_rect(i)) {
+                    return CalendarHit::FocusPreset(*mins);
+                }
+            }
+            if cal_hit_rect(x, y, cal_focus_start_rect()) {
+                return CalendarHit::FocusStartPause;
+            }
+            if cal_hit_rect(x, y, cal_focus_reset_rect()) {
+                return CalendarHit::FocusReset;
+            }
+            CalendarHit::None
+        }
+        CalendarPage::Format => {
+            if cal_hit_rect(x, y, cal_fmt_back_rect()) {
+                return CalendarHit::FormatBack;
+            }
+            if cal_hit_rect(x, y, cal_fmt_row_rect(0)) {
+                return CalendarHit::Toggle24h;
+            }
+            if cal_hit_rect(x, y, cal_fmt_row_rect(1)) {
+                return CalendarHit::ToggleSeconds;
+            }
+            if cal_hit_rect(x, y, cal_fmt_row_rect(2)) {
+                return CalendarHit::ToggleDay;
+            }
+            if cal_hit_rect(x, y, cal_fmt_row_rect(3)) {
+                return CalendarHit::ToggleYear;
+            }
+            for i in 0u8..=4 {
+                if cal_hit_rect(x, y, cal_fmt_style_rect(i)) {
+                    return CalendarHit::DateFmt(i);
+                }
+            }
+            if cal_hit_rect(x, y, cal_fmt_dt_settings_rect()) {
+                return CalendarHit::OpenDateTimeSettings;
+            }
+            if cal_hit_rect(x, y, cal_fmt_notif_settings_rect()) {
+                return CalendarHit::OpenNotifSettings;
+            }
+            CalendarHit::None
+        }
+    }
+}
+
+/// Crisp anti-aliased notification bell icon for opening native Windows Notifications (`Win+N`).
+fn draw_bell_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
+    // Dome arc + flared bell sides + base rim + clapper dot
+    draw_arc(dst, cw, ch, cx, cy - 1.5, 4.2, 0.85, -PI, 0.0, col);
+    draw_segment(dst, cw, ch, cx - 4.2, cy - 1.5, cx - 5.2, cy + 3.4, 0.85, col);
+    draw_segment(dst, cw, ch, cx + 4.2, cy - 1.5, cx + 5.2, cy + 3.4, 0.85, col);
+    draw_segment(dst, cw, ch, cx - 6.0, cy + 3.6, cx + 6.0, cy + 3.6, 0.88, col);
+    draw_segment(dst, cw, ch, cx, cy - 6.4, cx, cy - 5.6, 0.85, col);
+    fill_rrect(dst, cw, ch, cx - 1.4, cy + 4.8, 2.8, 2.1, 1.0, col);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn render_calendar_popup(
+    dst: &mut [u8],
+    page: CalendarPage,
+    view_year: i32,
+    view_month: u32,
+    today: Ymd,
+    selected: Ymd,
+    hero_time: &str,
+    sys: &SysSnapshot,
+    clock_fmt: ClockFormat,
+    notes: &CalendarNotes,
+    note_editing: bool,
+    note_draft: &str,
+    focus: &FocusTimer,
+    focus_auto_dnd: bool,
+    hover: CalendarHit,
+    text: &TextPainter,
+) {
+    let cw = CAL_W;
+    let ch = CAL_H;
+    let px = CAL_PAD as f32;
+    let py = CAL_PAD as f32;
+    let pw = (cw - CAL_PAD * 2) as f32;
+    let ph = (ch - CAL_PAD * 2) as f32;
+
+    // 1. Shared cached obsidian Liquid-Glass card (zero extra blur RAM!)
+    blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.92);
+
+    match page {
+        CalendarPage::Main => {
+            // 2. Hero Live Clock + Full Date + 3 Quick Action Buttons (DND, Notifications, Format)
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_hero_26,
+                hero_time,
+                26,
+                23,
+                [248, 249, 252, 255],
+            );
+            let full_date = format!(
+                "{}, {} {}, {}",
+                weekday_full_name(today.weekday()),
+                month_short_name(today.month),
+                today.day,
+                today.year
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                &full_date,
+                27,
+                55,
+                [188, 200, 222, 215],
+            );
+
+            // Top-right button 1: Do Not Disturb Moon
+            let r_dnd = cal_dnd_rect();
+            let dnd_bg = if sys.dnd_on {
+                if hover == CalendarHit::DndToggle {
+                    [146, 98, 255, 130]
+                } else {
+                    [130, 82, 245, 96]
+                }
+            } else if hover == CalendarHit::DndToggle {
+                [255, 255, 255, 36]
+            } else {
+                [255, 255, 255, 16]
+            };
+            fill_rrect(dst, cw, ch, r_dnd[0], r_dnd[1], r_dnd[2], r_dnd[3], 9.0, dnd_bg);
+            draw_sleep_moon_icon(
+                dst,
+                cw,
+                ch,
+                r_dnd[0] + r_dnd[2] * 0.5,
+                r_dnd[1] + r_dnd[3] * 0.5,
+                if sys.dnd_on {
+                    [236, 224, 255, 255]
+                } else {
+                    [218, 224, 238, 220]
+                },
+            );
+
+            // Top-right button 2: Windows Notifications (Win+N)
+            let r_notif = cal_notif_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_notif[0],
+                r_notif[1],
+                r_notif[2],
+                r_notif[3],
+                9.0,
+                if hover == CalendarHit::NotificationsBtn {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            draw_bell_icon(
+                dst,
+                cw,
+                ch,
+                r_notif[0] + r_notif[2] * 0.5,
+                r_notif[1] + r_notif[3] * 0.5,
+                if hover == CalendarHit::NotificationsBtn {
+                    [252, 254, 255, 255]
+                } else {
+                    [220, 226, 240, 225]
+                },
+            );
+
+            // Top-right button 3: Clock & Date Format Gear
+            let r_fmt = cal_fmt_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_fmt[0],
+                r_fmt[1],
+                r_fmt[2],
+                r_fmt[3],
+                9.0,
+                if hover == CalendarHit::FormatBtn {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            draw_gear_icon(
+                dst,
+                cw,
+                ch,
+                r_fmt[0] + r_fmt[2] * 0.5,
+                r_fmt[1] + r_fmt[3] * 0.5,
+                if hover == CalendarHit::FormatBtn {
+                    [252, 254, 255, 255]
+                } else {
+                    [220, 226, 240, 225]
+                },
+            );
+
+            // Subtle header divider
+            fill_rrect(dst, cw, ch, 24.0, 80.0, 308.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            // 3. Month Navigation Row (`December 2026` + `Today` + `<` `>`)
+            let month_title = format!("{} {}", month_full_name(view_month), view_year);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_bold_13,
+                &month_title,
+                26,
+                92,
+                [245, 247, 252, 255],
+            );
+
+            let away_from_today =
+                view_year != today.year || view_month != today.month || selected != today;
+            let r_today = cal_today_rect();
+            let today_bg = if hover == CalendarHit::TodayBtn {
+                if away_from_today {
+                    [10, 132, 255, 160]
+                } else {
+                    [255, 255, 255, 34]
+                }
+            } else if away_from_today {
+                [10, 132, 255, 92]
+            } else {
+                [255, 255, 255, 14]
+            };
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_today[0],
+                r_today[1],
+                r_today[2],
+                r_today[3],
+                11.0,
+                today_bg,
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Today",
+                r_today[0] + r_today[2] * 0.5,
+                r_today[1] as i32 + 4,
+                if away_from_today {
+                    [236, 246, 255, 255]
+                } else {
+                    [198, 206, 220, 195]
+                },
+            );
+
+            let r_prev = cal_prev_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_prev[0],
+                r_prev[1],
+                r_prev[2],
+                r_prev[3],
+                8.0,
+                if hover == CalendarHit::PrevMonth {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 14]
+                },
+            );
+            let pcx = r_prev[0] + r_prev[2] * 0.5;
+            let pcy = r_prev[1] + r_prev[3] * 0.5;
+            draw_segment(dst, cw, ch, pcx + 2.0, pcy - 4.0, pcx - 2.2, pcy, 0.9, [238, 242, 250, 235]);
+            draw_segment(dst, cw, ch, pcx - 2.2, pcy, pcx + 2.0, pcy + 4.0, 0.9, [238, 242, 250, 235]);
+
+            let r_next = cal_next_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_next[0],
+                r_next[1],
+                r_next[2],
+                r_next[3],
+                8.0,
+                if hover == CalendarHit::NextMonth {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 14]
+                },
+            );
+            let ncx = r_next[0] + r_next[2] * 0.5;
+            let ncy = r_next[1] + r_next[3] * 0.5;
+            draw_segment(dst, cw, ch, ncx - 2.0, ncy - 4.0, ncx + 2.2, ncy, 0.9, [238, 242, 250, 235]);
+            draw_segment(dst, cw, ch, ncx + 2.2, ncy, ncx - 2.0, ncy + 4.0, 0.9, [238, 242, 250, 235]);
+
+            // 4. Weekday Headers (Su Mo Tu We Th Fr Sa)
+            const DOW: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+            for (c, lbl) in DOW.iter().enumerate() {
+                let cx = 24.0 + (c as f32) * 44.0 + 22.0;
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    cx,
+                    121,
+                    if c == 0 || c == 6 {
+                        [150, 178, 224, 185]
+                    } else {
+                        [180, 188, 206, 175]
+                    },
+                );
+            }
+
+            // 5. 6x7 Interactive Calendar Grid
+            let cells = build_month_grid(view_year, view_month);
+            for (i, cell) in cells.iter().enumerate() {
+                let r = cal_cell_rect(i);
+                let is_today = cell.ymd == today;
+                let is_sel = cell.ymd == selected;
+                let is_hov = hover == CalendarHit::DayCell(i);
+                let has_note = notes.has(cell.ymd);
+
+                if is_today {
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                        9.0,
+                        if is_hov {
+                            [30, 148, 255, 255]
+                        } else {
+                            [10, 132, 255, 235]
+                        },
+                    );
+                } else if is_sel {
+                    fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 9.0, [10, 132, 255, 76]);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        r[0] + 6.0,
+                        r[1],
+                        r[2] - 12.0,
+                        1.0,
+                        0.5,
+                        [120, 200, 255, 165],
+                    );
+                } else if is_hov {
+                    fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 9.0, [255, 255, 255, 28]);
+                }
+
+                let mut num_buf = String::with_capacity(4);
+                let _ = write!(&mut num_buf, "{}", cell.ymd.day);
+                let fg = if is_today {
+                    [255, 255, 255, 255]
+                } else if is_sel {
+                    [236, 246, 255, 255]
+                } else if cell.in_current_month {
+                    [238, 241, 248, 235]
+                } else {
+                    [155, 162, 178, 105]
+                };
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &num_buf,
+                    r[0] + r[2] * 0.5,
+                    r[1] as i32 + 3,
+                    fg,
+                );
+
+                if has_note {
+                    let dot_col = if is_today {
+                        [255, 240, 160, 255]
+                    } else {
+                        [96, 214, 255, 245]
+                    };
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        r[0] + r[2] * 0.5 - 1.75,
+                        r[1] + r[3] - 6.0,
+                        3.5,
+                        3.5,
+                        1.75,
+                        dot_col,
+                    );
+                }
+            }
+
+            // 6. Selected Date Countdown + Inline Quick Note Card (`y = 324..382`)
+            fill_rrect(dst, cw, ch, 24.0, 324.0, 308.0, 58.0, 14.0, [255, 255, 255, 15]);
+            fill_rrect(dst, cw, ch, 34.0, 324.0, 288.0, 1.0, 0.5, [255, 255, 255, 34]);
+
+            let sel_hdr = format!(
+                "{} {}, {}",
+                month_short_name(selected.month),
+                selected.day,
+                selected.year
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &sel_hdr,
+                35,
+                331,
+                [242, 245, 252, 245],
+            );
+
+            let diff_txt = date_diff_label(selected, today);
+            let (dw, _) = text.measure(text.font_small_10, &diff_txt);
+            let pill_w = (dw as f32 + 14.0).clamp(44.0, 136.0);
+            let pill_x = 322.0 - pill_w;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                pill_x,
+                330.0,
+                pill_w,
+                16.0,
+                8.0,
+                if selected == today {
+                    [10, 132, 255, 72]
+                } else {
+                    [255, 255, 255, 22]
+                },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &diff_txt,
+                pill_x + pill_w * 0.5,
+                331,
+                if selected == today {
+                    [146, 212, 255, 255]
+                } else {
+                    [210, 218, 234, 225]
+                },
+            );
+
+            // Inline Note Box
+            let nb = cal_note_box_rect();
+            let nb_bg = if note_editing {
+                [10, 132, 255, 42]
+            } else if hover == CalendarHit::NoteBox {
+                [255, 255, 255, 26]
+            } else {
+                [255, 255, 255, 13]
+            };
+            fill_rrect(dst, cw, ch, nb[0], nb[1], nb[2], nb[3], 8.0, nb_bg);
+            if note_editing {
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    nb[0] + 6.0,
+                    nb[1] + nb[3] - 1.5,
+                    nb[2] - 12.0,
+                    1.5,
+                    0.75,
+                    [48, 168, 255, 235],
+                );
+                let display = format!("{note_draft}|");
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &display,
+                    nb[0] as i32 + 8,
+                    nb[1] as i32 + 4,
+                    nb[2] as i32 - 16,
+                    [248, 250, 255, 255],
+                );
+            } else if let Some(saved) = notes.get(selected) {
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    saved,
+                    nb[0] as i32 + 8,
+                    nb[1] as i32 + 4,
+                    nb[2] as i32 - 32,
+                    [236, 242, 252, 240],
+                );
+                // Crisp `x` clear button on right of saved note
+                let rc = cal_note_clear_rect();
+                if hover == CalendarHit::NoteClear {
+                    fill_rrect(dst, cw, ch, rc[0], rc[1], rc[2], rc[3], 7.0, [255, 69, 58, 96]);
+                }
+                let ccx = rc[0] + rc[2] * 0.5;
+                let ccy = rc[1] + rc[3] * 0.5;
+                let xcol = if hover == CalendarHit::NoteClear {
+                    [255, 220, 218, 255]
+                } else {
+                    [198, 206, 222, 185]
+                };
+                draw_segment(dst, cw, ch, ccx - 3.2, ccy - 3.2, ccx + 3.2, ccy + 3.2, 0.85, xcol);
+                draw_segment(dst, cw, ch, ccx + 3.2, ccy - 3.2, ccx - 3.2, ccy + 3.2, 0.85, xcol);
+            } else {
+                let placeholder = format!(
+                    "+ Add note for {} {}...",
+                    month_short_name(selected.month),
+                    selected.day
+                );
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &placeholder,
+                    nb[0] as i32 + 8,
+                    nb[1] as i32 + 4,
+                    nb[2] as i32 - 16,
+                    [168, 178, 198, 165],
+                );
+            }
+
+            // 7. Built-in Focus / Pomodoro Session Card (`y = 390..492`)
+            fill_rrect(dst, cw, ch, 24.0, 390.0, 308.0, 102.0, 14.0, [255, 255, 255, 16]);
+            fill_rrect(dst, cw, ch, 34.0, 390.0, 288.0, 1.0, 0.5, [255, 255, 255, 38]);
+
+            let focus_hdr = if focus.finished_ticks > 0 {
+                "Focus Complete!"
+            } else if focus.running {
+                "Focus Running"
+            } else {
+                "Focus Session"
+            };
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                focus_hdr,
+                35,
+                398,
+                if focus.finished_ticks > 0 {
+                    [72, 232, 128, 255]
+                } else if focus.running {
+                    [110, 206, 255, 255]
+                } else {
+                    [240, 243, 250, 245]
+                },
+            );
+
+            // Auto-DND mini toggle pill
+            let r_ad = cal_focus_autodnd_rect();
+            let ad_bg = if focus_auto_dnd {
+                if hover == CalendarHit::FocusAutoDnd {
+                    [146, 98, 255, 130]
+                } else {
+                    [130, 82, 245, 86]
+                }
+            } else if hover == CalendarHit::FocusAutoDnd {
+                [255, 255, 255, 34]
+            } else {
+                [255, 255, 255, 14]
+            };
+            fill_rrect(dst, cw, ch, r_ad[0], r_ad[1], r_ad[2], r_ad[3], 10.0, ad_bg);
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                if focus_auto_dnd { "Auto-DND" } else { "DND Off" },
+                r_ad[0] + r_ad[2] * 0.5,
+                r_ad[1] as i32 + 3,
+                if focus_auto_dnd {
+                    [236, 224, 255, 255]
+                } else {
+                    [184, 192, 208, 190]
+                },
+            );
+
+            // Duration Presets: 15m, 25m, 45m, 60m
+            for (i, mins) in [15u32, 25, 45, 60].iter().enumerate() {
+                let pr = cal_focus_preset_rect(i);
+                let active = focus.duration_mins == *mins;
+                let hov = hover == CalendarHit::FocusPreset(*mins);
+                let bg = if active {
+                    if hov {
+                        [10, 132, 255, 175]
+                    } else {
+                        [10, 132, 255, 118]
+                    }
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 14]
+                };
+                fill_rrect(dst, cw, ch, pr[0], pr[1], pr[2], pr[3], 8.0, bg);
+                let mut lbl = String::with_capacity(5);
+                let _ = write!(&mut lbl, "{mins}m");
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &lbl,
+                    pr[0] + pr[2] * 0.5,
+                    pr[1] as i32 + 4,
+                    if active {
+                        [248, 252, 255, 255]
+                    } else {
+                        [204, 212, 228, 215]
+                    },
+                );
+            }
+
+            // Live Countdown + Start/Pause + Reset + Progress Bar
+            let mmss = focus.format_mmss();
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_stat_18,
+                &mmss,
+                36,
+                450,
+                if focus.finished_ticks > 0 {
+                    [72, 232, 128, 255]
+                } else {
+                    [248, 250, 255, 255]
+                },
+            );
+
+            let r_start = cal_focus_start_rect();
+            let start_bg = if focus.running {
+                if hover == CalendarHit::FocusStartPause {
+                    [255, 179, 64, 210]
+                } else {
+                    [255, 159, 40, 165]
+                }
+            } else if hover == CalendarHit::FocusStartPause {
+                [30, 148, 255, 250]
+            } else {
+                [10, 132, 255, 220]
+            };
+            fill_rrect(dst, cw, ch, r_start[0], r_start[1], r_start[2], r_start[3], 9.0, start_bg);
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                if focus.running {
+                    "Pause"
+                } else if focus.remaining_secs > 0 && focus.remaining_secs < focus.duration_mins * 60 {
+                    "Resume"
+                } else {
+                    "Start"
+                },
+                r_start[0] + r_start[2] * 0.5,
+                r_start[1] as i32 + 4,
+                [255, 255, 255, 255],
+            );
+
+            let r_rst = cal_focus_reset_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_rst[0],
+                r_rst[1],
+                r_rst[2],
+                r_rst[3],
+                9.0,
+                if hover == CalendarHit::FocusReset {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 18]
+                },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Reset",
+                r_rst[0] + r_rst[2] * 0.5,
+                r_rst[1] as i32 + 4,
+                [224, 230, 242, 235],
+            );
+
+            // Sleek focus progress bar along the bottom of Focus card
+            let bar_x = 34.0f32;
+            let bar_y = 480.0f32;
+            let bar_w = 288.0f32;
+            fill_rrect(dst, cw, ch, bar_x, bar_y, bar_w, 4.0, 2.0, [255, 255, 255, 24]);
+            let prog = focus.progress_01();
+            if prog > 0.002 {
+                let fill_col = if focus.finished_ticks > 0 {
+                    [52, 211, 108, 255]
+                } else if focus.running {
+                    [48, 176, 255, 255]
+                } else {
+                    [255, 179, 64, 235]
+                };
+                fill_rrect(dst, cw, ch, bar_x, bar_y, (bar_w * prog).max(4.0), 4.0, 2.0, fill_col);
+            }
+
+            // Helpful context hint along bottom-most margin when hovering top action icons
+            let hint = match hover {
+                CalendarHit::DndToggle => {
+                    if sys.dnd_on {
+                        Some("Do Not Disturb: ON · Right-click for Settings")
+                    } else {
+                        Some("Do Not Disturb: OFF · Right-click for Settings")
+                    }
+                }
+                CalendarHit::NotificationsBtn => {
+                    Some("Open Windows Notifications (Win+N) · Right-click: Settings")
+                }
+                CalendarHit::FormatBtn => Some("Customize Dock Clock & Date Format"),
+                _ => None,
+            };
+            if let Some(h) = hint {
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    h,
+                    cw as f32 * 0.5,
+                    493,
+                    [168, 186, 214, 210],
+                );
+            }
+        }
+
+        CalendarPage::Format => {
+            // 1. Sub-page Header (`← Clock & Date Format`)
+            let rb = cal_fmt_back_rect();
+            if hover == CalendarHit::FormatBack {
+                fill_rrect(dst, cw, ch, rb[0], rb[1], rb[2], rb[3], 9.0, [255, 255, 255, 32]);
+            }
+            draw_back_arrow_icon(
+                dst,
+                cw,
+                ch,
+                rb[0] + rb[2] * 0.5,
+                rb[1] + rb[3] * 0.5,
+                [242, 246, 252, 255],
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_bold_13,
+                "Clock & Date Format",
+                60,
+                31,
+                [248, 249, 252, 255],
+            );
+            fill_rrect(dst, cw, ch, 24.0, 58.0, 308.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            // 2. Live Dock Clock Preview Capsule
+            fill_rrect(dst, cw, ch, 24.0, 68.0, 308.0, 58.0, 14.0, [255, 255, 255, 14]);
+            fill_rrect(dst, cw, ch, 34.0, 68.0, 288.0, 1.0, 0.5, [255, 255, 255, 36]);
+            let prev_w = clock_w_for_format(clock_fmt) + 20.0;
+            let prev_x = (cw as f32 - prev_w) * 0.5;
+            fill_rrect(dst, cw, ch, prev_x, 77.0, prev_w, 40.0, 13.0, [255, 255, 255, 22]);
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                prev_x + 10.0,
+                77.0,
+                prev_w - 20.0,
+                1.0,
+                0.5,
+                [255, 255, 255, 48],
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &sys.time_str,
+                cw as f32 * 0.5,
+                82,
+                [248, 250, 255, 255],
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &sys.date_str,
+                cw as f32 * 0.5,
+                98,
+                [225, 232, 245, 190],
+            );
+
+            // 3. Four Crisp Format Toggle Rows
+            let toggles = [
+                ("24-Hour Clock", clock_fmt.use_24h, CalendarHit::Toggle24h),
+                ("Show Seconds", clock_fmt.show_seconds, CalendarHit::ToggleSeconds),
+                ("Show Weekday", clock_fmt.show_day, CalendarHit::ToggleDay),
+                ("Show Year", clock_fmt.show_year, CalendarHit::ToggleYear),
+            ];
+            for (i, (label, on, hit_id)) in toggles.iter().enumerate() {
+                let rr = cal_fmt_row_rect(i);
+                let hov = hover == *hit_id;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    rr[0],
+                    rr[1],
+                    rr[2],
+                    rr[3],
+                    11.0,
+                    if hov {
+                        [255, 255, 255, 26]
+                    } else {
+                        [255, 255, 255, 14]
+                    },
+                );
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_semi_12,
+                    label,
+                    rr[0] as i32 + 12,
+                    rr[1] as i32 + 11,
+                    [240, 244, 252, 245],
+                );
+                let sw_r = [rr[0] + rr[2] - 48.0, rr[1] + 9.0, 36.0, 20.0];
+                draw_toggle_switch(dst, cw, ch, sw_r, *on, hov);
+            }
+
+            // 4. Date Style Selector Pills
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Date Style",
+                26,
+                329,
+                [188, 198, 218, 215],
+            );
+            let styles: [(u8, &str); 5] = [
+                (0, "Dec 14"),
+                (1, "14 Dec"),
+                (2, "14/12"),
+                (3, "12/14"),
+                (4, "ISO (2026-12-14)"),
+            ];
+            for (idx, lbl) in styles {
+                let sr = cal_fmt_style_rect(idx);
+                let active = clock_fmt.date_fmt == idx;
+                let hov = hover == CalendarHit::DateFmt(idx);
+                let bg = if active {
+                    if hov {
+                        [30, 148, 255, 245]
+                    } else {
+                        [10, 132, 255, 210]
+                    }
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 15]
+                };
+                fill_rrect(dst, cw, ch, sr[0], sr[1], sr[2], sr[3], 10.0, bg);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    lbl,
+                    sr[0] + sr[2] * 0.5,
+                    sr[1] as i32 + 6,
+                    if active {
+                        [255, 255, 255, 255]
+                    } else {
+                        [218, 224, 238, 225]
+                    },
+                );
+            }
+
+            // 5. Footer Windows Settings Shortcuts
+            fill_rrect(dst, cw, ch, 24.0, 434.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
+            let r_dt = cal_fmt_dt_settings_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_dt[0],
+                r_dt[1],
+                r_dt[2],
+                r_dt[3],
+                10.0,
+                if hover == CalendarHit::OpenDateTimeSettings {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Date & Time Settings",
+                r_dt[0] + r_dt[2] * 0.5,
+                r_dt[1] as i32 + 9,
+                [232, 238, 248, 235],
+            );
+
+            let r_ns = cal_fmt_notif_settings_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_ns[0],
+                r_ns[1],
+                r_ns[2],
+                r_ns[3],
+                10.0,
+                if hover == CalendarHit::OpenNotifSettings {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Notification Settings",
+                r_ns[0] + r_ns[2] * 0.5,
+                r_ns[1] as i32 + 9,
+                [232, 238, 248, 235],
+            );
+        }
+    }
 }

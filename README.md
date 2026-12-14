@@ -2,7 +2,7 @@
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 
-Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~3 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~680 KB** portable `.exe`.
+Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~3 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~750 KB** portable `.exe`.
 
 [![Build Windows Release](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml/badge.svg)](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
@@ -17,7 +17,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)
 
-**Windows 11 (64-bit) · Single portable binary (~680 KB) · ~3 MB RAM · Zero installer required**
+**Windows 11 (64-bit) · Single portable binary (~750 KB) · ~3 MB RAM · Zero installer required**
 
 [All releases & SHA-256 checksums](https://github.com/ELith03/lucent-rust/releases)
 
@@ -35,7 +35,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | --- | --- |
 | Private Working Set RAM | **~2.9 – 3.5 MB** |
 | Idle CPU usage | **0.0%** (event-driven WinEvent hooks + cached glass surfaces) |
-| Binary size | **~680 KB** standalone `.exe` |
+| Binary size | **~750 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |
 | Crate dependencies | **1** (`windows-sys`) |
 
@@ -51,6 +51,10 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
   <img src="docs/previews/power-and-bluetooth.png" alt="Lucent Rust Battery and Power popup with brightness slider, Energy Saver, Night Light, expanded Quick Controls drawer, and Bluetooth audio controls" width="880">
 </p>
 
+<p align="center">
+  <img src="docs/previews/calendar-and-focus.png" alt="Lucent Rust Custom Calendar and Focus Session popup with Do Not Disturb toggle, quick per-date notes, Pomodoro timer, and inline Clock and Date Format customizer" width="880">
+</p>
+
 ## What it does
 
 | Feature | Details |
@@ -63,6 +67,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | **Inline Wi-Fi Manager** | Live scan & refresh, signal strength bars, one-click connect/disconnect, inline password prompt with `Ctrl+V` paste for unsaved secured networks, and right-click context menu (`Connect` / `Disconnect`, `Properties`, `Forget`) |
 | **Native Bluetooth Audio Connect / Disconnect** | One-click connect & disconnect for paired Bluetooth audio devices via direct Kernel Streaming `IOCTL_KS_PROPERTY` (`KSPROPSETID_BTAUDIO`) + `IOCTL_BTH_DISCONNECT_DEVICE` — never disables audio drivers |
 | **Built-in Internet Speed Test** | Pure-Rust WinHTTP speed test accessible from the Quick Control Center footer and the Wi-Fi sub-page header — shows a live hero readout plus **Download (`Mbps`)**, **Upload (`Mbps`)**, **Idle Latency (`ms`)**, and **Loaded Latency (`ms`)** |
+| **Custom Calendar, Notes & Focus Session** | Interactive Liquid-Glass calendar (mouse-wheel month switching, `Today` jump, exact day countdowns like `"In 11 days"`, and local per-date quick notes), native Windows 11 **Do Not Disturb** toggle, quick `Win+N` Notifications button, built-in **Focus / Pomodoro timer** (`15m`/`25m`/`45m`/`60m`, optional Auto-DND, live dock countdown), and an inline **Clock & Date Format** customizer (`12h`/`24h`, seconds, weekday, year, 5 date styles) — toggleable in Dock Menu via **Use Custom Calendar & Focus** |
 | **Battery, Brightness & Power Popup** | Live battery charge meter & ETA, hardware `\\.\LCD` brightness slider (drag or scroll), native **Energy Saver** (PowrProf) and **Night Light** (CloudStore) toggles, plus 5 power actions (Sleep, Lock, Hibernate, double-click-confirm Restart & Shut down) |
 | **Stacked `^` Hidden Tray & `>_` Quick Terminal** | Top half opens hidden background tray apps; bottom half launches PowerShell (single-click), PowerShell as Admin (double-click), or a right-click picker for Command Prompt & PowerShell (normal / Admin) |
 | **Live System Telemetry** | Zero-allocation 1 Hz CPU %, RAM %, Battery % (with charging bolt & Energy Saver leaf badges), WASAPI Volume % / Mute, live Wi-Fi & Bluetooth status indicators, Clock/Calendar, and far-right Show Desktop sliver |
@@ -78,7 +83,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | **CPU / RAM** | Open Task Manager (Processes) | Open Task Manager on **Performance** tab | Dock menu |
 | **Battery** | Open Battery & Power popup (Brightness, Energy Saver, Night Light, Power) | Toggle **Energy Saver** ON / OFF | Dock menu *(scroll inside popup adjusts brightness ±5%)* |
 | **Volume / Wireless** | Open Quick Control Center *(slider & scroll adjust volume inside popup)* | Toggle **Mute / Unmute** | Dock menu |
-| **Clock / Date** | Open Windows Calendar & Notifications (`Win+N`) | — | Dock menu |
+| **Clock / Date** | Open **Custom Calendar & Focus** *(or native Windows `Win+N` when **Use Custom Calendar & Focus** is unchecked; scroll calendar to switch months; right-click DND/Bell inside popup for Notification Settings)* | — | Dock menu |
 | **Top Pin Tab (Yellow / Green)** | Toggle **Auto-Hide** (Yellow) vs **Always Visible** (Green) *(can be hidden in Dock menu)* | — | Dock menu |
 | **Far-Right Sliver** | Show Desktop (`Win+D`) | — | Dock menu |
 | **Emergency Escape** | — | — | **`Ctrl + Alt + Shift + R`** switches Windows Taskbar to Visible immediately |
@@ -105,7 +110,7 @@ Lucent Rust is designed to be **100% non-destructive**:
 ## Privacy & network use
 
 - **No telemetry, no analytics, no accounts, and no background network traffic.**
-- Settings and pinned apps are stored locally as plain text under `%APPDATA%\lucent-rust\` (`pinned.txt`, `settings.txt`).
+- Settings, pinned apps, and optional calendar notes are stored locally as plain text under `%APPDATA%\lucent-rust\` (`pinned.txt`, `settings.txt`, `calendar_notes.txt`).
 - Network requests occur **only** when you manually click the **Speed Test** speedometer icon (or **Re-test**), connecting directly to Cloudflare's public speed test endpoints (`speed.cloudflare.com/__down` and `/__up`) via Windows' built-in `winhttp.dll`. Cancelling or closing the popup immediately aborts all requests.
 
 ## Build from source
@@ -127,7 +132,8 @@ The standalone executable is written to `target\release\lucent-rust.exe` (optimi
 | [`src/main.rs`](src/main.rs) | Win32 window procs, layered surface blitting, auto-hide edge state machine, popup lifecycle, and event loop |
 | [`src/render.rs`](src/render.rs) | Pure-Rust Liquid-Glass SDF renderer, cached glass panels, TrueType text painter, magnification math, and popup layouts |
 | [`src/apps.rs`](src/apps.rs) | Window enumeration, multi-profile Chromium detection, UWP `AppsFolder` icon/launch support, drag-drop shortcuts, and hidden tray apps |
-| [`src/sysinfo.rs`](src/sysinfo.rs) | CPU/RAM/Battery telemetry, WASAPI master volume, `\\.\LCD` brightness, Energy Saver, Night Light, WinRT radios, WLAN API, and Bluetooth KS audio IOCTLs |
+| [`src/sysinfo.rs`](src/sysinfo.rs) | CPU/RAM/Battery telemetry, WASAPI master volume, `\\.\LCD` brightness, Energy Saver, Night Light, Windows 11 Do Not Disturb (WNF), WinRT radios, WLAN API, and Bluetooth KS audio IOCTLs |
+| [`src/calendar.rs`](src/calendar.rs) | Pure-Rust civil calendar math, relative day countdowns, local per-date quick notes storage, and Pomodoro Focus Session timer |
 | [`src/speedtest.rs`](src/speedtest.rs) | On-demand pure-Rust WinHTTP speed test engine (idle latency, parallel download + loaded latency, adaptive upload) |
 | [`src/taskbar.rs`](src/taskbar.rs) | Non-destructive native taskbar hiding, WinEvent suppression thread, and crash-safe state restoration |
 | [`src/winkey.rs`](src/winkey.rs) | Optional low-level keyboard hook for custom Start launcher + global `Ctrl+Alt+Shift+R` emergency restore |

@@ -2,6 +2,7 @@
 
 mod apps;
 mod autostart;
+mod calendar;
 mod render;
 mod speedtest;
 mod sysinfo;
@@ -16,19 +17,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use apps::{wide, DockItem, IconCache, SearchEntry, TrayEntry, WindowEntry};
+use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
+use calendar::{build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer, Ymd};
 use render::{
-    brightness_pct_from_x, control_popup_hit_test, control_popup_size, control_volume_pct_from_x,
-    launcher_hit_test, magnify_scale, power_popup_hit_test, preview_close_hit,
-    render_control_popup, render_dock, render_launcher, render_power_popup, render_preview_header,
-    render_scale, render_tray_popup, render_winlist_popup, scale_px, set_render_scale,
-    tray_popup_hit_test, tray_popup_size, winlist_popup_hit_test, winlist_popup_size, ControlHit,
-    ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter, WinListHit,
-    CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, POWER_H,
-    POWER_W, PREVIEW_HEADER_H, WINLIST_W,
+    brightness_pct_from_x, calendar_popup_hit_test, clock_w_for_format, control_popup_hit_test,
+    control_popup_size, control_volume_pct_from_x, launcher_hit_test, magnify_scale,
+    power_popup_hit_test, preview_close_hit, render_calendar_popup, render_control_popup,
+    render_dock, render_launcher, render_power_popup, render_preview_header, render_scale,
+    render_tray_popup, render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test,
+    tray_popup_size, winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage,
+    ControlHit, ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter, WinListHit,
+    CAL_H, CAL_W, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS,
+    LAUNCHER_W, POWER_H, POWER_W, PREVIEW_HEADER_H, WINLIST_W,
 };
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
-use sysinfo::{BtDevice, SysSnapshot, Telemetry, WifiNetwork};
+use sysinfo::{BtDevice, ClockFormat, SysSnapshot, Telemetry, WifiNetwork};
 use taskbar::TaskbarMode;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
@@ -147,6 +150,7 @@ const CMD_SIZE_100: usize = 2010;
 const CMD_SIZE_115: usize = 2011;
 const CMD_SIZE_130: usize = 2012;
 const CMD_TOGGLE_SHOW_PIN_TAB: usize = 2013;
+const CMD_TOGGLE_CUSTOM_CALENDAR: usize = 2014;
 
 const CMD_APP_NEW: usize = 3001;
 const CMD_APP_PIN: usize = 3002;
@@ -307,6 +311,7 @@ struct DockApp {
     tray_hwnd: HWND,
     power_hwnd: HWND,
     control_hwnd: HWND,
+    calendar_hwnd: HWND,
     winlist_hwnd: HWND,
     preview_hwnd: HWND,
     preview_brush: HBRUSH,
@@ -333,6 +338,9 @@ struct DockApp {
     auto_hide_dock: bool,
     dock_size_pct: u32,
     show_pin_tab: bool,
+    custom_calendar: bool,
+    clock_fmt: ClockFormat,
+    focus_auto_dnd: bool,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -394,6 +402,20 @@ struct DockApp {
     speed_return_page: ControlPage,
     radio_poll_ticks: u32,
 
+    // Liquid-Glass Custom Calendar, Notes, Focus Session & Clock Format popup state
+    calendar_open: bool,
+    last_calendar_close: Instant,
+    calendar_page: CalendarPage,
+    calendar_view_year: i32,
+    calendar_view_month: u32,
+    calendar_selected: Ymd,
+    calendar_hover: CalendarHit,
+    tracking_calendar_mouse: bool,
+    calendar_notes: CalendarNotes,
+    calendar_note_editing: bool,
+    calendar_note_draft: String,
+    focus_timer: FocusTimer,
+
     // Liquid-Glass Multi-Window Picker popup state (e.g. multiple RDP / Chrome / Explorer windows)
     winlist_open: bool,
     winlist_by_hover: bool,
@@ -429,6 +451,7 @@ struct DockApp {
     tray_dib: DibSurface,
     power_dib: DibSurface,
     control_dib: DibSurface,
+    calendar_dib: DibSurface,
     winlist_dib: DibSurface,
     preview_hdr_dib: DibSurface,
     last_dock_rect: (i32, i32, i32, i32),
@@ -708,6 +731,7 @@ impl DockApp {
             || self.tray_open
             || self.power_open
             || self.control_open
+            || self.calendar_open
             || self.winlist_open
             || (self.preview_open && self.preview_from_dock)
             || self.menu_open
@@ -853,6 +877,36 @@ impl DockApp {
         self.refresh_data();
     }
 
+    fn current_settings(&self) -> DockSettings {
+        DockSettings {
+            auto_hide_dock: self.auto_hide_dock,
+            dock_size_pct: self.dock_size_pct,
+            show_pin_tab: self.show_pin_tab,
+            custom_calendar: self.custom_calendar,
+            clock_24h: self.clock_fmt.use_24h,
+            clock_show_seconds: self.clock_fmt.show_seconds,
+            clock_show_day: self.clock_fmt.show_day,
+            clock_show_year: self.clock_fmt.show_year,
+            clock_date_fmt: self.clock_fmt.date_fmt,
+            focus_auto_dnd: self.focus_auto_dnd,
+        }
+    }
+
+    fn save_settings(&self) {
+        apps::save_dock_settings(&self.current_settings());
+    }
+
+    fn recompute_metrics(&mut self) {
+        let sw_logical =
+            ((self.screen_rect.right - self.screen_rect.left) as f32 / self.ui_scale).floor() as i32;
+        self.metrics = DockMetrics::compute(
+            self.items.len(),
+            self.sys.battery_pct.is_some(),
+            sw_logical,
+            clock_w_for_format(self.clock_fmt),
+        );
+    }
+
     unsafe fn redraw_dock(&mut self) {
         if self.is_fully_hidden() {
             self.sync_dock_window(false);
@@ -863,6 +917,11 @@ impl DockApp {
         self.dock_dib.ensure(cw, ch);
         if !self.dock_dib.bits.is_null() {
             let out = std::slice::from_raw_parts_mut(self.dock_dib.bits, (cw * ch * 4) as usize);
+            let focus_mmss = if self.focus_timer.running {
+                Some(self.focus_timer.format_mmss())
+            } else {
+                None
+            };
             render_dock(
                 out,
                 &self.metrics,
@@ -877,6 +936,8 @@ impl DockApp {
                 self.tray_open,
                 self.power_open,
                 self.control_open,
+                self.calendar_open,
+                focus_mmss.as_deref(),
                 self.winlist_open || self.preview_from_dock,
                 &self.text,
             );
@@ -890,12 +951,23 @@ impl DockApp {
     unsafe fn refresh_data(&mut self) {
         taskbar::enforce_hidden();
         self.screen_rect = primary_monitor_rect();
+
+        // Advance built-in Focus / Pomodoro timer even if dock is hidden or fullscreen
+        let focus_finished = self.focus_timer.tick_1s();
+        if focus_finished {
+            if let Some(prev_dnd) = self.focus_timer.prev_dnd_before_focus.take() {
+                self.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
+            }
+            play_system_chime();
+        }
+
         let own = [
             self.dock_hwnd,
             self.launcher_hwnd,
             self.tray_hwnd,
             self.power_hwnd,
             self.control_hwnd,
+            self.calendar_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ];
@@ -907,6 +979,7 @@ impl DockApp {
                 self.close_tray();
                 self.close_power();
                 self.close_control();
+                self.close_calendar();
                 self.close_winlist();
                 self.cancel_vol_click();
                 self.cancel_bat_click();
@@ -930,7 +1003,7 @@ impl DockApp {
 
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read();
+        self.sys = self.telemetry.read_with_format(self.clock_fmt);
         if self.control_open {
             if self.control_page != ControlPage::SpeedTest {
                 self.refresh_control_wireless(false);
@@ -966,8 +1039,7 @@ impl DockApp {
             self.items = apps::collect_dock_items(&self.pinned);
         }
 
-        let sw_logical = ((self.screen_rect.right - self.screen_rect.left) as f32 / self.ui_scale).floor() as i32;
-        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw_logical);
+        self.recompute_metrics();
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 1.0);
             self.target_scales.resize(self.items.len(), 1.0);
@@ -985,6 +1057,9 @@ impl DockApp {
         }
         if self.control_open {
             self.redraw_control(None);
+        }
+        if self.calendar_open {
+            self.redraw_calendar(None);
         }
         if self.winlist_open {
             if let Some(item) = self.items.iter().find(|it| it.key == self.winlist_app_key).cloned() {
@@ -1013,11 +1088,11 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_control();
+        self.close_calendar();
         self.close_winlist();
         self.screen_rect = primary_monitor_rect();
         self.sync_ui_scale();
-        let sw_logical = ((self.screen_rect.right - self.screen_rect.left) as f32 / self.ui_scale).floor() as i32;
-        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw_logical);
+        self.recompute_metrics();
         self.last_dock_rect = (0, 0, 0, 0);
         if !self.is_fully_hidden() {
             self.redraw_dock();
@@ -1122,6 +1197,7 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_control();
+        self.close_calendar();
         self.close_winlist();
         if self.search_index.is_empty() {
             self.search_index = apps::build_search_index();
@@ -1185,6 +1261,7 @@ impl DockApp {
         self.close_launcher();
         self.close_power();
         self.close_control();
+        self.close_calendar();
         self.close_winlist();
         self.tray_entries = apps::collect_tray_entries();
         self.tray_hover = None;
@@ -1260,10 +1337,11 @@ impl DockApp {
         self.close_launcher();
         self.close_tray();
         self.close_control();
+        self.close_calendar();
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
-        self.sys = self.telemetry.read();
+        self.sys = self.telemetry.read_with_format(self.clock_fmt);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
@@ -1448,8 +1526,9 @@ impl DockApp {
         self.close_launcher();
         self.close_tray();
         self.close_power();
+        self.close_calendar();
         self.close_winlist();
-        self.sys = self.telemetry.read();
+        self.sys = self.telemetry.read_with_format(self.clock_fmt);
         self.control_page = ControlPage::Main;
         self.control_hover = ControlHit::None;
         self.control_expanded = false;
@@ -1687,6 +1766,145 @@ impl DockApp {
         self.start_wifi_connect(ssid, String::new(), Some(pw), true);
     }
 
+    // ------------------------------------------------------------ Liquid-Glass Custom Calendar & Focus Popup
+
+    unsafe fn toggle_calendar(&mut self) {
+        if self.calendar_open {
+            self.close_calendar();
+        } else if self.last_calendar_close.elapsed().as_millis() > 220 {
+            self.open_calendar();
+        }
+    }
+
+    unsafe fn open_calendar(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_winlist();
+
+        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
+        let prev_bt = self.sys.bt_on;
+        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys.wifi_on = prev_wifi.0;
+        self.sys.wifi_connected = prev_wifi.1;
+        self.sys.wifi_ssid = prev_wifi.2;
+        self.sys.bt_on = prev_bt;
+
+        let (y, m, d, _, _, _, _) = sysinfo::read_local_datetime();
+        let today = Ymd { year: y, month: m, day: d };
+        self.calendar_page = CalendarPage::Main;
+        self.calendar_view_year = today.year;
+        self.calendar_view_month = today.month;
+        self.calendar_selected = today;
+        self.calendar_hover = CalendarHit::None;
+        self.calendar_note_editing = false;
+        self.calendar_note_draft.clear();
+        self.tracking_calendar_mouse = false;
+        self.calendar_open = true;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+
+        let cw = scale_px(CAL_W);
+        let ch = scale_px(CAL_H);
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx
+            + ((self.metrics.clock_rect[0] + self.metrics.clock_rect[2] * 0.5) * self.ui_scale)
+                .round() as i32;
+        let cx = (anchor_cx - cw / 2).clamp(
+            self.screen_rect.left + 8,
+            (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
+        );
+        let cy =
+            (dy + scale_px(self.metrics.pill_y) - ch + scale_px(4)).max(self.screen_rect.top + 8);
+
+        SetWindowPos(
+            self.calendar_hwnd,
+            HWND_TOPMOST,
+            cx,
+            cy,
+            cw,
+            ch,
+            SWP_NOACTIVATE,
+        );
+        self.redraw_calendar(Some((cx, cy)));
+        ShowWindow(self.calendar_hwnd, SW_SHOW);
+        SetForegroundWindow(self.calendar_hwnd);
+        self.redraw_dock();
+    }
+
+    unsafe fn close_calendar(&mut self) {
+        if !self.calendar_open {
+            return;
+        }
+        self.calendar_open = false;
+        self.calendar_page = CalendarPage::Main;
+        self.calendar_hover = CalendarHit::None;
+        self.calendar_note_editing = false;
+        self.calendar_note_draft.clear();
+        self.tracking_calendar_mouse = false;
+        self.last_calendar_close = Instant::now();
+        ShowWindow(self.calendar_hwnd, SW_HIDE);
+        // Free popup DIB immediately on close to keep idle Private WS locked near ~3.0 MB!
+        self.calendar_dib.destroy();
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_calendar(&mut self, pos: Option<(i32, i32)>) {
+        let cw = scale_px(CAL_W);
+        let ch = scale_px(CAL_H);
+        self.calendar_dib.ensure(cw, ch);
+        if self.calendar_dib.bits.is_null() {
+            return;
+        }
+        let (y, m, d, _, hh, mm, ss) = sysinfo::read_local_datetime();
+        let today = Ymd { year: y, month: m, day: d };
+        let hero_fmt = ClockFormat {
+            use_24h: self.clock_fmt.use_24h,
+            show_seconds: true,
+            ..self.clock_fmt
+        };
+        let hero_time = sysinfo::format_clock_time(hh, mm, ss, hero_fmt);
+        let out = std::slice::from_raw_parts_mut(self.calendar_dib.bits, (cw * ch * 4) as usize);
+        render_calendar_popup(
+            out,
+            self.calendar_page,
+            self.calendar_view_year,
+            self.calendar_view_month,
+            today,
+            self.calendar_selected,
+            &hero_time,
+            &self.sys,
+            self.clock_fmt,
+            &self.calendar_notes,
+            self.calendar_note_editing,
+            &self.calendar_note_draft,
+            &self.focus_timer,
+            self.focus_auto_dnd,
+            self.calendar_hover,
+            &self.text,
+        );
+        push_dib(self.calendar_hwnd, &self.calendar_dib, pos);
+    }
+
+    unsafe fn apply_clock_format_change(&mut self) {
+        self.save_settings();
+        let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
+        let prev_bt = self.sys.bt_on;
+        self.sys = self.telemetry.read_with_format(self.clock_fmt);
+        self.sys.wifi_on = prev_wifi.0;
+        self.sys.wifi_connected = prev_wifi.1;
+        self.sys.wifi_ssid = prev_wifi.2;
+        self.sys.bt_on = prev_bt;
+        self.recompute_metrics();
+        self.last_dock_rect = (0, 0, 0, 0);
+        self.redraw_dock();
+        if self.calendar_open {
+            self.redraw_calendar(None);
+        }
+    }
+
     // ------------------------------------------------------------ Liquid-Glass Multi-Window Picker Popup
 
     unsafe fn open_winlist(&mut self, app_idx: usize, by_hover: bool) {
@@ -1701,6 +1919,7 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_control();
+        self.close_calendar();
         self.cancel_winlist_hover();
 
         self.winlist_app_key = item.key;
@@ -2087,6 +2306,11 @@ impl DockApp {
             "Use Custom Quick Search (Win Key)",
             winkey::is_winkey_enabled(),
         );
+        add(
+            CMD_TOGGLE_CUSTOM_CALENDAR,
+            "Use Custom Calendar & Focus",
+            self.custom_calendar,
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(
             CMD_TOGGLE_AUTOHIDE_DOCK,
@@ -2159,7 +2383,7 @@ impl DockApp {
             }
             CMD_TOGGLE_AUTOHIDE_DOCK => {
                 self.auto_hide_dock = !self.auto_hide_dock;
-                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
+                self.save_settings();
                 self.last_dock_active = Instant::now();
                 if !self.auto_hide_dock {
                     self.dock_slide_target = 0.0;
@@ -2172,7 +2396,7 @@ impl DockApp {
                 if !self.show_pin_tab && self.hover == DockHit::PinDock {
                     self.hover = DockHit::None;
                 }
-                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
+                self.save_settings();
                 self.redraw_dock();
             }
             CMD_SIZE_85 | CMD_SIZE_100 | CMD_SIZE_115 | CMD_SIZE_130 => {
@@ -2184,12 +2408,19 @@ impl DockApp {
                 };
                 if self.dock_size_pct != pct {
                     self.dock_size_pct = pct;
-                    apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct, self.show_pin_tab);
+                    self.save_settings();
                     self.handle_display_change();
                 }
             }
             CMD_TOGGLE_WINKEY => {
                 winkey::set_winkey_enabled(!winkey::is_winkey_enabled());
+            }
+            CMD_TOGGLE_CUSTOM_CALENDAR => {
+                self.custom_calendar = !self.custom_calendar;
+                if !self.custom_calendar {
+                    self.close_calendar();
+                }
+                self.save_settings();
             }
             CMD_TOGGLE_AUTOSTART => return MenuPostAction::ToggleAutostart,
             CMD_EXIT => return MenuPostAction::Exit(self.dock_hwnd),
@@ -2224,6 +2455,7 @@ impl DockApp {
             self.tray_hwnd,
             self.power_hwnd,
             self.control_hwnd,
+            self.calendar_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ] {
@@ -2235,17 +2467,22 @@ impl DockApp {
         self.tray_hwnd = null_mut();
         self.power_hwnd = null_mut();
         self.control_hwnd = null_mut();
+        self.calendar_hwnd = null_mut();
         self.winlist_hwnd = null_mut();
         self.preview_hwnd = null_mut();
         if !self.preview_brush.is_null() {
             DeleteObject(self.preview_brush as _);
             self.preview_brush = null_mut();
         }
+        if let Some(prev_dnd) = self.focus_timer.prev_dnd_before_focus.take() {
+            let _ = sysinfo::set_dnd_state(prev_dnd);
+        }
         self.dock_dib.destroy();
         self.launcher_dib.destroy();
         self.tray_dib.destroy();
         self.power_dib.destroy();
         self.control_dib.destroy();
+        self.calendar_dib.destroy();
         self.winlist_dib.destroy();
         self.preview_hdr_dib.destroy();
     }
@@ -2566,6 +2803,397 @@ enum MenuPostAction {
     SetTaskbar(TaskbarMode),
     ToggleAutostart,
     Exit(HWND),
+}
+
+/// Plays a gentle native Windows chime (`MessageBeep(MB_OK)`) when a Focus Session finishes.
+unsafe fn play_system_chime() {
+    type MessageBeepFn = unsafe extern "system" fn(u32) -> i32;
+    static FN: OnceLock<Option<MessageBeepFn>> = OnceLock::new();
+    let f = *FN.get_or_init(|| {
+        let dll = wide("user32.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"MessageBeep\0".as_ptr())?;
+        Some(std::mem::transmute::<_, MessageBeepFn>(p))
+    });
+    if let Some(beep) = f {
+        beep(0);
+    }
+}
+
+unsafe extern "system" fn calendar_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            let state = (wparam as u32) & 0xFFFF;
+            if state == WA_INACTIVE {
+                with_app(|app| app.close_calendar());
+            }
+            return 0;
+        }
+
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            with_app(|app| {
+                if app.calendar_note_editing {
+                    match vk {
+                        VK_ESCAPE => {
+                            app.calendar_note_editing = false;
+                            app.calendar_note_draft.clear();
+                            app.redraw_calendar(None);
+                        }
+                        VK_RETURN => {
+                            let draft = std::mem::take(&mut app.calendar_note_draft);
+                            app.calendar_notes.set(app.calendar_selected, &draft);
+                            app.calendar_note_editing = false;
+                            app.redraw_calendar(None);
+                        }
+                        VK_BACK => {
+                            if app.calendar_note_draft.pop().is_some() {
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if vk == VK_ESCAPE {
+                    if app.calendar_page == CalendarPage::Format {
+                        app.calendar_page = CalendarPage::Main;
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                    } else {
+                        app.close_calendar();
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_CHAR => {
+            let ch = wparam as u32;
+            if ch >= 0x20 && ch != 0x7F {
+                if let Some(c) = char::from_u32(ch) {
+                    if c != '|' {
+                        with_app(|app| {
+                            if app.calendar_note_editing
+                                && app.calendar_note_draft.chars().count() < 64
+                            {
+                                app.calendar_note_draft.push(c);
+                                app.redraw_calendar(None);
+                            }
+                        });
+                    }
+                }
+            }
+            return 0;
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                if app.calendar_page == CalendarPage::Main && !app.calendar_note_editing {
+                    let (ny, nm) = if delta > 0 {
+                        prev_month(app.calendar_view_year, app.calendar_view_month)
+                    } else {
+                        next_month(app.calendar_view_year, app.calendar_view_month)
+                    };
+                    app.calendar_view_year = ny;
+                    app.calendar_view_month = nm;
+                    app.redraw_calendar(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSEMOVE => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if !app.tracking_calendar_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_calendar_mouse = true;
+                }
+                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let h = calendar_popup_hit_test(
+                    x,
+                    y,
+                    app.calendar_page,
+                    has_note,
+                    app.calendar_note_editing,
+                );
+                if h != app.calendar_hover {
+                    app.calendar_hover = h;
+                    app.redraw_calendar(None);
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_calendar_mouse = false;
+                if app.calendar_hover != CalendarHit::None {
+                    app.calendar_hover = CalendarHit::None;
+                    if app.calendar_open {
+                        app.redraw_calendar(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.calendar_hover != CalendarHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_RBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            let open_notif = with_app(|app| {
+                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let h = calendar_popup_hit_test(
+                    x,
+                    y,
+                    app.calendar_page,
+                    has_note,
+                    app.calendar_note_editing,
+                );
+                if matches!(h, CalendarHit::DndToggle | CalendarHit::NotificationsBtn) {
+                    app.close_calendar();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if open_notif {
+                apps::launch_path("ms-settings:notifications");
+            }
+            return 0;
+        }
+
+        WM_LBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            enum CalPostAction {
+                None,
+                NativeNotifications,
+                OpenUri(&'static str),
+            }
+            let act = with_app(|app| {
+                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let hit = calendar_popup_hit_test(
+                    x,
+                    y,
+                    app.calendar_page,
+                    has_note,
+                    app.calendar_note_editing,
+                );
+
+                // Clicking anywhere outside the note box commits an in-progress draft cleanly
+                if app.calendar_note_editing && hit != CalendarHit::NoteBox {
+                    let draft = std::mem::take(&mut app.calendar_note_draft);
+                    app.calendar_notes.set(app.calendar_selected, &draft);
+                    app.calendar_note_editing = false;
+                }
+
+                match hit {
+                    CalendarHit::DndToggle => {
+                        app.sys.dnd_on = sysinfo::set_dnd_state(!app.sys.dnd_on);
+                        app.redraw_calendar(None);
+                        app.redraw_dock();
+                        CalPostAction::None
+                    }
+                    CalendarHit::NotificationsBtn => {
+                        app.close_calendar();
+                        CalPostAction::NativeNotifications
+                    }
+                    CalendarHit::FormatBtn => {
+                        app.calendar_page = CalendarPage::Format;
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::FormatBack => {
+                        app.calendar_page = CalendarPage::Main;
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TodayBtn => {
+                        let (ty, tm, td, _, _, _, _) = sysinfo::read_local_datetime();
+                        app.calendar_view_year = ty;
+                        app.calendar_view_month = tm;
+                        app.calendar_selected = Ymd {
+                            year: ty,
+                            month: tm,
+                            day: td,
+                        };
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::PrevMonth => {
+                        let (ny, nm) =
+                            prev_month(app.calendar_view_year, app.calendar_view_month);
+                        app.calendar_view_year = ny;
+                        app.calendar_view_month = nm;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::NextMonth => {
+                        let (ny, nm) =
+                            next_month(app.calendar_view_year, app.calendar_view_month);
+                        app.calendar_view_year = ny;
+                        app.calendar_view_month = nm;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::DayCell(idx) => {
+                        let cells =
+                            build_month_grid(app.calendar_view_year, app.calendar_view_month);
+                        if let Some(cell) = cells.get(idx) {
+                            app.calendar_selected = cell.ymd;
+                            if !cell.in_current_month {
+                                app.calendar_view_year = cell.ymd.year;
+                                app.calendar_view_month = cell.ymd.month;
+                            }
+                            app.redraw_calendar(None);
+                        }
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteBox => {
+                        if !app.calendar_note_editing {
+                            app.calendar_note_draft = app
+                                .calendar_notes
+                                .get(app.calendar_selected)
+                                .unwrap_or("")
+                                .to_string();
+                            app.calendar_note_editing = true;
+                            app.redraw_calendar(None);
+                        }
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteClear => {
+                        app.calendar_notes.remove(app.calendar_selected);
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::FocusAutoDnd => {
+                        app.focus_auto_dnd = !app.focus_auto_dnd;
+                        app.save_settings();
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::FocusPreset(mins) => {
+                        if let Some(prev_dnd) = app.focus_timer.prev_dnd_before_focus.take() {
+                            app.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
+                        }
+                        app.focus_timer.set_preset(mins);
+                        app.redraw_calendar(None);
+                        app.redraw_dock();
+                        CalPostAction::None
+                    }
+                    CalendarHit::FocusStartPause => {
+                        if app.focus_timer.running {
+                            app.focus_timer.running = false;
+                            if let Some(prev_dnd) = app.focus_timer.prev_dnd_before_focus.take() {
+                                app.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
+                            }
+                        } else {
+                            if app.focus_timer.remaining_secs == 0 {
+                                app.focus_timer.reset();
+                            }
+                            app.focus_timer.finished_ticks = 0;
+                            app.focus_timer.running = true;
+                            if app.focus_auto_dnd {
+                                let cur_dnd = sysinfo::read_dnd_state();
+                                app.focus_timer.prev_dnd_before_focus = Some(cur_dnd);
+                                if !cur_dnd {
+                                    app.sys.dnd_on = sysinfo::set_dnd_state(true);
+                                }
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        app.redraw_dock();
+                        CalPostAction::None
+                    }
+                    CalendarHit::FocusReset => {
+                        if let Some(prev_dnd) = app.focus_timer.prev_dnd_before_focus.take() {
+                            app.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
+                        }
+                        app.focus_timer.reset();
+                        app.redraw_calendar(None);
+                        app.redraw_dock();
+                        CalPostAction::None
+                    }
+                    CalendarHit::Toggle24h => {
+                        app.clock_fmt.use_24h = !app.clock_fmt.use_24h;
+                        app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToggleSeconds => {
+                        app.clock_fmt.show_seconds = !app.clock_fmt.show_seconds;
+                        app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToggleDay => {
+                        app.clock_fmt.show_day = !app.clock_fmt.show_day;
+                        app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToggleYear => {
+                        app.clock_fmt.show_year = !app.clock_fmt.show_year;
+                        app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::DateFmt(fmt_idx) => {
+                        app.clock_fmt.date_fmt = fmt_idx.min(4);
+                        app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::OpenDateTimeSettings => {
+                        app.close_calendar();
+                        CalPostAction::OpenUri("ms-settings:dateandtime")
+                    }
+                    CalendarHit::OpenNotifSettings => {
+                        app.close_calendar();
+                        CalPostAction::OpenUri("ms-settings:notifications")
+                    }
+                    CalendarHit::None => {
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                }
+            })
+            .unwrap_or(CalPostAction::None);
+
+            match act {
+                CalPostAction::NativeNotifications => winkey::trigger_calendar(),
+                CalPostAction::OpenUri(uri) => apps::launch_path(uri),
+                CalPostAction::None => {}
+            }
+            return 0;
+        }
+
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn power_wnd_proc(
@@ -3783,6 +4411,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     && !app.tray_open
                     && !app.power_open
                     && !app.control_open
+                    && !app.calendar_open
                     && !app.menu_open
                 {
                     if let DockHit::App(idx) = h {
@@ -3914,6 +4543,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         if winkey::is_winkey_enabled() {
                             app.toggle_launcher();
@@ -3927,6 +4557,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.cancel_winlist_hover();
                         app.cancel_single_preview_hover();
                         if app.preview_from_dock {
@@ -3964,6 +4595,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         if app.term_click_pending {
                             // Double-click on `>_` -> launch PowerShell as Administrator!
@@ -4024,6 +4656,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         if app.stats_click_pending {
                             // Double-click CPU/RAM -> open Task Manager directly on the Performance tab!
@@ -4043,16 +4676,22 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_winlist();
-                        PostClick::Calendar
+                        if app.custom_calendar {
+                            app.toggle_calendar();
+                            PostClick::None
+                        } else {
+                            PostClick::Calendar
+                        }
                     }
                     DockHit::PinDock => {
                         app.close_launcher();
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
-                        apps::save_dock_settings(app.auto_hide_dock, app.dock_size_pct, app.show_pin_tab);
+                        app.save_settings();
                         app.last_dock_active = Instant::now();
                         if !app.auto_hide_dock {
                             app.dock_slide_target = 0.0;
@@ -4066,6 +4705,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         PostClick::ShowDesktop
                     }
@@ -4074,6 +4714,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_calendar();
                         app.close_winlist();
                         PostClick::None
                     }
@@ -4132,6 +4773,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.close_tray();
                 app.close_power();
                 app.close_control();
+                app.close_calendar();
                 app.close_winlist();
                 app.cancel_winlist_hover();
                 app.metrics.hit_test(x, y, app.show_pin_tab) == DockHit::TermBtn
@@ -4298,6 +4940,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.tray_open
                             && !app.power_open
                             && !app.control_open
+                            && !app.calendar_open
                             && !app.menu_open
                         {
                             app.open_winlist(idx, true);
@@ -4328,6 +4971,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.tray_open
                             && !app.power_open
                             && !app.control_open
+                            && !app.calendar_open
                             && !app.winlist_open
                             && !app.menu_open
                         {
@@ -4698,6 +5342,23 @@ fn main() {
         };
         RegisterClassExW(&wc_control);
 
+        let calendar_cls = wide("LucentCalendarClass");
+        let wc_calendar = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(calendar_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: calendar_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_calendar);
+
         let winlist_cls = wide("LucentWinListClass");
         let wc_winlist = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -4808,6 +5469,21 @@ fn main() {
             null(),
         );
 
+        let calendar_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            calendar_cls.as_ptr(),
+            wide("Lucent Calendar & Focus").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            CAL_W,
+            CAL_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
         let winlist_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             winlist_cls.as_ptr(),
@@ -4868,13 +5544,20 @@ fn main() {
         // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar)
         winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE);
 
+        let dock_settings = apps::load_dock_settings();
+        let clock_fmt = ClockFormat {
+            use_24h: dock_settings.clock_24h,
+            show_seconds: dock_settings.clock_show_seconds,
+            show_day: dock_settings.clock_show_day,
+            show_year: dock_settings.clock_show_year,
+            date_fmt: dock_settings.clock_date_fmt,
+        };
         let mut telemetry = Telemetry::new();
-        let mut sys = telemetry.read();
+        let mut sys = telemetry.read_with_format(clock_fmt);
         if let Some((w_on, b_on)) = sysinfo::read_radio_states() {
             sys.wifi_on = w_on;
             sys.bt_on = b_on;
         }
-        let dock_settings = apps::load_dock_settings();
         let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
         let ui_scale = (dpi_scale * (dock_settings.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
         set_render_scale(ui_scale);
@@ -4883,9 +5566,20 @@ fn main() {
         let items = apps::collect_dock_items(&pinned);
         let screen_rect = primary_monitor_rect();
         let sw_logical = ((screen_rect.right - screen_rect.left) as f32 / ui_scale).floor() as i32;
-        let metrics = DockMetrics::compute(items.len(), sys.battery_pct.is_some(), sw_logical);
+        let metrics = DockMetrics::compute(
+            items.len(),
+            sys.battery_pct.is_some(),
+            sw_logical,
+            clock_w_for_format(clock_fmt),
+        );
         let scales = vec![1.0; items.len()];
         let target_scales = vec![1.0; items.len()];
+        let (ty, tm, td, _, _, _, _) = sysinfo::read_local_datetime();
+        let today = Ymd {
+            year: ty,
+            month: tm,
+            day: td,
+        };
 
         APP.with(|a| {
             *a.borrow_mut() = Some(DockApp {
@@ -4894,6 +5588,7 @@ fn main() {
                 tray_hwnd,
                 power_hwnd,
                 control_hwnd,
+                calendar_hwnd,
                 winlist_hwnd,
                 preview_hwnd,
                 preview_brush,
@@ -4916,6 +5611,9 @@ fn main() {
                 auto_hide_dock: dock_settings.auto_hide_dock,
                 dock_size_pct: dock_settings.dock_size_pct,
                 show_pin_tab: dock_settings.show_pin_tab,
+                custom_calendar: dock_settings.custom_calendar,
+                clock_fmt,
+                focus_auto_dnd: dock_settings.focus_auto_dnd,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -4968,6 +5666,18 @@ fn main() {
                 speed_gen: 0,
                 speed_return_page: ControlPage::Main,
                 radio_poll_ticks: 0,
+                calendar_open: false,
+                last_calendar_close: Instant::now() - std::time::Duration::from_secs(5),
+                calendar_page: CalendarPage::Main,
+                calendar_view_year: today.year,
+                calendar_view_month: today.month,
+                calendar_selected: today,
+                calendar_hover: CalendarHit::None,
+                tracking_calendar_mouse: false,
+                calendar_notes: CalendarNotes::load(),
+                calendar_note_editing: false,
+                calendar_note_draft: String::new(),
+                focus_timer: FocusTimer::new(),
                 winlist_open: false,
                 winlist_by_hover: false,
                 last_winlist_close: Instant::now() - std::time::Duration::from_secs(5),
@@ -4999,6 +5709,7 @@ fn main() {
                 tray_dib: DibSurface::empty(),
                 power_dib: DibSurface::empty(),
                 control_dib: DibSurface::empty(),
+                calendar_dib: DibSurface::empty(),
                 winlist_dib: DibSurface::empty(),
                 preview_hdr_dib: DibSurface::empty(),
                 last_dock_rect: (0, 0, 0, 0),
@@ -5028,11 +5739,11 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
     set_render_scale(preview_scale);
     let w: i32 = scale_px(1280);
     let h: i32 = scale_px(540);
-    let make_bg = || -> Vec<u8> {
-        let mut bg = vec![0u8; (w * h * 4) as usize];
+    let make_bg_h = |bh: i32| -> Vec<u8> {
+        let mut bg = vec![0u8; (w * bh * 4) as usize];
         // Stylized dark-teal & deep-indigo desktop wallpaper gradient
-        for y in 0..h {
-            let fy = y as f32 / h as f32;
+        for y in 0..bh {
+            let fy = y as f32 / bh as f32;
             for x in 0..w {
                 let fx = x as f32 / w as f32;
                 let glow1 =
@@ -5051,6 +5762,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         }
         bg
     };
+    let make_bg = || make_bg_h(h);
 
     // Privacy-safe demo dock items (standard Windows apps only, no personal windows or PFPs)
     let mut demo_pinned: Vec<(String, String)> = vec![
@@ -5102,7 +5814,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         })
         .collect();
 
-    let metrics = DockMetrics::compute(items.len(), true, 1280);
+    let metrics = DockMetrics::compute(items.len(), true, 1280, 82.0);
     let mut scales = vec![1.0f32; items.len()];
     if items.len() > 2 {
         scales[0] = 0.92;
@@ -5118,6 +5830,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         battery_life_secs: Some(4 * 3600 + 25 * 60),
         energy_saver: false,
         night_light: true,
+        dnd_on: false,
         brightness_pct: Some(72),
         wifi_on: true,
         wifi_connected: true,
@@ -5219,8 +5932,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         }
     };
 
-    let write_bmp = |out_path: &str, bg: &[u8]| {
-        let img_bytes = (w * h * 4) as u32;
+    let write_bmp_h = |out_path: &str, bh: i32, bg: &[u8]| {
+        let img_bytes = (w * bh * 4) as u32;
         let file_size = 54 + img_bytes;
         let mut bmp = Vec::with_capacity(file_size as usize);
         bmp.extend_from_slice(b"BM");
@@ -5229,7 +5942,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         bmp.extend_from_slice(&54u32.to_le_bytes());
         bmp.extend_from_slice(&40u32.to_le_bytes());
         bmp.extend_from_slice(&w.to_le_bytes());
-        bmp.extend_from_slice(&(-h).to_le_bytes());
+        bmp.extend_from_slice(&(-bh).to_le_bytes());
         bmp.extend_from_slice(&1u16.to_le_bytes());
         bmp.extend_from_slice(&32u16.to_le_bytes());
         bmp.extend_from_slice(&0u32.to_le_bytes());
@@ -5241,6 +5954,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         bmp.extend_from_slice(bg);
         let _ = std::fs::write(out_path, bmp);
     };
+    let write_bmp = |out_path: &str, bg: &[u8]| write_bmp_h(out_path, h, bg);
 
     let mut icons = IconCache::new();
     let dock_pw = scale_px(metrics.canvas_w);
@@ -5282,6 +5996,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             false,
             true,
+            false,
+            None,
             false,
             &text,
         );
@@ -5356,6 +6072,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             true,
             false,
             false,
+            None,
+            false,
             &text,
         );
         render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, &text);
@@ -5402,5 +6120,108 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             format!("{path}_power.bmp")
         };
         write_bmp(&alt_path, &bg2);
+
+        // Image 3: Custom Calendar & Focus + Clock Format Showcase
+        let cal_pw = scale_px(CAL_W);
+        let cal_ph = scale_px(CAL_H);
+        let mut cal_main_buf = vec![0u8; (cal_pw * cal_ph * 4) as usize];
+        let mut cal_fmt_buf = vec![0u8; (cal_pw * cal_ph * 4) as usize];
+        let demo_today = Ymd { year: 2026, month: 12, day: 14 };
+        let demo_sel = Ymd { year: 2026, month: 12, day: 25 };
+        let mut demo_notes = CalendarNotes::empty();
+        demo_notes.insert_mem(demo_today, "Ship Lucent Rust v1.1.0");
+        demo_notes.insert_mem(demo_sel, "Holiday break");
+        let mut demo_focus = FocusTimer::new();
+        demo_focus.duration_mins = 25;
+        demo_focus.remaining_secs = 18 * 60 + 42;
+        demo_focus.running = true;
+        let mut sys_cal = sys_demo.clone();
+        sys_cal.dnd_on = true;
+        sys_cal.time_str = "2:15:32 PM".to_string();
+        let demo_fmt = ClockFormat {
+            use_24h: false,
+            show_seconds: true,
+            show_day: true,
+            show_year: false,
+            date_fmt: 0,
+        };
+        let cal_metrics = DockMetrics::compute(
+            items.len(),
+            true,
+            1280,
+            clock_w_for_format(demo_fmt),
+        );
+        let cal_dock_pw = scale_px(cal_metrics.canvas_w);
+        let cal_dock_ph = scale_px(cal_metrics.canvas_h);
+        let mut cal_dock_buf = vec![0u8; (cal_dock_pw * cal_dock_ph * 4) as usize];
+        render_dock(
+            &mut cal_dock_buf,
+            &cal_metrics,
+            &items,
+            &mut icons,
+            &vec![1.0f32; items.len()],
+            &sys_cal,
+            DockHit::None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            Some("18:42"),
+            false,
+            &text,
+        );
+        render_calendar_popup(
+            &mut cal_main_buf,
+            CalendarPage::Main,
+            2026,
+            12,
+            demo_today,
+            demo_sel,
+            "2:15:32 PM",
+            &sys_cal,
+            demo_fmt,
+            &demo_notes,
+            false,
+            "",
+            &demo_focus,
+            true,
+            CalendarHit::None,
+            &text,
+        );
+        render_calendar_popup(
+            &mut cal_fmt_buf,
+            CalendarPage::Format,
+            2026,
+            12,
+            demo_today,
+            demo_sel,
+            "2:15:32 PM",
+            &sys_cal,
+            demo_fmt,
+            &demo_notes,
+            false,
+            "",
+            &demo_focus,
+            true,
+            CalendarHit::None,
+            &text,
+        );
+        let h3 = scale_px(620);
+        let dock_x3 = (w - cal_dock_pw) / 2;
+        let dock_y3 = h3 - cal_dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
+        let mut bg3 = make_bg_h(h3);
+        let cal_y = (dock_y3 + pill_y_p - cal_ph + scale_px(4)).max(scale_px(10));
+        composite(&mut bg3, w, h3, &cal_main_buf, cal_pw, cal_ph, scale_px(250), cal_y);
+        composite(&mut bg3, w, h3, &cal_fmt_buf, cal_pw, cal_ph, scale_px(670), cal_y);
+        composite(&mut bg3, w, h3, &cal_dock_buf, cal_dock_pw, cal_dock_ph, dock_x3, dock_y3);
+        let cal_path = if let Some(stem) = path.strip_suffix(".bmp") {
+            format!("{stem}_calendar.bmp")
+        } else {
+            format!("{path}_calendar.bmp")
+        };
+        write_bmp_h(&cal_path, h3, &bg3);
     }
 }

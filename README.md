@@ -55,7 +55,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 | Feature | Details |
 | --- | --- |
-| **Liquid-Glass Floating Dock** | Soft dark acrylic pill with 135° prismatic specular rim, 60 FPS Mexican-hat hover magnification, strict 1-pixel bottom-edge auto-hide, and automatic hide during fullscreen apps/games |
+| **Liquid-Glass Floating Dock** | Soft dark acrylic pill with 135° prismatic specular rim, 60 FPS Mexican-hat hover magnification, native Per-Monitor HiDPI scaling (100%–200%+ displays) + right-click **Dock Size** (`85%`–`130%`), strict 1-pixel bottom-edge auto-hide, and automatic hide during fullscreen apps/games |
 | **Multi-Profile Chrome / Edge / Brave** | Detects per-profile `AppUserModelID` and live window `HICON` so separate signed-in browser profiles appear as distinct icons with their real profile picture badges |
 | **Native UWP & Store App Support** | Resolves `shell:AppsFolder\<AUMID>` for Windows 11 apps (Settings, Calculator, Photos, Store, etc.) for crisp 48×48 icons, pinning, and relaunching |
 | **Multi-Window Picker & Live GPU Previews** | Hovering or clicking grouped apps (e.g., multiple RDP, Explorer, or Chrome windows) opens a stable window list with live DWM GPU thumbnails; single-window apps also show an interactive live preview card with a top-right `×` close button |

@@ -5,7 +5,7 @@
 //! - Bilinear high-quality 32-bit app icon scaling + floating tooltip pill
 //! - Liquid-Glass Quick App Search & Launcher renderer
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::ptr::null_mut;
@@ -35,6 +35,35 @@ pub const SLOT_GAP: f32 = 6.0;
 pub const ICON_BASE: f32 = 30.0;
 pub const MAG_PROFILE: [f32; 4] = [1.34, 0.84, 0.92, 1.0];
 pub const MAG_LIFT: f32 = 5.0;
+
+thread_local! {
+    /// Active UI scale factor (`monitor_dpi / 96.0 * dock_size_pct / 100.0`).
+    /// Keeps all logical geometry identical while rasterizing vectors, SDFs, icons, and TrueType text
+    /// natively at full HiDPI physical resolution (1.0 on 100% 96 DPI, 1.5 on 150% 144 DPI, etc.).
+    static RENDER_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+pub fn set_render_scale(scale: f32) {
+    RENDER_SCALE.with(|c| c.set(scale.clamp(0.75, 3.0)));
+}
+
+#[inline(always)]
+pub fn render_scale() -> f32 {
+    RENDER_SCALE.with(|c| c.get())
+}
+
+#[inline(always)]
+pub fn scale_px(logical: i32) -> i32 {
+    if logical <= 0 {
+        return 0;
+    }
+    let s = render_scale();
+    if (s - 1.0).abs() < 0.001 {
+        logical
+    } else {
+        ((logical as f32) * s).round().max(1.0) as i32
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DockHit {
@@ -317,6 +346,7 @@ pub struct TextPainter {
     bits: *mut u8,
     buf_w: i32,
     buf_h: i32,
+    scale: f32,
     gamma_lut: [u8; 256],
     pub font_speed_40: HFONT,
     pub font_hero_26: HFONT,
@@ -328,9 +358,30 @@ pub struct TextPainter {
 }
 
 impl TextPainter {
+    unsafe fn make_font(face: &str, height: i32, weight: u32) -> HFONT {
+        let name = wide(face);
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            (DEFAULT_PITCH | FF_SWISS) as u32,
+            name.as_ptr(),
+        )
+    }
+
     pub unsafe fn new() -> Self {
-        let buf_w = 360;
-        let buf_h = 56;
+        let scale = render_scale();
+        let buf_w = ((360.0 * scale).ceil() as i32).max(360);
+        let buf_h = ((56.0 * scale).ceil() as i32).max(56);
         let dc = CreateCompatibleDC(null_mut());
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -355,40 +406,21 @@ impl TextPainter {
         SetBkColor(dc, 0x0000_0000);
         SetTextColor(dc, 0x00FF_FFFF);
 
-        let make_font = |face: &str, height: i32, weight: u32| -> HFONT {
-            let name = wide(face);
-            CreateFontW(
-                -height,
-                0,
-                0,
-                0,
-                weight as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                (DEFAULT_PITCH | FF_SWISS) as u32,
-                name.as_ptr(),
-            )
-        };
-
         // Precomputed sRGB gamma trim LUT (100% bit-exact replacement for per-pixel powf(1.30))
         let mut gamma_lut = [0u8; 256];
         for (i, slot) in gamma_lut.iter_mut().enumerate().skip(1) {
             *slot = (((i as f32 / 255.0).powf(1.30)) * 255.0 + 0.5) as u8;
         }
 
+        let sh = |pt: i32| ((pt as f32) * scale).round().max(6.0) as i32;
         // Windows 11 Segoe UI Variable Text at Regular (FW_NORMAL = 400) — light, clean, crisp!
-        let font_speed_40 = make_font("Segoe UI Variable Display", 40, FW_NORMAL);
-        let font_hero_26 = make_font("Segoe UI Variable Display", 26, FW_NORMAL);
-        let font_stat_18 = make_font("Segoe UI Variable Display", 18, FW_NORMAL);
-        let font_bold_13 = make_font("Segoe UI Variable Text", 14, FW_NORMAL);
-        let font_semi_12 = make_font("Segoe UI Variable Text", 12, FW_NORMAL);
-        let font_reg_11 = make_font("Segoe UI Variable Text", 11, FW_NORMAL);
-        let font_small_10 = make_font("Segoe UI Variable Small", 10, FW_NORMAL);
+        let font_speed_40 = Self::make_font("Segoe UI Variable Display", sh(40), FW_NORMAL);
+        let font_hero_26 = Self::make_font("Segoe UI Variable Display", sh(26), FW_NORMAL);
+        let font_stat_18 = Self::make_font("Segoe UI Variable Display", sh(18), FW_NORMAL);
+        let font_bold_13 = Self::make_font("Segoe UI Variable Text", sh(14), FW_NORMAL);
+        let font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
+        let font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
+        let font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
         let old_font = SelectObject(dc, font_small_10 as _);
 
         Self {
@@ -399,6 +431,7 @@ impl TextPainter {
             bits: bits as *mut u8,
             buf_w,
             buf_h,
+            scale,
             gamma_lut,
             font_speed_40,
             font_hero_26,
@@ -410,6 +443,70 @@ impl TextPainter {
         }
     }
 
+    /// Rebuilds TrueType Segoe UI fonts and scratch surface natively whenever DPI or Dock Size changes.
+    pub unsafe fn ensure_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.75, 3.0);
+        if (self.scale - clamped).abs() < 0.005 {
+            return;
+        }
+        self.scale = clamped;
+        let buf_w = ((360.0 * clamped).ceil() as i32).max(360);
+        let buf_h = ((56.0 * clamped).ceil() as i32).max(56);
+
+        if !self.dc.is_null() {
+            if !self.old_font.is_null() {
+                SelectObject(self.dc, self.old_font);
+            }
+            if !self.old_bmp.is_null() {
+                SelectObject(self.dc, self.old_bmp);
+            }
+        }
+        DeleteObject(self.font_speed_40 as _);
+        DeleteObject(self.font_hero_26 as _);
+        DeleteObject(self.font_stat_18 as _);
+        DeleteObject(self.font_bold_13 as _);
+        DeleteObject(self.font_semi_12 as _);
+        DeleteObject(self.font_reg_11 as _);
+        DeleteObject(self.font_small_10 as _);
+        if !self.bmp.is_null() {
+            DeleteObject(self.bmp as _);
+            self.bmp = null_mut();
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: buf_w,
+                biHeight: -buf_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        self.bmp = CreateDIBSection(self.dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        self.bits = bits as *mut u8;
+        self.buf_w = buf_w;
+        self.buf_h = buf_h;
+        self.old_bmp = SelectObject(self.dc, self.bmp as _);
+
+        let sh = |pt: i32| ((pt as f32) * clamped).round().max(6.0) as i32;
+        self.font_speed_40 = Self::make_font("Segoe UI Variable Display", sh(40), FW_NORMAL);
+        self.font_hero_26 = Self::make_font("Segoe UI Variable Display", sh(26), FW_NORMAL);
+        self.font_stat_18 = Self::make_font("Segoe UI Variable Display", sh(18), FW_NORMAL);
+        self.font_bold_13 = Self::make_font("Segoe UI Variable Text", sh(14), FW_NORMAL);
+        self.font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
+        self.font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
+        self.font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
+        self.old_font = SelectObject(self.dc, self.font_small_10 as _);
+    }
+
     pub unsafe fn measure(&self, font: HFONT, text: &str) -> (i32, i32) {
         if text.is_empty() {
             return (0, 12);
@@ -418,7 +515,8 @@ impl TextPainter {
             SelectObject(self.dc, font as _);
             let mut sz: SIZE = std::mem::zeroed();
             GetTextExtentPoint32W(self.dc, wtext.as_ptr(), wtext.len() as i32, &mut sz);
-            (sz.cx, sz.cy)
+            let inv = 1.0 / self.scale.max(0.5);
+            ((sz.cx as f32 * inv).round() as i32, (sz.cy as f32 * inv).round() as i32)
         })
     }
 
@@ -439,29 +537,39 @@ impl TextPainter {
         if text.is_empty() || self.bits.is_null() {
             return;
         }
+        let s = self.scale;
+        let pw = scale_px(cw);
+        let ph = scale_px(ch);
+        if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+            return;
+        }
+        let px = (x as f32 * s).round() as i32;
+        let py = (y as f32 * s).round() as i32;
+        let p_max_w = max_w.map(|mw| (mw as f32 * s).round() as i32);
+        let p_center_x = center_x.map(|cx| cx * s);
         with_wide(text, |wtext| {
             SelectObject(self.dc, font as _);
             let mut sz: SIZE = std::mem::zeroed();
             GetTextExtentPoint32W(self.dc, wtext.as_ptr(), wtext.len() as i32, &mut sz);
 
-            let max_allowed = match max_w {
+            let max_allowed = match p_max_w {
                 Some(mw) => mw.min(self.buf_w - 2).max(1),
                 None => self.buf_w - 2,
             };
-            let clipped = max_w.is_some() && sz.cx > max_allowed;
+            let clipped = p_max_w.is_some() && sz.cx > max_allowed;
             let draw_w = sz.cx.min(max_allowed).max(1);
             let draw_h = sz.cy.min(self.buf_h - 2).max(1);
 
-            let dst_x = match center_x {
+            let dst_x = match p_center_x {
                 Some(cx) => (cx - draw_w as f32 * 0.5).round() as i32,
-                None => x,
+                None => px,
             };
 
             // Fast visibility cull before touching GDI or scratch buffer
-            let sy0 = (-y).max(0);
-            let sy1 = (ch - y).min(draw_h);
+            let sy0 = (-py).max(0);
+            let sy1 = (ph - py).min(draw_h);
             let sx0 = (-dst_x).max(0);
-            let sx1 = (cw - dst_x).min(draw_w);
+            let sx1 = (pw - dst_x).min(draw_w);
             if sy0 >= sy1 || sx0 >= sx1 {
                 return;
             }
@@ -503,9 +611,9 @@ impl TextPainter {
             let ca = color_rgba[3] as u32;
 
             for sy in sy0..sy1 {
-                let dy = y + sy;
+                let dy = py + sy;
                 let src_row = (sy * self.buf_w * 4) as usize;
-                let dst_row = (dy * cw * 4) as usize;
+                let dst_row = (dy * pw * 4) as usize;
                 for sx in sx0..sx1 {
                     let si = src_row + (sx * 4) as usize;
                     let raw_cov = scratch[si + 1];
@@ -706,10 +814,21 @@ fn fill_rrect(
     if w <= 0.0 || h <= 0.0 || rgba[3] == 0 {
         return;
     }
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let x = x * s;
+    let y = y * s;
+    let w = w * s;
+    let h = h * s;
+    let radius = radius * s;
     let x0 = (x.floor() as i32 - 1).max(0);
     let y0 = (y.floor() as i32 - 1).max(0);
-    let x1 = ((x + w).ceil() as i32 + 1).min(cw - 1);
-    let y1 = ((y + h).ceil() as i32 + 1).min(ch - 1);
+    let x1 = ((x + w).ceil() as i32 + 1).min(pw - 1);
+    let y1 = ((y + h).ceil() as i32 + 1).min(ph - 1);
     if x0 > x1 || y0 > y1 {
         return;
     }
@@ -726,7 +845,7 @@ fn fill_rrect(
     let sr_full = ((rgba[0] as f32 * fa) + 0.5).min(au_full as f32) as u8;
 
     for py in y0..=y1 {
-        let row = (py * cw * 4) as usize;
+        let row = (py * pw * 4) as usize;
         let yf = py as f32 + 0.5;
         let dy = yf - cy;
         for px in x0..=x1 {
@@ -754,7 +873,7 @@ fn fill_rrect(
     }
 }
 
-type GlassCacheKey = (i32, i32, u32, u32, u32, u32, u32, u32);
+type GlassCacheKey = (i32, i32, u32, u32, u32, u32, u32, u32, u32);
 
 struct GlassPanelCache {
     key: GlassCacheKey,
@@ -784,19 +903,23 @@ fn blit_cached_liquid_glass_panel(
     radius: f32,
     surface_alpha: f32,
 ) {
-    let need = (cw.max(0) as usize) * (ch.max(0) as usize) * 4;
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    let need = (pw.max(0) as usize) * (ph.max(0) as usize) * 4;
     if need == 0 || dst.len() < need {
         return;
     }
     let key: GlassCacheKey = (
-        cw,
-        ch,
+        pw,
+        ph,
         x.to_bits(),
         y.to_bits(),
         w.to_bits(),
         h.to_bits(),
         radius.to_bits(),
         surface_alpha.to_bits(),
+        s.to_bits(),
     );
     cache_slot.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -810,7 +933,18 @@ fn blit_cached_liquid_glass_panel(
                 }
                 None => vec![0u8; need],
             };
-            draw_liquid_glass_panel(&mut buf, cw, ch, x, y, w, h, radius, surface_alpha);
+            draw_liquid_glass_panel(
+                &mut buf,
+                pw,
+                ph,
+                x * s,
+                y * s,
+                w * s,
+                h * s,
+                radius * s,
+                surface_alpha,
+                s,
+            );
             *slot = Some(GlassPanelCache { key, buf });
         }
         if let Some(c) = slot.as_ref() {
@@ -821,6 +955,7 @@ fn blit_cached_liquid_glass_panel(
 
 /// Draws a Lucent-style Liquid Glass pill container (semi-transparent dark glass surface over
 /// native Windows 11 GPU Acrylic + 135° prismatic specular rim + crisp top inner lip + soft shadow).
+#[allow(clippy::too_many_arguments)]
 fn draw_liquid_glass_panel(
     dst: &mut [u8],
     cw: i32,
@@ -831,23 +966,32 @@ fn draw_liquid_glass_panel(
     h: f32,
     radius: f32,
     surface_alpha: f32,
+    scale: f32,
 ) {
-    let x0 = (x as i32 - 12).max(0);
-    let y0 = (y as i32 - 6).max(0);
-    let x1 = ((x + w) as i32 + 12).min(cw - 1);
-    let y1 = ((y + h) as i32 + 12).min(ch - 1);
+    let pad_x = (12.0 * scale).ceil() as i32;
+    let pad_top = (6.0 * scale).ceil() as i32;
+    let pad_bot = (12.0 * scale).ceil() as i32;
+    let x0 = (x as i32 - pad_x).max(0);
+    let y0 = (y as i32 - pad_top).max(0);
+    let x1 = ((x + w) as i32 + pad_x).min(cw - 1);
+    let y1 = ((y + h) as i32 + pad_bot).min(ch - 1);
     let cx = x + w * 0.5;
     let cy = y + h * 0.5;
     let hw = w * 0.5;
     let hh = h * 0.5;
     let inv_w = 1.0 / w.max(1.0);
     let inv_h = 1.0 / h.max(1.0);
+    let sh_off = 3.5 * scale;
+    let sh_max = 10.0 * scale;
+    let lip_h = 2.2 * scale;
+    let rim_hi = 1.9 * scale;
+    let rim_lo = 0.4 * scale;
 
     for py in y0..=y1 {
         let row = (py * cw * 4) as usize;
         let yf = py as f32 + 0.5;
         let dy = yf - cy;
-        let dy_sh = dy - 3.5;
+        let dy_sh = dy - sh_off;
         let vt = clamp01((yf - y) * inv_h);
         let base_r = lerp(34.0, 18.0, vt);
         let base_g = lerp(36.0, 19.0, vt);
@@ -856,8 +1000,8 @@ fn draw_liquid_glass_panel(
         let gloss_r = lerp(base_r, 255.0, top_gloss);
         let gloss_g = lerp(base_g, 255.0, top_gloss);
         let gloss_b = lerp(base_b, 255.0, top_gloss);
-        let lip_row = if yf - y < 2.2 {
-            smoothstep(2.2, 0.8, yf - y) * 0.18
+        let lip_row = if yf - y < lip_h {
+            smoothstep(lip_h, 0.8 * scale, yf - y) * 0.18
         } else {
             0.0
         };
@@ -869,9 +1013,9 @@ fn draw_liquid_glass_panel(
 
             // 1. Soft dark ambient elevation shadow underneath the floating pill
             if d > 0.0 {
-                let sd_sh = sd_rbox(dx, dy_sh, hw - 1.0, hh - 1.0, radius);
-                if sd_sh < 10.0 && sd_sh > -2.0 {
-                    let sh_a = smoothstep(10.0, -1.5, sd_sh) * 0.36;
+                let sd_sh = sd_rbox(dx, dy_sh, hw - scale, hh - scale, radius);
+                if sd_sh < sh_max && sd_sh > -2.0 * scale {
+                    let sh_a = smoothstep(sh_max, -1.5 * scale, sd_sh) * 0.36;
                     if sh_a > 0.002 {
                         let idx = row + (px * 4) as usize;
                         blend_premul_pixel(dst, idx, 0, 0, 0, (sh_a * 255.0) as u8);
@@ -890,7 +1034,7 @@ fn draw_liquid_glass_panel(
             let mut a = surface_alpha;
 
             // Lucent's iconic 1px 135° Liquid Glass Specular Rim (`lb-glass-rim`!)
-            let rim = smoothstep(1.9, 0.4, -d) * smoothstep(-0.3, 0.5, -d);
+            let rim = smoothstep(rim_hi, rim_lo, -d) * smoothstep(-0.3, 0.5, -d);
             if rim > 0.01 {
                 let diag = clamp01(((xf - x) * inv_w) * 0.65 + vt * 0.35);
                 // Bright crisp white top-left -> cool aqua cyan -> warm gold chroma bottom-right
@@ -950,15 +1094,7 @@ fn draw_widget_card(
     fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 14.0, bg);
 
     // Subtle 1px inset top glass catchlight
-    let x0 = (r[0] + 10.0) as i32;
-    let x1 = (r[0] + r[2] - 10.0) as i32;
-    let y = (r[1] + 0.5) as i32;
-    if y >= 0 && y < ch {
-        let row = (y * cw * 4) as usize;
-        for x in x0.max(0)..x1.min(cw) {
-            blend_premul_pixel(dst, row + (x * 4) as usize, 32, 32, 32, 32);
-        }
-    }
+    fill_rrect(dst, cw, ch, r[0] + 10.0, r[1], (r[2] - 20.0).max(0.0), 1.0, 0.5, [255, 255, 255, 32]);
 }
 
 /// High-quality bilinearly scaled 32-bit premultiplied BGRA icon blitter.
@@ -978,10 +1114,19 @@ fn blit_icon_scaled(
     {
         return;
     }
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let dst_x = dst_x * s;
+    let dst_y = dst_y * s;
+    let dst_size = dst_size * s;
     let x0 = (dst_x.floor() as i32).max(0);
     let y0 = (dst_y.floor() as i32).max(0);
-    let x1 = ((dst_x + dst_size).ceil() as i32).min(cw - 1);
-    let y1 = ((dst_y + dst_size).ceil() as i32).min(ch - 1);
+    let x1 = ((dst_x + dst_size).ceil() as i32).min(pw - 1);
+    let y1 = ((dst_y + dst_size).ceil() as i32).min(ph - 1);
     if x0 > x1 || y0 > y1 {
         return;
     }
@@ -1005,7 +1150,7 @@ fn blit_icon_scaled(
         let sy1 = (sy0 + 1).min(max_sy);
         let fy = vc - sy0 as f32;
         let om_fy = 1.0 - fy;
-        let dst_row = (py * cw * 4) as usize;
+        let dst_row = (py * pw * 4) as usize;
         let src_row0 = (sy0 * icon.w * 4) as usize;
         let src_row1 = (sy1 * icon.w * 4) as usize;
 
@@ -1070,12 +1215,24 @@ fn blit_icon_scaled(
 }
 
 fn draw_separator(dst: &mut [u8], cw: i32, ch: i32, x: i32, y0: i32, y1: i32) {
-    if x < 0 || x >= cw {
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
         return;
     }
-    for y in y0.max(0)..y1.min(ch) {
-        let idx = ((y * cw + x) * 4) as usize;
-        blend_premul_pixel(dst, idx, 38, 38, 38, 38);
+    let px = (x as f32 * s).round() as i32;
+    let py0 = ((y0 as f32 * s).round() as i32).max(0);
+    let py1 = ((y1 as f32 * s).round() as i32).min(ph);
+    let w = (s.round() as i32).max(1);
+    for y in py0..py1 {
+        let row = (y * pw * 4) as usize;
+        for dx in 0..w {
+            let xx = px + dx;
+            if xx >= 0 && xx < pw {
+                blend_premul_pixel(dst, row + (xx * 4) as usize, 38, 38, 38, 38);
+            }
+        }
     }
 }
 
@@ -1111,6 +1268,17 @@ fn draw_segment(
     if rgba[3] == 0 {
         return;
     }
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let ax = ax * s;
+    let ay = ay * s;
+    let bx = bx * s;
+    let by = by * s;
+    let radius = radius * s;
     let min_x = (ax.min(bx) - radius - 1.5).floor() as i32;
     let max_x = (ax.max(bx) + radius + 1.5).ceil() as i32;
     let min_y = (ay.min(by) - radius - 1.5).floor() as i32;
@@ -1122,11 +1290,11 @@ fn draw_segment(
     let max_r2 = max_r * max_r;
     let fa = rgba[3] as f32 / 255.0;
 
-    for py in min_y.max(0)..=max_y.min(ch - 1) {
-        let row = (py * cw * 4) as usize;
+    for py in min_y.max(0)..=max_y.min(ph - 1) {
+        let row = (py * pw * 4) as usize;
         let yf = py as f32 + 0.5;
         let py_ay = yf - ay;
-        for px in min_x.max(0)..=max_x.min(cw - 1) {
+        for px in min_x.max(0)..=max_x.min(pw - 1) {
             let xf = px as f32 + 0.5;
             let t = (((xf - ax) * vx + py_ay * vy) * inv_len2).clamp(0.0, 1.0);
             let dx = xf - (ax + vx * t);
@@ -2372,11 +2540,22 @@ fn draw_arc(
         return;
     }
 
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let cx = cx * s;
+    let cy = cy * s;
+    let radius = radius * s;
+    let thick = thick * s;
+
     let pad = radius + thick + 1.5;
     let x0 = ((cx - pad).floor() as i32).max(0);
-    let x1 = ((cx + pad).ceil() as i32).min(cw - 1);
+    let x1 = ((cx + pad).ceil() as i32).min(pw - 1);
     let y0 = ((cy - pad).floor() as i32).max(0);
-    let y1 = ((cy + pad).ceil() as i32).min(ch - 1);
+    let y1 = ((cy + pad).ceil() as i32).min(ph - 1);
     if x0 > x1 || y0 > y1 {
         return;
     }
@@ -2398,7 +2577,7 @@ fn draw_arc(
     let fa = rgba[3] as f32 / 255.0;
 
     for py in y0..=y1 {
-        let row = (py * cw * 4) as usize;
+        let row = (py * pw * 4) as usize;
         let dy = py as f32 + 0.5 - cy;
         for px in x0..=x1 {
             let dx = px as f32 + 0.5 - cx;
@@ -2462,18 +2641,28 @@ fn draw_sun_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4
 }
 
 fn draw_sleep_moon_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
-    let x0 = (cx - 10.0).floor() as i32;
-    let x1 = (cx + 10.0).ceil() as i32;
-    let y0 = (cy - 10.0).floor() as i32;
-    let y1 = (cy + 10.0).ceil() as i32;
+    let s = render_scale();
+    let pw = scale_px(cw);
+    let ph = scale_px(ch);
+    if pw <= 0 || ph <= 0 || dst.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let cx = cx * s;
+    let cy = cy * s;
+    let pad = 10.0 * s;
+    let x0 = (cx - pad).floor() as i32;
+    let x1 = (cx + pad).ceil() as i32;
+    let y0 = (cy - pad).floor() as i32;
+    let y1 = (cy + pad).ceil() as i32;
     let fa = col[3] as f32 / 255.0;
-    for py in y0.max(0)..=y1.min(ch - 1) {
-        let row = (py * cw * 4) as usize;
+    for py in y0.max(0)..=y1.min(ph - 1) {
+        let row = (py * pw * 4) as usize;
         let yf = py as f32 + 0.5;
-        for px in x0.max(0)..=x1.min(cw - 1) {
+        for px in x0.max(0)..=x1.min(pw - 1) {
             let xf = px as f32 + 0.5;
-            let d_outer = ((xf - cx).powi(2) + (yf - cy).powi(2)).sqrt() - 6.8;
-            let d_cut = ((xf - (cx + 3.2)).powi(2) + (yf - (cy - 2.4)).powi(2)).sqrt() - 5.6;
+            let d_outer = ((xf - cx).powi(2) + (yf - cy).powi(2)).sqrt() - 6.8 * s;
+            let d_cut =
+                ((xf - (cx + 3.2 * s)).powi(2) + (yf - (cy - 2.4 * s)).powi(2)).sqrt() - 5.6 * s;
             let d = d_outer.max(-d_cut);
             if d >= 0.9 {
                 continue;
@@ -2665,12 +2854,7 @@ pub unsafe fn render_power_popup(
     );
     // Subtle 25% / 50% / 75% divider ticks
     for &frac in &[0.25f32, 0.50, 0.75] {
-        let tx = (bar_x + bar_w * frac).round() as i32;
-        for ty in (bar_y as i32)..((bar_y + bar_h) as i32) {
-            if tx >= 0 && tx < cw && ty >= 0 && ty < ch {
-                blend_premul_pixel(dst, ((ty * cw + tx) * 4) as usize, 12, 14, 18, 95);
-            }
-        }
+        fill_rrect(dst, cw, ch, bar_x + bar_w * frac, bar_y, 1.0, bar_h, 0.0, [12, 14, 18, 95]);
     }
 
     // 2b. Liquid-Glass Screen Brightness Slider Capsule (click, drag, or scroll wheel!)

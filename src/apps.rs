@@ -123,7 +123,7 @@ impl IconCache {
                 self.map.clear();
             }
             let icon = if live_hicon != 0 {
-                unsafe { hicon_to_rgba(live_hicon as HICON, 48) }
+                unsafe { hicon_to_rgba(live_hicon as HICON, 64) }
                     .or_else(|| extract_best_icon(path, hwnd))
             } else {
                 extract_best_icon(path, hwnd)
@@ -333,7 +333,7 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
         std::mem::transmute(*fv.add(3));
     let f_rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*fv.add(2));
 
-    let size: i32 = 48;
+    let size: i32 = 64;
     let sz_packed: u64 = (size as u32 as u64) | ((size as u32 as u64) << 32);
     let mut hbmp: HBITMAP = null_mut();
     // SIIGBF_ICONONLY (0x04); fallback to 0x00 if needed
@@ -444,7 +444,7 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
                 SHGFI_ICON | SHGFI_LARGEICON,
             );
             if res != 0 && !shfi.hIcon.is_null() {
-                let icon = hicon_to_rgba(shfi.hIcon, 48);
+                let icon = hicon_to_rgba(shfi.hIcon, 64);
                 DestroyIcon(shfi.hIcon);
                 if icon.is_some() {
                     return icon;
@@ -479,7 +479,7 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
                 hicon_raw = GetClassLongPtrW(hwnd, GCLP_HICON) as usize;
             }
             if hicon_raw != 0 {
-                return hicon_to_rgba(hicon_raw as HICON, 48);
+                return hicon_to_rgba(hicon_raw as HICON, 64);
             }
         }
 
@@ -1808,28 +1808,48 @@ fn settings_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("lucent-rust").join("settings.txt"))
 }
 
-/// Loads persisted Auto-Hide Dock setting (defaults to `true` so the dock glides out of the way cleanly).
-pub fn load_auto_hide_dock() -> bool {
+/// Persisted user dock preferences (`%APPDATA%\lucent-rust\settings.txt`).
+pub struct DockSettings {
+    pub auto_hide_dock: bool,
+    pub dock_size_pct: u32, // 85, 100, 115, or 130 (multiplied on top of Windows monitor DPI)
+}
+
+pub fn load_dock_settings() -> DockSettings {
+    let mut auto_hide_dock = true;
+    let mut dock_size_pct = 100u32;
     if let Some(path) = settings_file() {
         if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
                 if let Some(val) = line.strip_prefix("auto_hide_dock=") {
-                    return val.trim() != "0" && !val.trim().eq_ignore_ascii_case("false");
+                    auto_hide_dock = val.trim() != "0" && !val.trim().eq_ignore_ascii_case("false");
+                } else if let Some(val) = line.strip_prefix("dock_size_pct=") {
+                    if let Ok(n) = val.trim().parse::<u32>() {
+                        if matches!(n, 85 | 100 | 115 | 130) {
+                            dock_size_pct = n;
+                        }
+                    }
                 }
             }
         }
     }
-    true
+    DockSettings {
+        auto_hide_dock,
+        dock_size_pct,
+    }
 }
 
-pub fn save_auto_hide_dock(enabled: bool) {
+pub fn save_dock_settings(auto_hide_dock: bool, dock_size_pct: u32) {
     if let Some(path) = settings_file() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(
             path,
-            format!("auto_hide_dock={}\n", if enabled { 1 } else { 0 }),
+            format!(
+                "auto_hide_dock={}\ndock_size_pct={}\n",
+                if auto_hide_dock { 1 } else { 0 },
+                dock_size_pct
+            ),
         );
     }
 }

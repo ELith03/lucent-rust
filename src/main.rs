@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use apps::{wide, DockItem, IconCache, SearchEntry, TrayEntry, WindowEntry};
@@ -20,10 +21,11 @@ use render::{
     brightness_pct_from_x, control_popup_hit_test, control_popup_size, control_volume_pct_from_x,
     launcher_hit_test, magnify_scale, power_popup_hit_test, preview_close_hit,
     render_control_popup, render_dock, render_launcher, render_power_popup, render_preview_header,
-    render_tray_popup, render_winlist_popup, tray_popup_hit_test, tray_popup_size,
-    winlist_popup_hit_test, winlist_popup_size, ControlHit, ControlPage, DockHit, DockMetrics,
-    LauncherHit, PowerHit, TextPainter, WinListHit, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W,
-    LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, POWER_H, POWER_W, PREVIEW_HEADER_H, WINLIST_W,
+    render_scale, render_tray_popup, render_winlist_popup, scale_px, set_render_scale,
+    tray_popup_hit_test, tray_popup_size, winlist_popup_hit_test, winlist_popup_size, ControlHit,
+    ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter, WinListHit,
+    CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, POWER_H,
+    POWER_W, PREVIEW_HEADER_H, WINLIST_W,
 };
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
 use sysinfo::{BtDevice, SysSnapshot, Telemetry, WifiNetwork};
@@ -45,7 +47,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     PAINTSTRUCT, SRCCOPY,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::SetSuspendState;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -65,7 +67,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     UpdateLayeredWindow, GWL_STYLE, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOSIZE,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -75,6 +77,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_DPICHANGED: u32 = 0x02E0;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
@@ -140,6 +143,10 @@ const CMD_TOGGLE_WINKEY: usize = 2005;
 const CMD_TOGGLE_AUTOSTART: usize = 2006;
 const CMD_RESTORE_TB_NOW: usize = 2007;
 const CMD_EXIT: usize = 2008;
+const CMD_SIZE_85: usize = 2009;
+const CMD_SIZE_100: usize = 2010;
+const CMD_SIZE_115: usize = 2011;
+const CMD_SIZE_130: usize = 2012;
 
 const CMD_APP_NEW: usize = 3001;
 const CMD_APP_PIN: usize = 3002;
@@ -324,6 +331,8 @@ struct DockApp {
     last_anim: Instant,
 
     auto_hide_dock: bool,
+    dock_size_pct: u32,
+    ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
     dock_slide_target: f32,
@@ -404,6 +413,7 @@ struct DockApp {
     preview_thumb: isize,
     preview_target_hwnd: HWND,
     preview_rect: (i32, i32, i32, i32),
+    preview_logical_w: i32,
     preview_last_hover: Instant,
     preview_title: String,
     preview_app_key: String,
@@ -446,6 +456,48 @@ fn with_app_ref<R>(f: impl FnOnce(&DockApp) -> R) -> Option<R> {
             None
         }
     })
+}
+
+unsafe fn primary_monitor_dpi() -> u32 {
+    type FnGetDpiForMonitor = extern "system" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32;
+    static PROC: OnceLock<Option<FnGetDpiForMonitor>> = OnceLock::new();
+    let get_dpi = PROC.get_or_init(|| {
+        let dll = wide("shcore.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"GetDpiForMonitor\0".as_ptr()).map(|p| std::mem::transmute(p))
+    });
+    if let Some(func) = get_dpi {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut dx: u32 = 96;
+        let mut dy: u32 = 96;
+        if func(mon as *mut c_void, 0 /* MDT_EFFECTIVE_DPI */, &mut dx, &mut dy) == 0 && dx >= 72 {
+            return dx.clamp(72, 384);
+        }
+    }
+    96
+}
+
+#[inline(always)]
+fn to_logical_i32(phys: i32) -> i32 {
+    let s = render_scale();
+    if (s - 1.0).abs() < 0.001 {
+        phys
+    } else {
+        (phys as f32 / s).round() as i32
+    }
+}
+
+#[inline(always)]
+fn to_logical_f32(phys: i32) -> f32 {
+    let s = render_scale();
+    if (s - 1.0).abs() < 0.001 {
+        phys as f32
+    } else {
+        phys as f32 / s
+    }
 }
 
 unsafe fn primary_monitor_rect() -> RECT {
@@ -510,6 +562,17 @@ unsafe fn is_fullscreen_active(&mon: &RECT, own: &[HWND]) -> bool {
 }
 
 impl DockApp {
+    unsafe fn sync_ui_scale(&mut self) {
+        let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
+        let next = (dpi_scale * (self.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
+        if (self.ui_scale - next).abs() > 0.004 || (render_scale() - next).abs() > 0.004 {
+            self.ui_scale = next;
+            set_render_scale(next);
+            self.text.ensure_scale(next);
+            self.last_dock_rect = (0, 0, 0, 0);
+        }
+    }
+
     fn is_fully_hidden(&self) -> bool {
         self.dock_hidden_for_fullscreen
             || (self.auto_hide_dock && self.dock_slide >= 0.995 && self.dock_slide_target >= 0.995)
@@ -517,13 +580,13 @@ impl DockApp {
 
     fn dock_origin(&self) -> (i32, i32) {
         let sw = self.screen_rect.right - self.screen_rect.left;
-        let x = self.screen_rect.left + (sw - self.metrics.canvas_w) / 2;
-        let base_y = self.screen_rect.bottom
-            - DOCK_BOTTOM_MARGIN
-            - self.metrics.pill_h
-            - self.metrics.pill_y;
-        let slide_px = (self.dock_slide * (self.metrics.pill_h + DOCK_BOTTOM_MARGIN + 22) as f32)
-            .round() as i32;
+        let cw_p = scale_px(self.metrics.canvas_w);
+        let pill_h_p = scale_px(self.metrics.pill_h);
+        let pill_y_p = scale_px(self.metrics.pill_y);
+        let margin_p = scale_px(DOCK_BOTTOM_MARGIN);
+        let x = self.screen_rect.left + (sw - cw_p) / 2;
+        let base_y = self.screen_rect.bottom - margin_p - pill_h_p - pill_y_p;
+        let slide_px = (self.dock_slide * (pill_h_p + margin_p + scale_px(22)) as f32).round() as i32;
         (x, base_y + slide_px)
     }
 
@@ -537,8 +600,8 @@ impl DockApp {
         }
 
         let (dx, dy) = self.dock_origin();
-        let cw = self.metrics.canvas_w;
-        let ch = self.metrics.canvas_h;
+        let cw = scale_px(self.metrics.canvas_w);
+        let ch = scale_px(self.metrics.canvas_h);
         let rect = (dx, dy, cw, ch);
 
         if !self.dock_shown || force_topmost {
@@ -666,9 +729,12 @@ impl DockApp {
             && pt.x < self.screen_rect.right;
 
         let sw = self.screen_rect.right - self.screen_rect.left;
-        let dock_left = self.screen_rect.left + (sw - self.metrics.pill_w) / 2 - 14;
-        let dock_right = dock_left + self.metrics.pill_w + 28;
-        let dock_top = self.screen_rect.bottom - DOCK_BOTTOM_MARGIN - self.metrics.pill_h - 20;
+        let pill_w_p = scale_px(self.metrics.pill_w);
+        let pill_h_p = scale_px(self.metrics.pill_h);
+        let margin_p = scale_px(DOCK_BOTTOM_MARGIN);
+        let dock_left = self.screen_rect.left + (sw - pill_w_p) / 2 - scale_px(14);
+        let dock_right = dock_left + pill_w_p + scale_px(28);
+        let dock_top = self.screen_rect.bottom - margin_p - pill_h_p - scale_px(20);
         let cursor_in_bounds = pt.x >= dock_left
             && pt.x <= dock_right
             && pt.y >= dock_top
@@ -787,8 +853,8 @@ impl DockApp {
             self.sync_dock_window(false);
             return;
         }
-        let cw = self.metrics.canvas_w;
-        let ch = self.metrics.canvas_h;
+        let cw = scale_px(self.metrics.canvas_w);
+        let ch = scale_px(self.metrics.canvas_h);
         self.dock_dib.ensure(cw, ch);
         if !self.dock_dib.bits.is_null() {
             let out = std::slice::from_raw_parts_mut(self.dock_dib.bits, (cw * ch * 4) as usize);
@@ -894,8 +960,8 @@ impl DockApp {
             self.items = apps::collect_dock_items(&self.pinned);
         }
 
-        let sw = self.screen_rect.right - self.screen_rect.left;
-        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw);
+        let sw_logical = ((self.screen_rect.right - self.screen_rect.left) as f32 / self.ui_scale).floor() as i32;
+        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw_logical);
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 1.0);
             self.target_scales.resize(self.items.len(), 1.0);
@@ -943,8 +1009,9 @@ impl DockApp {
         self.close_control();
         self.close_winlist();
         self.screen_rect = primary_monitor_rect();
-        let sw = self.screen_rect.right - self.screen_rect.left;
-        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw);
+        self.sync_ui_scale();
+        let sw_logical = ((self.screen_rect.right - self.screen_rect.left) as f32 / self.ui_scale).floor() as i32;
+        self.metrics = DockMetrics::compute(self.items.len(), self.sys.battery_pct.is_some(), sw_logical);
         self.last_dock_rect = (0, 0, 0, 0);
         if !self.is_fully_hidden() {
             self.redraw_dock();
@@ -1020,8 +1087,8 @@ impl DockApp {
         } else if !self.dock_shown
             || scales_changed
             || self.dock_dib.dc.is_null()
-            || self.dock_dib.w != self.metrics.canvas_w
-            || self.dock_dib.h != self.metrics.canvas_h
+            || self.dock_dib.w != scale_px(self.metrics.canvas_w)
+            || self.dock_dib.h != scale_px(self.metrics.canvas_h)
         {
             self.redraw_dock();
         } else if slide_changed {
@@ -1062,20 +1129,22 @@ impl DockApp {
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
 
+        let lw = scale_px(LAUNCHER_W);
+        let lh = scale_px(LAUNCHER_H);
         let (dx, dy) = self.dock_origin();
-        let lx = (dx + self.metrics.pill_x).clamp(
+        let lx = (dx + scale_px(self.metrics.pill_x)).clamp(
             self.screen_rect.left + 8,
-            self.screen_rect.right - LAUNCHER_W - 8,
+            (self.screen_rect.right - lw - 8).max(self.screen_rect.left + 8),
         );
-        let ly = (dy + self.metrics.pill_y - LAUNCHER_H - 2).max(self.screen_rect.top + 8);
+        let ly = (dy + scale_px(self.metrics.pill_y) - lh - scale_px(2)).max(self.screen_rect.top + 8);
 
         SetWindowPos(
             self.launcher_hwnd,
             HWND_TOPMOST,
             lx,
             ly,
-            LAUNCHER_W,
-            LAUNCHER_H,
+            lw,
+            lh,
             SWP_NOACTIVATE,
         );
         self.redraw_launcher(Some((lx, ly)));
@@ -1119,14 +1188,17 @@ impl DockApp {
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
 
-        let (tw, th) = tray_popup_size(self.tray_entries.len());
+        let (tw_l, th_l) = tray_popup_size(self.tray_entries.len());
+        let tw = scale_px(tw_l);
+        let th = scale_px(th_l);
         let (dx, dy) = self.dock_origin();
-        let anchor_cx = dx + (self.metrics.tray_rect[0] + self.metrics.tray_rect[2] * 0.5) as i32;
+        let anchor_cx =
+            dx + ((self.metrics.tray_rect[0] + self.metrics.tray_rect[2] * 0.5) * self.ui_scale).round() as i32;
         let tx = (anchor_cx - tw / 2).clamp(
             self.screen_rect.left + 8,
-            self.screen_rect.right - tw - 8,
+            (self.screen_rect.right - tw - 8).max(self.screen_rect.left + 8),
         );
-        let ty = (dy + self.metrics.pill_y - th + 4).max(self.screen_rect.top + 8);
+        let ty = (dy + scale_px(self.metrics.pill_y) - th + scale_px(4)).max(self.screen_rect.top + 8);
 
         SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
         self.redraw_tray(Some((tx, ty)));
@@ -1148,7 +1220,9 @@ impl DockApp {
     }
 
     unsafe fn redraw_tray(&mut self, pos: Option<(i32, i32)>) {
-        let (tw, th) = tray_popup_size(self.tray_entries.len());
+        let (tw_l, th_l) = tray_popup_size(self.tray_entries.len());
+        let tw = scale_px(tw_l);
+        let th = scale_px(th_l);
         self.tray_dib.ensure(tw, th);
         if self.tray_dib.bits.is_null() {
             return;
@@ -1156,8 +1230,8 @@ impl DockApp {
         let out = std::slice::from_raw_parts_mut(self.tray_dib.bits, (tw * th * 4) as usize);
         render_tray_popup(
             out,
-            tw,
-            th,
+            tw_l,
+            th_l,
             &self.tray_entries,
             self.tray_hover,
             &mut self.icons,
@@ -1196,21 +1270,24 @@ impl DockApp {
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
 
+        let pw = scale_px(POWER_W);
+        let ph = scale_px(POWER_H);
         let (dx, dy) = self.dock_origin();
-        let anchor_cx = dx + (self.metrics.bat_rect[0] + self.metrics.bat_rect[2] * 0.5) as i32;
-        let px = (anchor_cx - POWER_W / 2).clamp(
+        let anchor_cx =
+            dx + ((self.metrics.bat_rect[0] + self.metrics.bat_rect[2] * 0.5) * self.ui_scale).round() as i32;
+        let px = (anchor_cx - pw / 2).clamp(
             self.screen_rect.left + 8,
-            self.screen_rect.right - POWER_W - 8,
+            (self.screen_rect.right - pw - 8).max(self.screen_rect.left + 8),
         );
-        let py = (dy + self.metrics.pill_y - POWER_H + 4).max(self.screen_rect.top + 8);
+        let py = (dy + scale_px(self.metrics.pill_y) - ph + scale_px(4)).max(self.screen_rect.top + 8);
 
         SetWindowPos(
             self.power_hwnd,
             HWND_TOPMOST,
             px,
             py,
-            POWER_W,
-            POWER_H,
+            pw,
+            ph,
             SWP_NOACTIVATE,
         );
         self.redraw_power(Some((px, py)));
@@ -1237,12 +1314,13 @@ impl DockApp {
     }
 
     unsafe fn redraw_power(&mut self, pos: Option<(i32, i32)>) {
-        self.power_dib.ensure(POWER_W, POWER_H);
+        let pw = scale_px(POWER_W);
+        let ph = scale_px(POWER_H);
+        self.power_dib.ensure(pw, ph);
         if self.power_dib.bits.is_null() {
             return;
         }
-        let out =
-            std::slice::from_raw_parts_mut(self.power_dib.bits, (POWER_W * POWER_H * 4) as usize);
+        let out = std::slice::from_raw_parts_mut(self.power_dib.bits, (pw * ph * 4) as usize);
         render_power_popup(
             out,
             &self.sys,
@@ -1388,14 +1466,17 @@ impl DockApp {
     }
 
     unsafe fn reposition_and_redraw_control(&mut self) {
-        let (cw, ch) = control_popup_size(self.control_page, self.control_expanded);
+        let (cw_l, ch_l) = control_popup_size(self.control_page, self.control_expanded);
+        let cw = scale_px(cw_l);
+        let ch = scale_px(ch_l);
         let (dx, dy) = self.dock_origin();
-        let anchor_cx = dx + (self.metrics.vol_rect[0] + self.metrics.vol_rect[2] * 0.5) as i32;
+        let anchor_cx =
+            dx + ((self.metrics.vol_rect[0] + self.metrics.vol_rect[2] * 0.5) * self.ui_scale).round() as i32;
         let cx = (anchor_cx - cw / 2).clamp(
             self.screen_rect.left + 8,
-            self.screen_rect.right - cw - 8,
+            (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
         );
-        let cy = (dy + self.metrics.pill_y - ch + 4).max(self.screen_rect.top + 8);
+        let cy = (dy + scale_px(self.metrics.pill_y) - ch + scale_px(4)).max(self.screen_rect.top + 8);
         SetWindowPos(self.control_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_control(Some((cx, cy)));
     }
@@ -1424,7 +1505,9 @@ impl DockApp {
     }
 
     unsafe fn redraw_control(&mut self, pos: Option<(i32, i32)>) {
-        let (cw, ch) = control_popup_size(self.control_page, self.control_expanded);
+        let (cw_l, ch_l) = control_popup_size(self.control_page, self.control_expanded);
+        let cw = scale_px(cw_l);
+        let ch = scale_px(ch_l);
         self.control_dib.ensure(cw, ch);
         if self.control_dib.bits.is_null() {
             return;
@@ -1638,14 +1721,16 @@ impl DockApp {
     }
 
     unsafe fn reposition_and_redraw_winlist(&mut self, app_idx: usize) {
-        let (ww, wh) = winlist_popup_size(self.winlist_entries.len());
+        let (ww_l, wh_l) = winlist_popup_size(self.winlist_entries.len());
+        let ww = scale_px(ww_l);
+        let wh = scale_px(wh_l);
         let (dx, dy) = self.dock_origin();
-        let anchor_cx = dx + self.metrics.app_center_x(app_idx).round() as i32;
+        let anchor_cx = dx + (self.metrics.app_center_x(app_idx) * self.ui_scale).round() as i32;
         let wx = (anchor_cx - ww / 2).clamp(
             self.screen_rect.left + 8,
-            self.screen_rect.right - ww - 8,
+            (self.screen_rect.right - ww - 8).max(self.screen_rect.left + 8),
         );
-        let wy = (dy + self.metrics.pill_y - wh + 2).max(self.screen_rect.top + 8);
+        let wy = (dy + scale_px(self.metrics.pill_y) - wh + scale_px(2)).max(self.screen_rect.top + 8);
         self.winlist_rect = (wx, wy, ww, wh);
         SetWindowPos(self.winlist_hwnd, HWND_TOPMOST, wx, wy, ww, wh, SWP_NOACTIVATE);
         self.redraw_winlist(Some((wx, wy)));
@@ -1711,26 +1796,33 @@ impl DockApp {
         let sw = src_sz.cx.max(1) as f32;
         let sh = src_sz.cy.max(1) as f32;
 
-        // Fit live preview cleanly inside 340x210 while preserving exact window aspect ratio
+        // Fit live preview cleanly inside 340x210 logical (scaled natively by ui_scale) while preserving aspect ratio
         let max_w = 340.0f32;
         let max_h = 210.0f32;
         let scale = (max_w / sw).min(max_h / sh).min(1.0);
-        let thumb_w = (sw * scale).round().clamp(180.0, max_w) as i32;
-        let thumb_h = (sh * scale).round().clamp(90.0, max_h) as i32;
-        let pad = 6;
-        let hdr_h = if from_dock { PREVIEW_HEADER_H } else { 0 };
-        let pw = thumb_w + pad * 2;
-        let ph = hdr_h + thumb_h + pad * 2;
+        let thumb_w_l = (sw * scale).round().clamp(180.0, max_w) as i32;
+        let thumb_h_l = (sh * scale).round().clamp(90.0, max_h) as i32;
+        let pad_l = 6;
+        let hdr_l = if from_dock { PREVIEW_HEADER_H } else { 0 };
+        let pw_l = thumb_w_l + pad_l * 2;
+        let ph_l = hdr_l + thumb_h_l + pad_l * 2;
+        let pw = scale_px(pw_l);
+        let ph = scale_px(ph_l);
+        let pad = scale_px(pad_l);
+        let hdr_h = scale_px(hdr_l);
+        let thumb_w = (pw - pad * 2).max(16);
+        let thumb_h = (ph - hdr_h - pad * 2).max(16);
+        self.preview_logical_w = pw_l;
 
         let (px, py) = if let Some(idx) = anchor_dock_idx {
             // Single-window dock icon preview: centered cleanly right above the magnified dock icon!
             let (dx, dy) = self.dock_origin();
-            let anchor_cx = dx + self.metrics.app_center_x(idx).round() as i32;
+            let anchor_cx = dx + (self.metrics.app_center_x(idx) * self.ui_scale).round() as i32;
             let x = (anchor_cx - pw / 2).clamp(
                 self.screen_rect.left + 8,
                 (self.screen_rect.right - pw - 8).max(self.screen_rect.left + 8),
             );
-            let y = (dy + self.metrics.pill_y - ph - 10).max(self.screen_rect.top + 8);
+            let y = (dy + scale_px(self.metrics.pill_y) - ph - scale_px(10)).max(self.screen_rect.top + 8);
             (x, y)
         } else {
             // Multi-window picker row preview: beside the Window Picker (right side, or flip left)
@@ -1799,23 +1891,20 @@ impl DockApp {
         if !self.preview_from_dock {
             return;
         }
-        let mut rc: RECT = std::mem::zeroed();
-        let cw = if GetClientRect(self.preview_hwnd, &mut rc) != 0 && (rc.right - rc.left) > 20 {
-            rc.right - rc.left
-        } else {
-            self.preview_rect.2.max(180)
-        };
-        self.preview_hdr_dib.ensure(cw, PREVIEW_HEADER_H);
+        let cw_l = self.preview_logical_w.max(180);
+        let cw_p = scale_px(cw_l);
+        let ch_p = scale_px(PREVIEW_HEADER_H);
+        self.preview_hdr_dib.ensure(cw_p, ch_p);
         if self.preview_hdr_dib.bits.is_null() {
             return;
         }
         let out = std::slice::from_raw_parts_mut(
             self.preview_hdr_dib.bits,
-            (cw * PREVIEW_HEADER_H * 4) as usize,
+            (cw_p * ch_p * 4) as usize,
         );
         render_preview_header(
             out,
-            cw,
+            cw_l,
             PREVIEW_HEADER_H,
             &self.preview_title,
             &self.preview_app_key,
@@ -1879,7 +1968,9 @@ impl DockApp {
     }
 
     unsafe fn redraw_winlist(&mut self, pos: Option<(i32, i32)>) {
-        let (ww, wh) = winlist_popup_size(self.winlist_entries.len());
+        let (ww_l, wh_l) = winlist_popup_size(self.winlist_entries.len());
+        let ww = scale_px(ww_l);
+        let wh = scale_px(wh_l);
         self.winlist_dib.ensure(ww, wh);
         if self.winlist_dib.bits.is_null() {
             return;
@@ -1887,8 +1978,8 @@ impl DockApp {
         let out = std::slice::from_raw_parts_mut(self.winlist_dib.bits, (ww * wh * 4) as usize);
         render_winlist_popup(
             out,
-            ww,
-            wh,
+            ww_l,
+            wh_l,
             &self.winlist_app_label,
             &self.winlist_app_key,
             &self.winlist_launch_path,
@@ -1901,7 +1992,9 @@ impl DockApp {
     }
 
     unsafe fn redraw_launcher(&mut self, pos: Option<(i32, i32)>) {
-        self.launcher_dib.ensure(LAUNCHER_W, LAUNCHER_H);
+        let lw = scale_px(LAUNCHER_W);
+        let lh = scale_px(LAUNCHER_H);
+        self.launcher_dib.ensure(lw, lh);
         if self.launcher_dib.bits.is_null() {
             return;
         }
@@ -1911,7 +2004,7 @@ impl DockApp {
         }
         let out = std::slice::from_raw_parts_mut(
             self.launcher_dib.bits,
-            (LAUNCHER_W * LAUNCHER_H * 4) as usize,
+            (lw * lh * 4) as usize,
         );
         render_launcher(
             out,
@@ -1984,6 +2077,21 @@ impl DockApp {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(CMD_TOGGLE_AUTOHIDE_DOCK, "Auto-Hide Dock", self.auto_hide_dock);
+        let size_menu = CreatePopupMenu();
+        if !size_menu.is_null() {
+            for (id, label, pct) in [
+                (CMD_SIZE_85, "Small (85%)", 85u32),
+                (CMD_SIZE_100, "Normal (100%)", 100u32),
+                (CMD_SIZE_115, "Large (115%)", 115u32),
+                (CMD_SIZE_130, "Extra Large (130%)", 130u32),
+            ] {
+                let w = wide(label);
+                let flags = MF_STRING | if self.dock_size_pct == pct { MF_CHECKED } else { MF_UNCHECKED };
+                AppendMenuW(size_menu, flags, id, w.as_ptr());
+            }
+            let sz_lbl = wide("Dock Size");
+            AppendMenuW(menu, MF_POPUP, size_menu as usize, sz_lbl.as_ptr());
+        }
         add(
             CMD_TOGGLE_WINKEY,
             "Use Custom Quick Search (Win Key)",
@@ -2036,13 +2144,26 @@ impl DockApp {
             }
             CMD_TOGGLE_AUTOHIDE_DOCK => {
                 self.auto_hide_dock = !self.auto_hide_dock;
-                apps::save_auto_hide_dock(self.auto_hide_dock);
+                apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct);
                 self.last_dock_active = Instant::now();
                 if !self.auto_hide_dock {
                     self.dock_slide_target = 0.0;
                     self.start_anim();
                 }
                 self.redraw_dock();
+            }
+            CMD_SIZE_85 | CMD_SIZE_100 | CMD_SIZE_115 | CMD_SIZE_130 => {
+                let pct = match cmd {
+                    CMD_SIZE_85 => 85,
+                    CMD_SIZE_115 => 115,
+                    CMD_SIZE_130 => 130,
+                    _ => 100,
+                };
+                if self.dock_size_pct != pct {
+                    self.dock_size_pct = pct;
+                    apps::save_dock_settings(self.auto_hide_dock, self.dock_size_pct);
+                    self.handle_display_change();
+                }
             }
             CMD_TOGGLE_WINKEY => {
                 winkey::set_winkey_enabled(!winkey::is_winkey_enabled());
@@ -2154,8 +2275,8 @@ unsafe extern "system" fn preview_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.preview_from_dock {
                     return;
@@ -2172,21 +2293,16 @@ unsafe extern "system" fn preview_wnd_proc(
                 }
                 app.preview_last_hover = Instant::now();
                 app.last_dock_active = Instant::now();
-                let mut rc: RECT = std::mem::zeroed();
-                let cw = if GetClientRect(hwnd, &mut rc) != 0 {
-                    rc.right - rc.left
-                } else {
-                    app.preview_rect.2
-                };
-                let over_x = preview_close_hit(x, y, cw);
+                let cw_l = app.preview_logical_w.max(180);
+                let over_x = preview_close_hit(x, y, cw_l);
                 if over_x != app.preview_close_hover {
                     app.preview_close_hover = over_x;
                     app.rebuild_preview_header();
                     let hdr_rc = RECT {
                         left: 0,
                         top: 0,
-                        right: cw,
-                        bottom: PREVIEW_HEADER_H,
+                        right: scale_px(cw_l),
+                        bottom: scale_px(PREVIEW_HEADER_H),
                     };
                     InvalidateRect(hwnd, &hdr_rc, 0);
                 }
@@ -2214,8 +2330,8 @@ unsafe extern "system" fn preview_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             enum PreviewClick {
                 None,
                 Close(HWND),
@@ -2225,15 +2341,10 @@ unsafe extern "system" fn preview_wnd_proc(
                 if !app.preview_from_dock || app.preview_target_hwnd.is_null() {
                     return PreviewClick::None;
                 }
-                let mut rc: RECT = std::mem::zeroed();
-                let cw = if GetClientRect(hwnd, &mut rc) != 0 {
-                    rc.right - rc.left
-                } else {
-                    app.preview_rect.2
-                };
+                let cw_l = app.preview_logical_w.max(180);
                 let target = app.preview_target_hwnd;
                 let lp = app.preview_launch_path.clone();
-                if preview_close_hit(x, y, cw) {
+                if preview_close_hit(x, y, cw_l) {
                     app.close_preview();
                     PreviewClick::Close(target)
                 } else {
@@ -2291,8 +2402,8 @@ unsafe extern "system" fn winlist_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.tracking_winlist_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -2353,8 +2464,8 @@ unsafe extern "system" fn winlist_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             enum WinListAction {
                 None,
                 Focus(HWND, String),
@@ -2457,8 +2568,8 @@ unsafe extern "system" fn power_wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let start_br = with_app(|app| {
                 if power_popup_hit_test(x, y) == PowerHit::Brightness {
                     app.brightness_dragging = true;
@@ -2502,8 +2613,8 @@ unsafe extern "system" fn power_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.tracking_power_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -2558,8 +2669,8 @@ unsafe extern "system" fn power_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let was_br = with_app(|app| {
                 if app.brightness_dragging {
                     app.brightness_dragging = false;
@@ -2827,8 +2938,8 @@ unsafe extern "system" fn control_wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let start_vol = with_app(|app| {
                 let hit = control_popup_hit_test(
                     x,
@@ -2897,8 +3008,8 @@ unsafe extern "system" fn control_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.tracking_control_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -2964,8 +3075,8 @@ unsafe extern "system" fn control_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let was_vol = with_app(|app| {
                 if app.volume_dragging {
                     app.volume_dragging = false;
@@ -3253,8 +3364,8 @@ unsafe extern "system" fn control_wnd_proc(
         }
 
         WM_RBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let target_net = with_app_ref(|app| {
                 if app.control_page != ControlPage::Wifi || app.wifi_pw_ssid.is_some() {
                     return None;
@@ -3372,8 +3483,8 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.tracking_tray_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -3415,8 +3526,8 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let target = with_app(|app| {
                 let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
                 let entry = app.tray_entries.get(idx).cloned();
@@ -3431,8 +3542,8 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         WM_RBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let entry = with_app_ref(|app| {
                 let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
                 app.tray_entries.get(idx).cloned()
@@ -3534,7 +3645,7 @@ unsafe extern "system" fn dock_wnd_proc(
             return 1;
         }
 
-        WM_DISPLAYCHANGE => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with_app(|app| app.handle_display_change());
             return 0;
         }
@@ -3564,8 +3675,8 @@ unsafe extern "system" fn dock_wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let x = to_logical_f32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_f32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let start_drag = with_app(|app| {
                 if let DockHit::App(idx) = app.metrics.hit_test(x, y) {
                     app.drag = Some(DragState {
@@ -3598,8 +3709,8 @@ unsafe extern "system" fn dock_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let x = to_logical_f32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_f32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 // If auto-hide is actively sliding the dock away, ignore stray mouse moves over the retreating window
                 if app.auto_hide_dock && app.dock_slide_target >= 0.5 {
@@ -3740,8 +3851,8 @@ unsafe extern "system" fn dock_wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let x = to_logical_f32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_f32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let (had_drag, was_dragged) = with_app(|app| {
                 if let Some(d) = app.drag.take() {
                     if d.active {
@@ -3926,7 +4037,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_control();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
-                        apps::save_auto_hide_dock(app.auto_hide_dock);
+                        apps::save_dock_settings(app.auto_hide_dock, app.dock_size_pct);
                         app.last_dock_active = Instant::now();
                         if !app.auto_hide_dock {
                             app.dock_slide_target = 0.0;
@@ -3994,8 +4105,8 @@ unsafe extern "system" fn dock_wnd_proc(
         }
 
         WM_RBUTTONUP => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as f32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as f32;
+            let x = to_logical_f32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_f32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             // Check if user right-clicked the Quick Terminal (`>_`) button -> dedicated Shell picker menu!
             let is_term = with_app(|app| {
                 app.cancel_vol_click();
@@ -4303,8 +4414,8 @@ unsafe extern "system" fn launcher_wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-            let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
                 if !app.tracking_launcher_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -4354,8 +4465,8 @@ unsafe extern "system" fn launcher_wnd_proc(
 
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
             if msg == WM_LBUTTONUP {
-                let x = (lparam as i32 & 0xFFFF) as i16 as i32;
-                let y = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+                let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
                 enum LauncherAction {
                     None,
                     Launch(String),
@@ -4441,7 +4552,11 @@ fn main() {
             }
             "--render-preview" => {
                 if let Some(out_path) = args.get(2) {
-                    render_preview_bmp(out_path);
+                    let s = args
+                        .get(3)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(1.0);
+                    render_preview_bmp(out_path, s);
                 }
                 return;
             }
@@ -4744,15 +4859,19 @@ fn main() {
             sys.wifi_on = w_on;
             sys.bt_on = b_on;
         }
+        let dock_settings = apps::load_dock_settings();
+        let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
+        let ui_scale = (dpi_scale * (dock_settings.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
+        set_render_scale(ui_scale);
+
         let pinned = apps::load_pinned();
         let items = apps::collect_dock_items(&pinned);
         let screen_rect = primary_monitor_rect();
-        let sw = screen_rect.right - screen_rect.left;
-        let metrics = DockMetrics::compute(items.len(), sys.battery_pct.is_some(), sw);
+        let sw_logical = ((screen_rect.right - screen_rect.left) as f32 / ui_scale).floor() as i32;
+        let metrics = DockMetrics::compute(items.len(), sys.battery_pct.is_some(), sw_logical);
         let scales = vec![1.0; items.len()];
         let target_scales = vec![1.0; items.len()];
 
-        let auto_hide_dock = apps::load_auto_hide_dock();
         APP.with(|a| {
             *a.borrow_mut() = Some(DockApp {
                 dock_hwnd,
@@ -4779,7 +4898,9 @@ fn main() {
                 tracking_mouse: false,
                 animating: false,
                 last_anim: Instant::now(),
-                auto_hide_dock,
+                auto_hide_dock: dock_settings.auto_hide_dock,
+                dock_size_pct: dock_settings.dock_size_pct,
+                ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
                 dock_slide_target: 0.0,
@@ -4848,6 +4969,7 @@ fn main() {
                 preview_thumb: 0,
                 preview_target_hwnd: null_mut(),
                 preview_rect: (0, 0, 0, 0),
+                preview_logical_w: 240,
                 preview_last_hover: Instant::now(),
                 preview_title: String::new(),
                 preview_app_key: String::new(),
@@ -4886,9 +5008,10 @@ fn main() {
     }
 }
 
-fn render_preview_bmp(path: &str) {
-    let w: i32 = 1280;
-    let h: i32 = 540;
+fn render_preview_bmp(path: &str, preview_scale: f32) {
+    set_render_scale(preview_scale);
+    let w: i32 = scale_px(1280);
+    let h: i32 = scale_px(540);
     let make_bg = || -> Vec<u8> {
         let mut bg = vec![0u8; (w * h * 4) as usize];
         // Stylized dark-teal & deep-indigo desktop wallpaper gradient
@@ -4963,7 +5086,7 @@ fn render_preview_bmp(path: &str) {
         })
         .collect();
 
-    let metrics = DockMetrics::compute(items.len(), true, w);
+    let metrics = DockMetrics::compute(items.len(), true, 1280);
     let mut scales = vec![1.0f32; items.len()];
     if items.len() > 2 {
         scales[0] = 0.92;
@@ -5104,19 +5227,26 @@ fn render_preview_bmp(path: &str) {
     };
 
     let mut icons = IconCache::new();
-    let mut dock_buf = vec![0u8; (metrics.canvas_w * metrics.canvas_h * 4) as usize];
+    let dock_pw = scale_px(metrics.canvas_w);
+    let dock_ph = scale_px(metrics.canvas_h);
+    let mut dock_buf = vec![0u8; (dock_pw * dock_ph * 4) as usize];
     let (cw_m, ch_m) = control_popup_size(ControlPage::Main, false);
     let (cw_e, ch_e) = control_popup_size(ControlPage::Main, true);
     let (cw_s, ch_s) = control_popup_size(ControlPage::Wifi, false);
-    let mut ctrl_main = vec![0u8; (cw_m * ch_m * 4) as usize];
-    let mut ctrl_exp = vec![0u8; (cw_e * ch_e * 4) as usize];
-    let mut ctrl_wifi = vec![0u8; (cw_s * ch_s * 4) as usize];
-    let mut ctrl_bt = vec![0u8; (cw_s * ch_s * 4) as usize];
-    let mut ctrl_speed = vec![0u8; (cw_s * ch_s * 4) as usize];
-    let mut power_buf = vec![0u8; (POWER_W * POWER_H * 4) as usize];
+    let (cw_mp, ch_mp) = (scale_px(cw_m), scale_px(ch_m));
+    let (cw_ep, ch_ep) = (scale_px(cw_e), scale_px(ch_e));
+    let (cw_sp, ch_sp) = (scale_px(cw_s), scale_px(ch_s));
+    let (pw_p, ph_p) = (scale_px(POWER_W), scale_px(POWER_H));
+    let mut ctrl_main = vec![0u8; (cw_mp * ch_mp * 4) as usize];
+    let mut ctrl_exp = vec![0u8; (cw_ep * ch_ep * 4) as usize];
+    let mut ctrl_wifi = vec![0u8; (cw_sp * ch_sp * 4) as usize];
+    let mut ctrl_bt = vec![0u8; (cw_sp * ch_sp * 4) as usize];
+    let mut ctrl_speed = vec![0u8; (cw_sp * ch_sp * 4) as usize];
+    let mut power_buf = vec![0u8; (pw_p * ph_p * 4) as usize];
 
-    let dock_x = (w - metrics.canvas_w) / 2;
-    let dock_y = h - metrics.canvas_h - DOCK_BOTTOM_MARGIN;
+    let dock_x = (w - dock_pw) / 2;
+    let dock_y = h - dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
+    let pill_y_p = scale_px(metrics.pill_y);
 
     unsafe {
         let text = TextPainter::new();
@@ -5185,10 +5315,10 @@ fn render_preview_bmp(path: &str) {
         );
 
         let mut bg1 = make_bg();
-        composite(&mut bg1, w, h, &ctrl_main, cw_m, ch_m, 45, dock_y + metrics.pill_y - ch_m + 4);
-        composite(&mut bg1, w, h, &ctrl_wifi, cw_s, ch_s, 460, dock_y + metrics.pill_y - ch_s + 4);
-        composite(&mut bg1, w, h, &ctrl_speed, cw_s, ch_s, 875, dock_y + metrics.pill_y - ch_s + 4);
-        composite(&mut bg1, w, h, &dock_buf, metrics.canvas_w, metrics.canvas_h, dock_x, dock_y);
+        composite(&mut bg1, w, h, &ctrl_main, cw_mp, ch_mp, scale_px(45), dock_y + pill_y_p - ch_mp + scale_px(4));
+        composite(&mut bg1, w, h, &ctrl_wifi, cw_sp, ch_sp, scale_px(460), dock_y + pill_y_p - ch_sp + scale_px(4));
+        composite(&mut bg1, w, h, &ctrl_speed, cw_sp, ch_sp, scale_px(875), dock_y + pill_y_p - ch_sp + scale_px(4));
+        composite(&mut bg1, w, h, &dock_buf, dock_pw, dock_ph, dock_x, dock_y);
         write_bmp(path, &bg1);
 
         // Image 2: Power & Controls Showcase (Battery/Brightness/NightLight + Expanded Quick Controls + Bluetooth + Pinned Dock)
@@ -5243,10 +5373,10 @@ fn render_preview_bmp(path: &str) {
         );
 
         let mut bg2 = make_bg();
-        composite(&mut bg2, w, h, &power_buf, POWER_W, POWER_H, 40, dock_y + metrics.pill_y - POWER_H + 4);
-        composite(&mut bg2, w, h, &ctrl_exp, cw_e, ch_e, 460, dock_y + metrics.pill_y - ch_e + 4);
-        composite(&mut bg2, w, h, &ctrl_bt, cw_s, ch_s, 875, dock_y + metrics.pill_y - ch_s + 4);
-        composite(&mut bg2, w, h, &dock_buf, metrics.canvas_w, metrics.canvas_h, dock_x, dock_y);
+        composite(&mut bg2, w, h, &power_buf, pw_p, ph_p, scale_px(40), dock_y + pill_y_p - ph_p + scale_px(4));
+        composite(&mut bg2, w, h, &ctrl_exp, cw_ep, ch_ep, scale_px(460), dock_y + pill_y_p - ch_ep + scale_px(4));
+        composite(&mut bg2, w, h, &ctrl_bt, cw_sp, ch_sp, scale_px(875), dock_y + pill_y_p - ch_sp + scale_px(4));
+        composite(&mut bg2, w, h, &dock_buf, dock_pw, dock_ph, dock_x, dock_y);
 
         let alt_path = if let Some(stem) = path.strip_suffix(".bmp") {
             format!("{stem}_power.bmp")

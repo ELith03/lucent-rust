@@ -1816,8 +1816,9 @@ impl DockApp {
             self.screen_rect.left + 8,
             (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
         );
+        // Sit cleanly above the protruding Yellow/Green Top Pin Tab (which rises 10px above pill_y)
         let cy =
-            (dy + scale_px(self.metrics.pill_y) - ch + scale_px(4)).max(self.screen_rect.top + 8);
+            (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
 
         SetWindowPos(
             self.calendar_hwnd,
@@ -6209,11 +6210,11 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             CalendarHit::None,
             &text,
         );
-        let h3 = scale_px(620);
+        let h3 = scale_px(640);
         let dock_x3 = (w - cal_dock_pw) / 2;
         let dock_y3 = h3 - cal_dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg3 = make_bg_h(h3);
-        let cal_y = (dock_y3 + pill_y_p - cal_ph + scale_px(4)).max(scale_px(10));
+        let cal_y = (dock_y3 + pill_y_p - cal_ph - scale_px(6)).max(scale_px(10));
         composite(&mut bg3, w, h3, &cal_main_buf, cal_pw, cal_ph, scale_px(250), cal_y);
         composite(&mut bg3, w, h3, &cal_fmt_buf, cal_pw, cal_ph, scale_px(670), cal_y);
         composite(&mut bg3, w, h3, &cal_dock_buf, cal_dock_pw, cal_dock_ph, dock_x3, dock_y3);

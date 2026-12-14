@@ -5367,7 +5367,7 @@ pub unsafe fn render_control_popup(
 // ============================================================================
 
 pub const CAL_W: i32 = 356;
-pub const CAL_H: i32 = 516;
+pub const CAL_H: i32 = 528;
 const CAL_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -5470,10 +5470,10 @@ fn cal_fmt_style_rect(i: u8) -> [f32; 4] {
     }
 }
 fn cal_fmt_dt_settings_rect() -> [f32; 4] {
-    [24.0, 448.0, 150.0, 34.0]
+    [24.0, 460.0, 150.0, 34.0]
 }
 fn cal_fmt_notif_settings_rect() -> [f32; 4] {
-    [182.0, 448.0, 150.0, 34.0]
+    [182.0, 460.0, 150.0, 34.0]
 }
 
 pub fn calendar_popup_hit_test(
@@ -6239,7 +6239,7 @@ pub unsafe fn render_calendar_popup(
                 fill_rrect(dst, cw, ch, bar_x, bar_y, (bar_w * prog).max(4.0), 4.0, 2.0, fill_col);
             }
 
-            // Helpful context hint along bottom-most margin when hovering top action icons
+            // Helpful context hint in dedicated bottom breathing space inside the glass card
             let hint = match hover {
                 CalendarHit::DndToggle => {
                     if sys.dnd_on {
@@ -6262,8 +6262,8 @@ pub unsafe fn render_calendar_popup(
                     text.font_small_10,
                     h,
                     cw as f32 * 0.5,
-                    493,
-                    [168, 186, 214, 210],
+                    497,
+                    [174, 192, 222, 220],
                 );
             }
         }
@@ -6422,7 +6422,7 @@ pub unsafe fn render_calendar_popup(
             }
 
             // 5. Footer Windows Settings Shortcuts
-            fill_rrect(dst, cw, ch, 24.0, 434.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
+            fill_rrect(dst, cw, ch, 24.0, 444.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
             let r_dt = cal_fmt_dt_settings_rect();
             fill_rrect(
                 dst,

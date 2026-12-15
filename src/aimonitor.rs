@@ -250,7 +250,22 @@ fn find_exe_on_path(candidates: &[&str]) -> Option<PathBuf> {
         let h = PathBuf::from(home);
         extra_dirs.push(h.join(".local").join("bin"));
         extra_dirs.push(h.join(".codex").join("bin"));
+        extra_dirs.push(h.join(".codex").join("plugins").join(".plugin-appserver"));
         extra_dirs.push(h.join(".claude").join("bin"));
+        // Also detect Codex CLI bundled inside VS Code / Antigravity OpenAI extension if present
+        for ext_root in [
+            h.join(".vscode").join("extensions"),
+            h.join(".antigravity").join("extensions"),
+        ] {
+            if let Ok(rd) = std::fs::read_dir(&ext_root) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("openai.chatgpt-") {
+                        extra_dirs.push(entry.path().join("bin").join("windows-x86_64"));
+                    }
+                }
+            }
+        }
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         extra_dirs.push(PathBuf::from(appdata).join("npm"));
@@ -323,14 +338,24 @@ pub fn launch_provider_login(provider: AiProvider) {
     match provider {
         AiProvider::Codex => {
             if let Some(bin) = find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]) {
-                let cmd = format!("& '{}' login", bin.display());
+                let cmd = format!(
+                    "Write-Host 'Signing in to ChatGPT / Codex...' -ForegroundColor Cyan; \
+                     & '{}' login; \
+                     Write-Host ''; Write-Host 'Done! Click Refresh in Lucent Rust AI Monitor.' -ForegroundColor Green",
+                    bin.display()
+                );
                 let _ = Command::new("powershell.exe")
                     .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                     .spawn();
             } else {
-                let ps = "Write-Host 'Installing OpenAI Codex CLI...' -ForegroundColor Cyan; \
-                          irm https://chatgpt.com/codex/install.ps1 | iex; \
-                          $env:PATH = [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:PATH; \
+                let ps = "Write-Host 'Installing OpenAI Codex CLI via npm...' -ForegroundColor Cyan; \
+                          if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { \
+                            Write-Host 'Installing Node.js LTS first...' -ForegroundColor Yellow; \
+                            winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements; \
+                            $env:PATH = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:PATH \
+                          }; \
+                          npm install -g @openai/codex; \
+                          $env:PATH = (Join-Path $env:APPDATA 'npm') + ';' + $env:PATH; \
                           Write-Host ''; Write-Host 'Starting codex login...' -ForegroundColor Green; \
                           codex login; \
                           Write-Host 'Done! Click Refresh in Lucent Rust AI Monitor.' -ForegroundColor Green";
@@ -448,8 +473,10 @@ fn fetch_codex() -> ProviderQuota {
 
     let mut resp = query_codex_usage(&access_token, &account_id);
     if matches!(resp.as_ref().map(|r| r.status), Ok(401)) && !refresh_token.is_empty() {
-        if let Some(new_tok) = refresh_codex_token(&refresh_token) {
-            access_token = new_tok;
+        if let Some((new_access, new_refresh)) = refresh_codex_token(&refresh_token) {
+            // Persist rotated OAuth tokens immediately so single-use refresh tokens are never lost!
+            persist_refreshed_codex_auth(&path, &raw, &access_token, &new_access, &refresh_token, new_refresh.as_deref());
+            access_token = new_access;
             resp = query_codex_usage(&access_token, &account_id);
         }
     }
@@ -626,7 +653,7 @@ fn query_codex_usage(access_token: &str, account_id: &str) -> Result<HttpResp, S
     )
 }
 
-fn refresh_codex_token(refresh_token: &str) -> Option<String> {
+fn refresh_codex_token(refresh_token: &str) -> Option<(String, Option<String>)> {
     let body = format!(
         "grant_type=refresh_token&client_id=app_EMoamEEZ73f0CkXaXp7hrann&refresh_token={}",
         url_encode(refresh_token)
@@ -644,9 +671,36 @@ fn refresh_codex_token(refresh_token: &str) -> Option<String> {
         return None;
     }
     let json = parse_json(&resp.body)?;
-    json.get("access_token")
+    let new_access = json.get("access_token").and_then(|v| v.as_str())?.to_string();
+    let new_refresh = json
+        .get("refresh_token")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    Some((new_access, new_refresh))
+}
+
+/// Safely updates `access_token` and rotated `refresh_token` in `~/.codex/auth.json` without losing any other fields.
+fn persist_refreshed_codex_auth(
+    path: &std::path::Path,
+    raw_json: &str,
+    old_access: &str,
+    new_access: &str,
+    old_refresh: &str,
+    new_refresh: Option<&str>,
+) {
+    if old_access.is_empty() || new_access.is_empty() {
+        return;
+    }
+    let mut updated = raw_json.replacen(old_access, new_access, 1);
+    if let Some(nr) = new_refresh {
+        if !old_refresh.is_empty() && !nr.is_empty() {
+            updated = updated.replacen(old_refresh, nr, 1);
+        }
+    }
+    // Verify the result still parses as valid JSON before writing!
+    if parse_json(&updated).is_some() {
+        let _ = std::fs::write(path, updated);
+    }
 }
 
 // ============================================================================

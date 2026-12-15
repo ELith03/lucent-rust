@@ -7667,7 +7667,13 @@ pub unsafe fn render_ai_popup(
                         cw,
                         ch,
                         text.font_small_10,
-                        if p == AiProvider::Grok { "Configure" } else { "Login" },
+                        if p == AiProvider::Grok {
+                            "Configure"
+                        } else if !crate::aimonitor::cli_installed(p) {
+                            "Install"
+                        } else {
+                            "Login"
+                        },
                         btn[0] + btn[2] * 0.5,
                         btn[1] as i32 + 5,
                         [255, 255, 255, 255],
@@ -7861,13 +7867,15 @@ pub unsafe fn render_ai_popup(
                 let sw = ai_setup_toggle_rect(i);
                 draw_toggle_switch(dst, cw, ch, sw, on, row_hov);
 
-                // Action button bottom-right (`Login` / `API Key` / `Ready`)
+                // Action button bottom-right (`Install` / `Login` / `Relogin` / `API Key`)
                 let ab = ai_setup_action_rect(i);
                 let a_hov = hover == AiHit::SetupAction(p);
                 let a_lbl = if p == AiProvider::Grok {
                     "API Key"
                 } else if det {
                     "Relogin"
+                } else if !crate::aimonitor::cli_installed(p) {
+                    "Install"
                 } else {
                     "Login"
                 };

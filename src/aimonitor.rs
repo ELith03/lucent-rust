@@ -224,25 +224,41 @@ fn find_exe_on_path(candidates: &[&str]) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let npm_dir = PathBuf::from(appdata).join("npm");
-        for name in candidates {
-            let p = npm_dir.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local_bin = PathBuf::from(local).join("Programs").join("Antigravity").join("bin");
+        let l = PathBuf::from(local);
+        extra_dirs.push(l.join("agy").join("bin"));
+        extra_dirs.push(l.join("codex").join("bin"));
+        extra_dirs.push(l.join("Programs").join("Antigravity").join("bin"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let h = PathBuf::from(home);
+        extra_dirs.push(h.join(".local").join("bin"));
+        extra_dirs.push(h.join(".codex").join("bin"));
+        extra_dirs.push(h.join(".claude").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        extra_dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    for dir in extra_dirs {
         for name in candidates {
-            let p = local_bin.join(name);
+            let p = dir.join(name);
             if p.is_file() {
                 return Some(p);
             }
         }
     }
     None
+}
+
+/// Returns true if the provider's official CLI binary is installed on this PC.
+pub fn cli_installed(provider: AiProvider) -> bool {
+    match provider {
+        AiProvider::Codex => find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]).is_some(),
+        AiProvider::Antigravity => find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]).is_some(),
+        AiProvider::Claude => find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]).is_some(),
+        AiProvider::Grok => true,
+    }
 }
 
 /// Fast local check (0 network, < 0.2ms) for whether credentials/CLI are present on this PC.
@@ -287,34 +303,66 @@ pub fn detect_auth(provider: AiProvider, cfg: &AiMonitorConfig) -> AuthStatus {
     }
 }
 
-/// Launches the official login flow or setup page for a provider when the user clicks "Login / Setup".
+/// Launches the official 1-click CLI installer + login flow in PowerShell (or direct login if installed).
 pub fn launch_provider_login(provider: AiProvider) {
     match provider {
         AiProvider::Codex => {
-            if find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]).is_some() {
-                let _ = Command::new("cmd.exe")
-                    .args(["/K", "codex login"])
+            if let Some(bin) = find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]) {
+                let cmd = format!("& '{}' login", bin.display());
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                     .spawn();
             } else {
-                crate::apps::launch_path("https://developers.openai.com/codex/cli/");
+                let ps = "Write-Host 'Installing OpenAI Codex CLI...' -ForegroundColor Cyan; \
+                          irm https://chatgpt.com/codex/install.ps1 | iex; \
+                          $env:PATH = [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:PATH; \
+                          Write-Host ''; Write-Host 'Starting codex login...' -ForegroundColor Green; \
+                          codex login; \
+                          Write-Host 'Done! Click Refresh in Lucent Rust AI Monitor.' -ForegroundColor Green";
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", ps])
+                    .spawn();
             }
         }
         AiProvider::Antigravity => {
             if let Some(agy) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) {
-                let _ = Command::new("cmd.exe")
-                    .args(["/K", &format!("\"{}\" login", agy.display())])
+                let cmd = format!(
+                    "Write-Host 'Sign in to Antigravity CLI, then click Refresh in Lucent Rust.' -ForegroundColor Cyan; & '{}'",
+                    agy.display()
+                );
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                     .spawn();
             } else {
-                crate::apps::launch_path("https://antigravity.google/docs/getting-started");
+                let ps = "Write-Host 'Installing Google Antigravity CLI (agy)...' -ForegroundColor Cyan; \
+                          irm https://antigravity.google/cli/install.ps1 | iex; \
+                          $agy = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'; \
+                          if (Test-Path $agy) { \
+                            Write-Host ''; Write-Host 'Installed! Launching agy to sign in — then click Refresh in Lucent Rust.' -ForegroundColor Green; \
+                            & $agy \
+                          } else { \
+                            Write-Host 'Restart terminal or check output above.' -ForegroundColor Yellow \
+                          }";
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", ps])
+                    .spawn();
             }
         }
         AiProvider::Claude => {
-            if find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]).is_some() {
-                let _ = Command::new("cmd.exe")
-                    .args(["/K", "claude login"])
+            if let Some(bin) = find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]) {
+                let cmd = format!("& '{}'", bin.display());
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                     .spawn();
             } else {
-                crate::apps::launch_path("https://docs.anthropic.com/en/docs/claude-code/overview");
+                let ps = "Write-Host 'Installing Claude Code CLI...' -ForegroundColor Cyan; \
+                          irm https://claude.ai/install.ps1 | iex; \
+                          $env:PATH = (Join-Path $env:USERPROFILE '.local\\bin') + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:PATH; \
+                          Write-Host ''; Write-Host 'Installed! Launching claude to sign in — then click Refresh in Lucent Rust.' -ForegroundColor Green; \
+                          claude";
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", ps])
+                    .spawn();
             }
         }
         AiProvider::Grok => {
@@ -346,7 +394,11 @@ fn fetch_codex() -> ProviderQuota {
         return out;
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        out.error = Some("No ~/.codex/auth.json found · run `codex login`".to_string());
+        out.error = Some(if cli_installed(AiProvider::Codex) {
+            "Not signed in · click Login".to_string()
+        } else {
+            "Codex CLI not installed · click Install".to_string()
+        });
         return out;
     };
     let Some(root) = parse_json(&raw) else {
@@ -591,7 +643,7 @@ fn fetch_antigravity() -> ProviderQuota {
     out.fetched_at = Some(Instant::now());
 
     let Some(agy_bin) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) else {
-        out.error = Some("`agy` CLI not found · install Antigravity CLI & run `agy login`".to_string());
+        out.error = Some("Antigravity CLI not installed · click Install".to_string());
         return out;
     };
 
@@ -752,7 +804,11 @@ fn fetch_claude() -> ProviderQuota {
         return out;
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        out.error = Some("No ~/.claude/.credentials.json · run `claude login`".to_string());
+        out.error = Some(if cli_installed(AiProvider::Claude) {
+            "Not signed in · click Login".to_string()
+        } else {
+            "Claude CLI not installed · click Install".to_string()
+        });
         return out;
     };
     let Some(creds) = parse_json(&raw) else {

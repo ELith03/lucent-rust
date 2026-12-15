@@ -25,7 +25,7 @@ use crate::calendar::{
     build_month_grid, date_diff_label, format_hm, month_full_name, month_short_name,
     weekday_full_name, CalendarNotes, FocusTimer, ReminderItem, Ymd,
 };
-use crate::media::MediaSnapshot;
+use crate::media::{format_media_time, MediaSnapshot};
 use crate::osd::OsdKind;
 use crate::screentime::{format_duration_short, AppUsageRow};
 use crate::speedtest::{SpeedPhase, SpeedTestSnapshot};
@@ -8585,12 +8585,13 @@ pub unsafe fn render_reminder_popup(
 // ============================================================================
 
 pub const MEDIA_W: i32 = 324;
-pub const MEDIA_H: i32 = 104;
+pub const MEDIA_H: i32 = 122;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MediaPillHit {
     None,
     Body,
+    SeekBar,
     Prev,
     PlayPause,
     Next,
@@ -8600,14 +8601,21 @@ pub enum MediaPillHit {
 fn media_dismiss_rect() -> [f32; 4] {
     [282.0, 16.0, 22.0, 22.0]
 }
+fn media_seek_rect() -> [f32; 4] {
+    [54.0, 52.0, 216.0, 20.0]
+}
 fn media_prev_rect() -> [f32; 4] {
-    [76.0, 60.0, 44.0, 24.0]
+    [76.0, 77.0, 44.0, 24.0]
 }
 fn media_play_rect() -> [f32; 4] {
-    [128.0, 60.0, 68.0, 24.0]
+    [128.0, 77.0, 68.0, 24.0]
 }
 fn media_next_rect() -> [f32; 4] {
-    [204.0, 60.0, 44.0, 24.0]
+    [204.0, 77.0, 44.0, 24.0]
+}
+
+pub fn media_seek_frac_from_x(x: i32) -> f32 {
+    ((x as f32 - 58.0) / 208.0).clamp(0.0, 1.0)
 }
 
 /// Returns the active logical bounding rect `[x, y, w, h]` of the Dynamic-Island pill at morph `t` (0..=1).
@@ -8615,12 +8623,12 @@ fn media_next_rect() -> [f32; 4] {
 pub fn media_pill_active_rect(expand_t: f32) -> [f32; 4] {
     let t = expand_t.clamp(0.0, 1.0);
     let w = 216.0 + (304.0 - 216.0) * t;
-    let h = 36.0 + (84.0 - 36.0) * t;
+    let h = 36.0 + (102.0 - 36.0) * t;
     let x = (MEDIA_W as f32 - w) * 0.5;
     [x, 8.0, w, h]
 }
 
-pub fn media_pill_hit_test(x: i32, y: i32, expand_t: f32) -> MediaPillHit {
+pub fn media_pill_hit_test(x: i32, y: i32, expand_t: f32, can_seek: bool) -> MediaPillHit {
     let active = media_pill_active_rect(expand_t);
     if !cal_hit_rect(x, y, active) {
         return MediaPillHit::None;
@@ -8628,6 +8636,9 @@ pub fn media_pill_hit_test(x: i32, y: i32, expand_t: f32) -> MediaPillHit {
     if expand_t >= 0.45 {
         if cal_hit_rect(x, y, media_dismiss_rect()) {
             return MediaPillHit::Dismiss;
+        }
+        if can_seek && cal_hit_rect(x, y, media_seek_rect()) {
+            return MediaPillHit::SeekBar;
         }
         if cal_hit_rect(x, y, media_prev_rect()) {
             return MediaPillHit::Prev;
@@ -8672,6 +8683,7 @@ pub unsafe fn render_media_pill(
     media: &MediaSnapshot,
     expand_t: f32,
     eq_phase: f32,
+    seek_override_ms: Option<u64>,
     hover: MediaPillHit,
     text: &TextPainter,
 ) {
@@ -8817,8 +8829,61 @@ pub unsafe fn render_media_pill(
         draw_segment(dst, cw, ch, dcx - 3.2, dcy - 3.2, dcx + 3.2, dcy + 3.2, 0.85, xcol);
         draw_segment(dst, cw, ch, dcx + 3.2, dcy - 3.2, dcx - 3.2, dcy + 3.2, 0.85, xcol);
 
-        // Hairline divider
-        fill_rrect(dst, cw, ch, 22.0, 54.0, 280.0, 1.0, 0.5, [255, 255, 255, 20]);
+        // Interactive Timeline Scrubber (`1:24  ━━━━━━━●────────  3:42`)
+        if media.duration_ms > 0 {
+            let cur_ms = seek_override_ms.unwrap_or_else(|| media.live_position_ms());
+            let frac = (cur_ms as f32 / media.duration_ms as f32).clamp(0.0, 1.0);
+            let cur_lbl = format_media_time(cur_ms);
+            let dur_lbl = format_media_time(media.duration_ms);
+            text.draw(dst, cw, ch, text.font_small_10, &cur_lbl, 22, 56, [196, 208, 228, 220]);
+            let (dw, _) = text.measure(text.font_small_10, &dur_lbl);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &dur_lbl,
+                (302 - dw).max(268),
+                56,
+                [172, 184, 206, 205],
+            );
+
+            let tx = 58.0f32;
+            let ty = 60.0f32;
+            let tw = 208.0f32;
+            let active_seek = hover == MediaPillHit::SeekBar || seek_override_ms.is_some();
+            fill_rrect(dst, cw, ch, tx, ty, tw, 4.5, 2.25, [255, 255, 255, 28]);
+            let fw = (tw * frac).max(if frac > 0.005 { 4.5 } else { 0.0 });
+            if fw > 0.5 {
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    tx,
+                    ty,
+                    fw,
+                    4.5,
+                    2.25,
+                    if active_seek { [72, 186, 255, 255] } else { [36, 156, 255, 245] },
+                );
+            }
+            let kx = tx + tw * frac;
+            let kr = if active_seek { 5.2 } else { 4.2 };
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                kx - kr,
+                ty + 2.25 - kr,
+                kr * 2.0,
+                kr * 2.0,
+                kr,
+                [248, 252, 255, 255],
+            );
+        } else {
+            // Live stream / unknown duration hairline
+            fill_rrect(dst, cw, ch, 22.0, 62.0, 280.0, 1.0, 0.5, [255, 255, 255, 20]);
+        }
 
         // Prev (`⏮`)
         let rprev = media_prev_rect();

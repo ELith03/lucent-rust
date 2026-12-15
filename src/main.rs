@@ -33,7 +33,8 @@ use osd::{OsdKind, OsdState};
 use render::{
     ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test, clock_w_for_format,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
-    magnify_scale, media_pill_active_rect, media_pill_hit_test, power_popup_hit_test,
+    magnify_scale, media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x,
+    power_popup_hit_test,
     preview_close_hit, reminder_popup_hit_test, render_ai_popup, render_calendar_popup,
     render_control_popup, render_dock, render_launcher, render_media_pill, render_osd_popup,
     render_power_popup, render_preview_header, render_reminder_popup, render_scale,
@@ -504,6 +505,8 @@ struct DockApp {
     media_eq_phase: f32,
     media_paused_since: Option<Instant>,
     media_dismissed_title: Option<String>,
+    media_seek_drag_ms: Option<u64>,
+    media_fg_ticks: u8,
     tracking_media_mouse: bool,
 
     // Floating OSD pill (Volume, Brightness, Charging, Caps Lock, DND, Energy Saver, Night Light)
@@ -1215,24 +1218,8 @@ impl DockApp {
         if fs {
             return;
         }
-        // Re-evaluate floating media pill on exit from fullscreen or pause timeout (4s grace)
-        if self.media_pill_shown && !self.media.playing && !self.media_pill_hovered {
-            if self
-                .media_paused_since
-                .map(|t| t.elapsed().as_secs() >= 4)
-                .unwrap_or(true)
-            {
-                self.media_reveal_spring.set_target(0.0);
-                self.start_anim();
-            }
-        } else if !self.media_pill_shown
-            && self.floating_media_pill
-            && self.media.has_session
-            && self.media.playing
-            && self.media_dismissed_title.as_deref() != Some(self.media.title.as_str())
-        {
-            self.show_media_pill();
-        }
+        // Re-evaluate floating media pill visibility (minimized/background-only + 4s pause grace)
+        self.sync_media_pill_visibility();
 
         // Check timed reminders on 1 Hz poll (even while auto-hidden so alarms never miss!)
         if self.reminder_popups && !self.rem_open {
@@ -1702,6 +1689,7 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         self.media_pill_hovered = false;
         self.media_pill_hover = MediaPillHit::None;
+        self.media_seek_drag_ms = None;
         self.tracking_media_mouse = false;
         self.media_reveal_spring.snap(0.0);
         self.media_expand_spring.snap(0.0);
@@ -1725,6 +1713,7 @@ impl DockApp {
             &self.media,
             self.media_expand_spring.pos,
             self.media_eq_phase,
+            self.media_seek_drag_ms,
             self.media_pill_hover,
             &self.text,
         );
@@ -1747,6 +1736,120 @@ impl DockApp {
         SetWindowPos(self.media_hwnd, HWND_TOPMOST, mx, my, mw, mh, SWP_NOACTIVATE);
     }
 
+    /// Returns `true` when the user is actively looking at the media player or the exact playing browser tab
+    /// (so we hide the floating pill until they minimize it or switch to another tab/app!).
+    unsafe fn is_media_source_foreground(&self) -> bool {
+        if !self.media.has_session {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == self.dock_hwnd
+            || fg == self.media_hwnd
+            || fg == self.control_hwnd
+            || fg == self.calendar_hwnd
+            || fg == self.ai_hwnd
+            || fg == self.usage_hwnd
+            || fg == self.power_hwnd
+            || fg == self.tray_hwnd
+            || fg == self.launcher_hwnd
+        {
+            return false;
+        }
+        let fg_exe = apps::get_exe_path(fg)
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        if fg_exe.is_empty() {
+            return false;
+        }
+
+        let src = self.media.source_app.to_ascii_lowercase();
+        let is_browser_src = src.contains("chrome")
+            || src.contains("edge")
+            || src.contains("brave")
+            || src.contains("firefox")
+            || src.contains("opera")
+            || src.contains("vivaldi")
+            || src.contains("arc")
+            || src.contains("zen");
+
+        if is_browser_src {
+            let same_browser = (src.contains("chrome") && fg_exe == "chrome")
+                || (src.contains("edge") && fg_exe == "msedge")
+                || (src.contains("brave") && fg_exe == "brave")
+                || (src.contains("firefox") && fg_exe == "firefox")
+                || (src.contains("opera") && fg_exe == "opera")
+                || (src.contains("vivaldi") && fg_exe == "vivaldi")
+                || (src.contains("arc") && fg_exe == "arc")
+                || (src.contains("zen") && fg_exe == "zen");
+            if !same_browser {
+                return false;
+            }
+            let fg_title = apps::get_window_title(fg).to_ascii_lowercase();
+            let media_t = self.media.title.trim().to_ascii_lowercase();
+            if media_t.is_empty() {
+                return true;
+            }
+            let needle: String = media_t.chars().take(14).collect();
+            fg_title.contains(&needle)
+        } else if !src.is_empty() {
+            src.contains(&fg_exe) || fg_exe.contains(&src)
+        } else {
+            false
+        }
+    }
+
+    unsafe fn sync_media_pill_visibility(&mut self) {
+        if !self.floating_media_pill || self.dock_hidden_for_fullscreen {
+            self.hide_media_pill_now();
+            return;
+        }
+        if !self.media.has_session {
+            if self.media_pill_shown {
+                KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
+                self.media_reveal_spring.set_target(0.0);
+                self.start_anim();
+            }
+            return;
+        }
+
+        // Hide automatically whenever you are already looking at the playing tab/app!
+        if self.is_media_source_foreground() && !self.media_pill_hovered && self.media_seek_drag_ms.is_none() {
+            if self.media_pill_shown && self.media_reveal_spring.target > 0.5 {
+                self.media_reveal_spring.set_target(0.0);
+                self.start_anim();
+            }
+            return;
+        }
+
+        if self.media.playing {
+            self.media_paused_since = None;
+            if self.media_dismissed_title.as_deref() != Some(self.media.title.as_str()) {
+                if !self.media_pill_shown || self.media_reveal_spring.target < 0.5 {
+                    self.show_media_pill();
+                }
+            }
+        } else if self.media_pill_shown {
+            KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
+            if !self.media_pill_hovered
+                && self.media_seek_drag_ms.is_none()
+                && self
+                    .media_paused_since
+                    .map(|t| t.elapsed().as_secs() >= 4)
+                    .unwrap_or(true)
+            {
+                self.media_reveal_spring.set_target(0.0);
+                self.start_anim();
+            }
+        }
+    }
+
     unsafe fn on_media_snapshot_updated(&mut self, snap: MediaSnapshot) {
         let title_changed = snap.title != self.media.title;
         self.media = snap;
@@ -1756,27 +1859,12 @@ impl DockApp {
         if self.control_open && self.control_page == ControlPage::Main {
             self.redraw_control(None);
         }
-        if !self.floating_media_pill || self.dock_hidden_for_fullscreen {
-            self.hide_media_pill_now();
-            return;
+        if !self.media.playing && self.media_pill_shown {
+            self.media_paused_since.get_or_insert_with(Instant::now);
         }
-        if self.media.has_session {
-            if self.media.playing {
-                self.media_paused_since = None;
-                if self.media_dismissed_title.as_deref() != Some(self.media.title.as_str()) {
-                    self.show_media_pill();
-                }
-            } else {
-                KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
-                if self.media_pill_shown {
-                    self.media_paused_since.get_or_insert_with(Instant::now);
-                    self.redraw_media_pill();
-                }
-            }
-        } else if self.media_pill_shown {
-            KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
-            self.media_reveal_spring.set_target(0.0);
-            self.start_anim();
+        self.sync_media_pill_visibility();
+        if self.media_pill_shown {
+            self.redraw_media_pill();
         }
     }
 
@@ -4848,10 +4936,51 @@ unsafe extern "system" fn media_wnd_proc(
 
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
 
+        WM_LBUTTONDOWN => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            let started_seek = with_app(|app| {
+                let can_seek = app.media.duration_ms > 0;
+                if media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek)
+                    == MediaPillHit::SeekBar
+                {
+                    let frac = media_seek_frac_from_x(x);
+                    let ms = (frac * app.media.duration_ms as f32).round() as u64;
+                    app.media_seek_drag_ms = Some(ms);
+                    app.redraw_media_pill();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if started_seek {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.media_seek_drag_ms.take().is_some() && app.media_pill_shown {
+                    app.redraw_media_pill();
+                }
+            });
+            return 0;
+        }
+
         WM_MOUSEMOVE => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
+                if app.media_seek_drag_ms.is_some() && app.media.duration_ms > 0 {
+                    let frac = media_seek_frac_from_x(x);
+                    let ms = (frac * app.media.duration_ms as f32).round() as u64;
+                    app.media_seek_drag_ms = Some(ms);
+                    app.media_pill_hover = MediaPillHit::SeekBar;
+                    app.redraw_media_pill();
+                    return;
+                }
                 if !app.tracking_media_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -4867,7 +4996,8 @@ unsafe extern "system" fn media_wnd_proc(
                     app.media_expand_spring.set_target(1.0);
                     app.start_anim();
                 }
-                let h = media_pill_hit_test(x, y, app.media_expand_spring.pos);
+                let can_seek = app.media.duration_ms > 0;
+                let h = media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek);
                 if h != app.media_pill_hover {
                     app.media_pill_hover = h;
                     app.redraw_media_pill();
@@ -4879,6 +5009,9 @@ unsafe extern "system" fn media_wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.tracking_media_mouse = false;
+                if app.media_seek_drag_ms.is_some() {
+                    return;
+                }
                 app.media_pill_hovered = false;
                 app.media_pill_hover = MediaPillHit::None;
                 app.media_expand_spring.set_target(0.0);
@@ -4894,11 +5027,12 @@ unsafe extern "system" fn media_wnd_proc(
             let interactive = with_app_ref(|app| {
                 matches!(
                     app.media_pill_hover,
-                    MediaPillHit::Prev
+                    MediaPillHit::SeekBar
+                        | MediaPillHit::Prev
                         | MediaPillHit::PlayPause
                         | MediaPillHit::Next
                         | MediaPillHit::Dismiss
-                )
+                ) || app.media_seek_drag_ms.is_some()
             })
             .unwrap_or(false);
             let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
@@ -4909,9 +5043,41 @@ unsafe extern "system" fn media_wnd_proc(
         WM_LBUTTONUP => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            let finished_seek = with_app(|app| {
+                if let Some(target_ms) = app.media_seek_drag_ms.take() {
+                    let frac = media_seek_frac_from_x(x);
+                    let final_ms = if app.media.duration_ms > 0 {
+                        (frac * app.media.duration_ms as f32).round() as u64
+                    } else {
+                        target_ms
+                    };
+                    app.media.position_ms = final_ms;
+                    app.media.pos_updated_ft = 0;
+                    app.redraw_media_pill();
+                    app.trigger_media_action(MediaAction::SeekMs(final_ms));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if finished_seek {
+                ReleaseCapture();
+                return 0;
+            }
+
             with_app(|app| {
-                let hit = media_pill_hit_test(x, y, app.media_expand_spring.pos);
+                let can_seek = app.media.duration_ms > 0;
+                let hit = media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek);
                 match hit {
+                    MediaPillHit::SeekBar => {
+                        let frac = media_seek_frac_from_x(x);
+                        let target_ms = (frac * app.media.duration_ms as f32).round() as u64;
+                        app.media.position_ms = target_ms;
+                        app.media.pos_updated_ft = 0;
+                        app.redraw_media_pill();
+                        app.trigger_media_action(MediaAction::SeekMs(target_ms));
+                    }
                     MediaPillHit::Prev => {
                         app.trigger_media_action(MediaAction::Prev);
                     }
@@ -6768,7 +6934,13 @@ unsafe extern "system" fn dock_wnd_proc(
             } else if wparam == TIMER_POLL {
                 with_app(|app| app.refresh_data());
             } else if wparam == TIMER_PEEK {
-                with_app(|app| app.check_auto_hide());
+                with_app(|app| {
+                    app.check_auto_hide();
+                    app.media_fg_ticks = app.media_fg_ticks.wrapping_add(1);
+                    if app.media_fg_ticks % 4 == 0 && app.floating_media_pill && app.media.has_session {
+                        app.sync_media_pill_visibility();
+                    }
+                });
             } else if wparam == TIMER_VOL_CLICK {
                 KillTimer(hwnd, TIMER_VOL_CLICK);
                 with_app(|app| {
@@ -7768,6 +7940,8 @@ fn main() {
                 media_eq_phase: 0.0,
                 media_paused_since: None,
                 media_dismissed_title: None,
+                media_seek_drag_ms: None,
+                media_fg_ticks: 0,
                 tracking_media_mouse: false,
                 osd: OsdState::new(),
                 osd_shown: false,
@@ -8025,6 +8199,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         playing: true,
         title: "Midnight City".to_string(),
         artist: "M83".to_string(),
+        ..MediaSnapshot::default()
     };
     let no_media = MediaSnapshot::default();
     let demo_speed = SpeedTestSnapshot {
@@ -8529,11 +8704,24 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             playing: true,
             title: "Midnight City (Live Session)".to_string(),
             artist: "M83 · Spotify".to_string(),
+            source_app: "Spotify".to_string(),
+            start_ticks: 0,
+            duration_ms: 243_000,
+            position_ms: 102_000,
+            pos_updated_ft: 0,
         };
-        render_media_pill(&mut media_exp_buf, &demo_media, 1.0, 1.3, MediaPillHit::PlayPause, &text);
+        render_media_pill(
+            &mut media_exp_buf,
+            &demo_media,
+            1.0,
+            1.3,
+            None,
+            MediaPillHit::PlayPause,
+            &text,
+        );
         render_osd_popup(&mut osd_buf, &OsdKind::NumLock { on: true }, &text);
 
-        let h4 = scale_px(640);
+        let h4 = scale_px(660);
         let dock_y4 = h4 - dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg4 = make_bg_h(h4);
         composite(&mut bg4, w, h4, &ai_mon_buf, ai_pw, ai_ph, scale_px(44), dock_y4 + pill_y_p - ai_ph - scale_px(6));

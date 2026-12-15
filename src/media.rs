@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{FILETIME, HWND};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
 };
@@ -24,6 +25,53 @@ pub struct MediaSnapshot {
     pub playing: bool,
     pub title: String,
     pub artist: String,
+    pub source_app: String,   // e.g. "Chrome", "MSEdge", "SpotifyAB.SpotifyMusic..."
+    pub start_ticks: i64,     // 100ns ticks (usually 0)
+    pub duration_ms: u64,     // total length in ms (0 if live stream / unknown)
+    pub position_ms: u64,     // position in ms at pos_updated_ft
+    pub pos_updated_ft: i64,  // UTC FILETIME (100ns ticks since 1601-01-01)
+}
+
+impl MediaSnapshot {
+    /// Returns the smoothly interpolated current playback position in milliseconds (0 WinRT calls!).
+    pub fn live_position_ms(&self) -> u64 {
+        if self.duration_ms == 0 {
+            return 0;
+        }
+        if !self.playing || self.pos_updated_ft <= 0 {
+            return self.position_ms.min(self.duration_ms);
+        }
+        let now_ft = current_filetime_i64();
+        let delta_ms = if now_ft > self.pos_updated_ft {
+            ((now_ft - self.pos_updated_ft) / 10_000) as u64
+        } else {
+            0
+        };
+        self.position_ms.saturating_add(delta_ms).min(self.duration_ms)
+    }
+}
+
+pub fn format_media_time(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn current_filetime_i64() -> i64 {
+    unsafe {
+        let mut ft = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        GetSystemTimeAsFileTime(&mut ft);
+        ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -31,6 +79,7 @@ pub enum MediaAction {
     Prev,
     TogglePlayPause,
     Next,
+    SeekMs(u64),
 }
 
 const IID_IASYNC_INFO: GUID = GUID {
@@ -204,6 +253,14 @@ unsafe fn read_media_snapshot_inner(cb: &CombaseMediaProcs) -> MediaSnapshot {
     if let Some(session) = get_current_smtc_session(cb) {
         let svtbl = *(session as *const *const usize);
 
+        // 0. get_SourceAppUserModelId (slot 6) -> identifies Chrome / Edge / Spotify / VLC
+        let get_src: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*svtbl.add(6));
+        let mut hs_src: *mut c_void = null_mut();
+        if get_src(session, &mut hs_src) >= 0 {
+            snap.source_app = hstr_to_string(cb, hs_src);
+        }
+
         // 1. PlaybackInfo -> Playing vs Paused (slot 9)
         let get_pb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
             std::mem::transmute(*svtbl.add(9));
@@ -220,7 +277,38 @@ unsafe fn read_media_snapshot_inner(cb: &CombaseMediaProcs) -> MediaSnapshot {
             com_release(pb);
         }
 
-        // 2. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
+        // 2. GetTimelineProperties (slot 8) -> StartTime(6), EndTime(7), Position(10), LastUpdatedTime(11)
+        let get_tl: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*svtbl.add(8));
+        let mut tl: *mut c_void = null_mut();
+        if get_tl(session, &mut tl) >= 0 && !tl.is_null() {
+            let tvtbl = *(tl as *const *const usize);
+            let get_start: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*tvtbl.add(6));
+            let get_end: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*tvtbl.add(7));
+            let get_pos: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*tvtbl.add(10));
+            let get_upd: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*tvtbl.add(11));
+            let mut st = 0i64;
+            let mut en = 0i64;
+            let mut pos = 0i64;
+            let mut upd = 0i64;
+            let _ = get_start(tl, &mut st);
+            let _ = get_end(tl, &mut en);
+            let _ = get_pos(tl, &mut pos);
+            let _ = get_upd(tl, &mut upd);
+            if en > st {
+                snap.start_ticks = st;
+                snap.duration_ms = ((en - st) / 10_000) as u64;
+                snap.position_ms = ((pos - st).max(0) / 10_000) as u64;
+                snap.pos_updated_ft = if upd > 0 { upd } else { current_filetime_i64() };
+            }
+            com_release(tl);
+        }
+
+        // 3. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
         let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
             std::mem::transmute(*svtbl.add(7));
         let mut op: *mut c_void = null_mut();
@@ -378,7 +466,34 @@ unsafe fn send_media_vk(vk: u16) {
     );
 }
 
-/// Triggers Prev / Play-Pause / Next directly via WinRT SMTC (fallback: native media keys).
+unsafe fn winrt_bool_result(op: *mut c_void) -> bool {
+    if !winrt_wait_async(op, 260) {
+        return false;
+    }
+    let ovtbl = *(op as *const *const usize);
+    let get_res: unsafe extern "system" fn(*mut c_void, *mut u8) -> i32 =
+        std::mem::transmute(*ovtbl.add(8));
+    let mut res: u8 = 0;
+    get_res(op, &mut res) >= 0 && res != 0
+}
+
+unsafe fn try_seek_session(session: *mut c_void, target_ticks: i64) -> bool {
+    let svtbl = *(session as *const *const usize);
+    // Slot 24: TryChangePlaybackPositionAsync(int64 requestedPlaybackPosition, IAsyncOperation<bool>**)
+    let seek_fn: unsafe extern "system" fn(*mut c_void, i64, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*svtbl.add(24));
+    let mut op: *mut c_void = null_mut();
+    let mut ok = false;
+    if seek_fn(session, target_ticks, &mut op) >= 0 && !op.is_null() {
+        ok = winrt_bool_result(op);
+        com_release(op);
+    }
+    ok
+}
+
+/// Triggers Prev / Play-Pause / Next / Exact Seek directly via WinRT SMTC.
+/// On standalone YouTube videos where Prev/Next has no queue track (`GetResults == false`),
+/// Prev gracefully jumps back 10s (or to 0:00) and Next jumps forward 10s so both buttons ALWAYS work!
 pub fn send_media_action(action: MediaAction) {
     let mut handled = false;
     if let Some(cb) = combase_media_procs() {
@@ -391,17 +506,55 @@ pub fn send_media_action(action: MediaAction) {
             }
             if let Some(session) = get_current_smtc_session(cb) {
                 let svtbl = *(session as *const *const usize);
-                let slot = match action {
-                    MediaAction::Next => 16,
-                    MediaAction::Prev => 17,
-                    MediaAction::TogglePlayPause => 20,
-                };
-                let act_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                    std::mem::transmute(*svtbl.add(slot));
-                let mut op: *mut c_void = null_mut();
-                if act_fn(session, &mut op) >= 0 && !op.is_null() {
-                    handled = winrt_wait_async(op, 220);
-                    com_release(op);
+                match action {
+                    MediaAction::SeekMs(pos_ms) => {
+                        // Read start_ticks so relative seeking is exact
+                        let mut st = 0i64;
+                        let get_tl: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                            std::mem::transmute(*svtbl.add(8));
+                        let mut tl: *mut c_void = null_mut();
+                        if get_tl(session, &mut tl) >= 0 && !tl.is_null() {
+                            let tvtbl = *(tl as *const *const usize);
+                            let get_start: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                                std::mem::transmute(*tvtbl.add(6));
+                            let _ = get_start(tl, &mut st);
+                            com_release(tl);
+                        }
+                        handled = try_seek_session(session, st.saturating_add((pos_ms as i64) * 10_000));
+                    }
+                    MediaAction::Next | MediaAction::Prev | MediaAction::TogglePlayPause => {
+                        let slot = match action {
+                            MediaAction::Next => 16,
+                            MediaAction::Prev => 17,
+                            MediaAction::TogglePlayPause => 20,
+                            MediaAction::SeekMs(_) => 20,
+                        };
+                        let act_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                            std::mem::transmute(*svtbl.add(slot));
+                        let mut op: *mut c_void = null_mut();
+                        if act_fn(session, &mut op) >= 0 && !op.is_null() {
+                            handled = winrt_bool_result(op);
+                            com_release(op);
+                        }
+
+                        // If Prev/Next returned false (e.g., standalone YouTube video with no playlist track),
+                        // seek -10s / +10s natively so the buttons always respond usefully!
+                        if !handled && matches!(action, MediaAction::Prev | MediaAction::Next) {
+                            let snap = read_media_snapshot_inner(cb);
+                            if snap.duration_ms > 0 {
+                                let cur_ms = snap.live_position_ms();
+                                let new_ms = if action == MediaAction::Prev {
+                                    cur_ms.saturating_sub(10_000)
+                                } else {
+                                    (cur_ms + 10_000).min(snap.duration_ms.saturating_sub(1000))
+                                };
+                                handled = try_seek_session(
+                                    session,
+                                    snap.start_ticks.saturating_add((new_ms as i64) * 10_000),
+                                );
+                            }
+                        }
+                    }
                 }
                 com_release(session);
             }
@@ -412,12 +565,12 @@ pub fn send_media_action(action: MediaAction) {
     }
     if !handled {
         unsafe {
-            let vk: u16 = match action {
-                MediaAction::Next => 0xB0,            // VK_MEDIA_NEXT_TRACK
-                MediaAction::Prev => 0xB1,            // VK_MEDIA_PREV_TRACK
-                MediaAction::TogglePlayPause => 0xB3, // VK_MEDIA_PLAY_PAUSE
-            };
-            send_media_vk(vk);
+            match action {
+                MediaAction::Next => send_media_vk(0xB0),            // VK_MEDIA_NEXT_TRACK
+                MediaAction::Prev => send_media_vk(0xB1),            // VK_MEDIA_PREV_TRACK
+                MediaAction::TogglePlayPause => send_media_vk(0xB3), // VK_MEDIA_PLAY_PAUSE
+                MediaAction::SeekMs(_) => {}
+            }
         }
     }
 }

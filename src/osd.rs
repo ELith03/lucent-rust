@@ -12,6 +12,7 @@ pub enum OsdKind {
     Brightness { pct: u32 },
     Charging { plugged: bool, pct: u32 },
     CapsLock { on: bool },
+    NumLock { on: bool },
     Dnd { on: bool },
     EnergySaver { on: bool },
     NightLight { on: bool },
@@ -22,7 +23,6 @@ pub struct OsdState {
     pub kind: Option<OsdKind>,
     pub spring: Spring, // 0.0 = hidden below/transparent, 1.0 = fully revealed
     pub expires_at: Instant,
-    pub last_caps_on: bool,
     pub last_charging: bool,
     pub last_vol: (u32, bool),
     pub initialized: bool,
@@ -36,7 +36,6 @@ impl OsdState {
             kind: None,
             spring: Spring::osd(0.0),
             expires_at: now,
-            last_caps_on: false,
             last_charging: false,
             last_vol: (50, false),
             initialized: false,
@@ -51,20 +50,20 @@ impl OsdState {
     }
 
     /// Advances OSD visibility timer and spring physics.
-    /// Returns `(is_animating_or_visible, just_finished_hiding)`.
-    pub fn step(&mut self, dt: f32) -> (bool, bool) {
+    /// Returns `(is_active, spring_moved, just_finished_hiding)`.
+    pub fn step(&mut self, dt: f32) -> (bool, bool, bool) {
         if !self.active {
-            return (false, false);
+            return (false, false, false);
         }
         if self.spring.target > 0.5 && Instant::now() >= self.expires_at {
             self.spring.set_target(0.0);
         }
-        let _ = self.spring.step(dt);
+        let moved = self.spring.step(dt);
         if self.spring.target < 0.5 && self.spring.pos <= 0.02 && self.spring.is_settled() {
             self.active = false;
             self.spring.snap(0.0);
-            return (false, true);
+            return (false, false, true);
         }
-        (true, false)
+        (true, moved, false)
     }
 }

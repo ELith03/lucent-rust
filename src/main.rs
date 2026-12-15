@@ -1,9 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod aimonitor;
 mod apps;
 mod autostart;
 mod calendar;
-mod clipboard;
 mod media;
 mod osd;
 mod render;
@@ -22,25 +22,25 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota, QuotaBar};
 use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
 use calendar::{
     add_minutes_to_datetime, build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer,
     ReminderItem, Ymd,
 };
-use clipboard::{ClipboardHistory, WM_CLIPBOARDUPDATE_MSG};
 use media::{MediaAction, MediaSnapshot};
 use osd::{OsdKind, OsdState};
 use render::{
-    brightness_pct_from_x, calendar_popup_hit_test, clip_popup_hit_test, clock_w_for_format,
+    ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test, clock_w_for_format,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
     magnify_scale, power_popup_hit_test, preview_close_hit, reminder_popup_hit_test,
-    render_calendar_popup, render_clip_popup, render_control_popup, render_dock, render_launcher,
+    render_ai_popup, render_calendar_popup, render_control_popup, render_dock, render_launcher,
     render_osd_popup, render_power_popup, render_preview_header, render_reminder_popup,
     render_scale, render_tray_popup, render_usage_popup, render_winlist_popup, scale_px,
     set_render_scale, tray_popup_hit_test, tray_popup_size, usage_popup_hit_test,
-    winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage, ClipHit, ControlHit,
-    ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, ReminderPopupHit, TextPainter,
-    UsageHit, WinListHit, CAL_H, CAL_W, CLIP_H, CLIP_MAX_ROWS, CLIP_W, CTRL_H_COMPACT,
+    winlist_popup_hit_test, winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage,
+    ControlHit, ControlPage, DockHit, DockMetrics, GrokField, LauncherHit, PowerHit,
+    ReminderPopupHit, TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
     CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, OSD_H, OSD_W, POWER_H,
     POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
 };
@@ -74,7 +74,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -104,11 +104,18 @@ const WM_TOGGLE_LAUNCHER: u32 = WM_USER + 10;
 const WM_EMERGENCY_RESTORE: u32 = WM_USER + 11;
 const WM_OSD_HOTKEY: u32 = WM_USER + 12;
 const WM_MEDIA_READY: u32 = WM_USER + 15;
+const WM_AI_READY: u32 = WM_USER + 16;
 
 static LATEST_MEDIA: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
 
 fn latest_media_slot() -> &'static Mutex<MediaSnapshot> {
     LATEST_MEDIA.get_or_init(|| Mutex::new(MediaSnapshot::default()))
+}
+
+static LATEST_AI: OnceLock<Mutex<Vec<(usize, ProviderQuota)>>> = OnceLock::new();
+
+fn latest_ai_slot() -> &'static Mutex<Vec<(usize, ProviderQuota)>> {
+    LATEST_AI.get_or_init(|| Mutex::new(Vec::new()))
 }
 const WM_CTRL_REFRESH: u32 = WM_USER + 12;
 const WM_SPEED_UPDATE: u32 = WM_USER + 13;
@@ -161,7 +168,6 @@ const TIMER_SINGLE_PREVIEW: usize = 7;
 const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
 const TIMER_STATS_CLICK: usize = 10;
-const TIMER_CLIP_FLASH: usize = 11;
 
 const CMD_TB_HIDDEN: usize = 2001;
 const CMD_TB_AUTOHIDE: usize = 2002;
@@ -342,7 +348,7 @@ enum PopupAnimKind {
     Power,
     Control,
     Calendar,
-    Clip,
+    Ai,
     Usage,
     WinList,
 }
@@ -354,7 +360,7 @@ struct DockApp {
     power_hwnd: HWND,
     control_hwnd: HWND,
     calendar_hwnd: HWND,
-    clip_hwnd: HWND,
+    ai_hwnd: HWND,
     usage_hwnd: HWND,
     osd_hwnd: HWND,
     rem_hwnd: HWND,
@@ -488,14 +494,20 @@ struct DockApp {
     osd: OsdState,
     osd_shown: bool,
 
-    // Clipboard History popup state (event-driven WM_CLIPBOARDUPDATE)
-    clip_open: bool,
-    last_clip_close: Instant,
-    clip_hover: ClipHit,
-    clip_scroll: usize,
-    clip_copied_flash: Option<usize>,
-    tracking_clip_mouse: bool,
-    clipboard: ClipboardHistory,
+    // AI Limit Monitor popup state (on-demand async fetch, 0% idle network & RAM)
+    ai_open: bool,
+    last_ai_close: Instant,
+    ai_page: AiPage,
+    ai_hover: AiHit,
+    ai_scroll: usize,
+    ai_gen: usize,
+    tracking_ai_mouse: bool,
+    ai_cfg: AiMonitorConfig,
+    ai_auth: [AuthStatus; 4],
+    ai_quotas: [ProviderQuota; 4],
+    grok_field: GrokField,
+    grok_team_draft: String,
+    grok_key_draft: String,
 
     // Screen Time Today popup state (1 Hz AFK-aware active app tracker)
     usage_open: bool,
@@ -540,7 +552,7 @@ struct DockApp {
     power_dib: DibSurface,
     control_dib: DibSurface,
     calendar_dib: DibSurface,
-    clip_dib: DibSurface,
+    ai_dib: DibSurface,
     usage_dib: DibSurface,
     osd_dib: DibSurface,
     rem_dib: DibSurface,
@@ -782,7 +794,7 @@ impl DockApp {
             || self.power_open
             || self.control_open
             || self.calendar_open
-            || self.clip_open
+            || self.ai_open
             || self.usage_open
             || self.winlist_open
     }
@@ -841,7 +853,7 @@ impl DockApp {
             || self.power_open
             || self.control_open
             || self.calendar_open
-            || self.clip_open
+            || self.ai_open
             || self.usage_open
             || self.winlist_open
             || (self.preview_open && self.preview_from_dock)
@@ -1055,7 +1067,7 @@ impl DockApp {
                 self.power_open,
                 self.control_open,
                 self.calendar_open,
-                self.clip_open,
+                self.ai_open,
                 self.usage_open,
                 focus_mmss.as_deref(),
                 self.winlist_open || self.preview_from_dock,
@@ -1141,7 +1153,7 @@ impl DockApp {
             self.power_hwnd,
             self.control_hwnd,
             self.calendar_hwnd,
-            self.clip_hwnd,
+            self.ai_hwnd,
             self.usage_hwnd,
             self.osd_hwnd,
             self.rem_hwnd,
@@ -1161,7 +1173,7 @@ impl DockApp {
                 self.close_power();
                 self.close_control();
                 self.close_calendar();
-                self.close_clip();
+                self.close_ai();
                 self.close_usage();
                 self.close_winlist();
                 self.cancel_vol_click();
@@ -1271,7 +1283,7 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
         self.screen_rect = primary_monitor_rect();
@@ -1374,8 +1386,8 @@ impl DockApp {
                 PopupAnimKind::Calendar if self.calendar_open => {
                     push_dib_alpha(self.calendar_hwnd, &self.calendar_dib, pos, alpha);
                 }
-                PopupAnimKind::Clip if self.clip_open => {
-                    push_dib_alpha(self.clip_hwnd, &self.clip_dib, pos, alpha);
+                PopupAnimKind::Ai if self.ai_open => {
+                    push_dib_alpha(self.ai_hwnd, &self.ai_dib, pos, alpha);
                 }
                 PopupAnimKind::Usage if self.usage_open => {
                     push_dib_alpha(self.usage_hwnd, &self.usage_dib, pos, alpha);
@@ -1394,17 +1406,20 @@ impl DockApp {
             }
         }
 
-        // Dynamic-Island Floating OSD pill spring animation + auto-hide & DIB free!
+        // Dynamic-Island Floating OSD pill spring animation + auto-hide & DIB/cache free!
         if self.osd.active {
-            let (still_active, just_finished) = self.osd.step(dt);
+            let (still_active, moved, just_finished) = self.osd.step(dt);
             if just_finished {
                 if self.osd_shown {
                     self.osd_shown = false;
                     ShowWindow(self.osd_hwnd, SW_HIDE);
                 }
                 self.osd_dib.destroy();
+                render::clear_osd_glass_cache();
             } else if still_active {
-                self.sync_osd_window();
+                if moved {
+                    self.sync_osd_window();
+                }
                 settled = false;
             }
         }
@@ -1450,16 +1465,21 @@ impl DockApp {
         if self.dock_hidden_for_fullscreen {
             return;
         }
-        let ow = scale_px(OSD_W);
-        let oh = scale_px(OSD_H);
-        self.osd_dib.ensure(ow, oh);
-        if self.osd_dib.bits.is_null() {
-            return;
+        let same_content = self.osd_shown && self.osd.kind.as_ref() == Some(&kind);
+        if !same_content {
+            let ow = scale_px(OSD_W);
+            let oh = scale_px(OSD_H);
+            self.osd_dib.ensure(ow, oh);
+            if self.osd_dib.bits.is_null() {
+                return;
+            }
+            let out = std::slice::from_raw_parts_mut(self.osd_dib.bits, (ow * oh * 4) as usize);
+            render_osd_popup(out, &kind, &self.text);
         }
-        let out = std::slice::from_raw_parts_mut(self.osd_dib.bits, (ow * oh * 4) as usize);
-        render_osd_popup(out, &kind, &self.text);
         self.osd.show(kind, duration_ms);
-        self.sync_osd_window();
+        if !same_content || !self.osd.spring.is_settled() {
+            self.sync_osd_window();
+        }
         if !self.osd_shown {
             self.osd_shown = true;
             ShowWindow(self.osd_hwnd, SW_SHOWNOACTIVATE);
@@ -1633,7 +1653,7 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
         if self.search_index.is_empty() {
@@ -1703,7 +1723,7 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
         self.tray_entries = apps::collect_tray_entries();
@@ -1785,7 +1805,7 @@ impl DockApp {
         self.close_tray();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
@@ -1980,7 +2000,7 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
         self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
@@ -2245,7 +2265,7 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_control();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.close_winlist();
 
@@ -2419,17 +2439,71 @@ impl DockApp {
         }
     }
 
-    // ------------------------------------------------------------ Liquid-Glass Clipboard History Popup
+    // ------------------------------------------------------------ Liquid-Glass AI Limit Monitor Popup
 
-    unsafe fn toggle_clip(&mut self) {
-        if self.clip_open {
-            self.close_clip();
-        } else if self.last_clip_close.elapsed().as_millis() > 220 {
-            self.open_clip();
+    unsafe fn toggle_ai(&mut self) {
+        if self.ai_open {
+            self.close_ai();
+        } else if self.last_ai_close.elapsed().as_millis() > 220 {
+            self.open_ai();
         }
     }
 
-    unsafe fn open_clip(&mut self) {
+    fn refresh_ai_auth_badges(&mut self) {
+        for p in AiProvider::ALL {
+            self.ai_auth[p.idx()] = aimonitor::detect_auth(p, &self.ai_cfg);
+        }
+    }
+
+    unsafe fn refresh_ai_providers(&mut self, force: bool) {
+        self.refresh_ai_auth_badges();
+        let enabled = self.ai_cfg.enabled_providers();
+        if enabled.is_empty() {
+            return;
+        }
+        self.ai_gen = self.ai_gen.wrapping_add(1).max(1);
+        let gen = self.ai_gen;
+        let hwnd_raw = self.ai_hwnd as isize;
+        let mut any_started = false;
+
+        for p in enabled {
+            let idx = p.idx();
+            let min_age_secs = if p == AiProvider::Claude {
+                if force { 30 } else { 60 }
+            } else if force {
+                0
+            } else {
+                60
+            };
+            let fresh = self.ai_quotas[idx]
+                .fetched_at
+                .map(|t| t.elapsed().as_secs() < min_age_secs)
+                .unwrap_or(false);
+            if fresh && !self.ai_quotas[idx].loading {
+                continue;
+            }
+            self.ai_quotas[idx].loading = true;
+            self.ai_quotas[idx].error = None;
+            any_started = true;
+
+            let cfg_clone = self.ai_cfg.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("lucent-ai-{}", p.id_str()))
+                .spawn(move || {
+                    let q = aimonitor::fetch_provider(p, &cfg_clone);
+                    if let Ok(mut g) = latest_ai_slot().lock() {
+                        g.push((gen, q));
+                    }
+                    PostMessageW(hwnd_raw as HWND, WM_AI_READY, gen, 0);
+                });
+        }
+
+        if any_started && self.ai_open {
+            self.redraw_ai(None);
+        }
+    }
+
+    unsafe fn open_ai(&mut self) {
         self.close_launcher();
         self.close_tray();
         self.close_power();
@@ -2438,21 +2512,27 @@ impl DockApp {
         self.close_usage();
         self.close_winlist();
 
-        self.clip_hover = ClipHit::None;
-        self.clip_scroll = 0;
-        self.clip_copied_flash = None;
-        self.tracking_clip_mouse = false;
-        self.clip_open = true;
+        self.refresh_ai_auth_badges();
+        self.ai_page = if self.ai_cfg.any_enabled() {
+            AiPage::Monitor
+        } else {
+            AiPage::Setup
+        };
+        self.ai_hover = AiHit::None;
+        self.ai_scroll = 0;
+        self.grok_field = GrokField::None;
+        self.tracking_ai_mouse = false;
+        self.ai_open = true;
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
         self.dock_slide_spring.snap(0.0);
 
-        let cw = scale_px(CLIP_W);
-        let ch = scale_px(CLIP_H);
+        let cw = scale_px(AI_W);
+        let ch = scale_px(AI_H);
         let (dx, dy) = self.dock_origin();
         let anchor_cx = dx
-            + ((self.metrics.clip_rect[0] + self.metrics.clip_rect[2] * 0.5) * self.ui_scale)
+            + ((self.metrics.ai_rect[0] + self.metrics.ai_rect[2] * 0.5) * self.ui_scale)
                 .round() as i32;
         let cx = (anchor_cx - cw / 2).clamp(
             self.screen_rect.left + 8,
@@ -2461,47 +2541,55 @@ impl DockApp {
         let cy =
             (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
 
-        SetWindowPos(self.clip_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
-        self.redraw_clip(Some((cx, cy)));
-        ShowWindow(self.clip_hwnd, SW_SHOW);
-        SetForegroundWindow(self.clip_hwnd);
-        self.start_popup_spring(PopupAnimKind::Clip, (cx, cy));
+        SetWindowPos(self.ai_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
+        self.redraw_ai(Some((cx, cy)));
+        ShowWindow(self.ai_hwnd, SW_SHOW);
+        SetForegroundWindow(self.ai_hwnd);
+        self.start_popup_spring(PopupAnimKind::Ai, (cx, cy));
         self.redraw_dock();
+
+        if self.ai_page == AiPage::Monitor {
+            self.refresh_ai_providers(false);
+        }
     }
 
-    unsafe fn close_clip(&mut self) {
-        if !self.clip_open {
+    unsafe fn close_ai(&mut self) {
+        if !self.ai_open {
             return;
         }
-        self.clip_open = false;
-        self.clip_hover = ClipHit::None;
-        self.clip_copied_flash = None;
-        self.tracking_clip_mouse = false;
-        self.last_clip_close = Instant::now();
-        KillTimer(self.dock_hwnd, TIMER_CLIP_FLASH);
-        ShowWindow(self.clip_hwnd, SW_HIDE);
-        self.clip_dib.destroy();
+        self.ai_open = false;
+        self.ai_hover = AiHit::None;
+        self.grok_field = GrokField::None;
+        self.tracking_ai_mouse = false;
+        self.last_ai_close = Instant::now();
+        ShowWindow(self.ai_hwnd, SW_HIDE);
+        self.ai_dib.destroy();
         self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
-    unsafe fn redraw_clip(&mut self, pos: Option<(i32, i32)>) {
-        let cw = scale_px(CLIP_W);
-        let ch = scale_px(CLIP_H);
-        self.clip_dib.ensure(cw, ch);
-        if self.clip_dib.bits.is_null() {
+    unsafe fn redraw_ai(&mut self, pos: Option<(i32, i32)>) {
+        let cw = scale_px(AI_W);
+        let ch = scale_px(AI_H);
+        self.ai_dib.ensure(cw, ch);
+        if self.ai_dib.bits.is_null() {
             return;
         }
-        let out = std::slice::from_raw_parts_mut(self.clip_dib.bits, (cw * ch * 4) as usize);
-        render_clip_popup(
+        let out = std::slice::from_raw_parts_mut(self.ai_dib.bits, (cw * ch * 4) as usize);
+        render_ai_popup(
             out,
-            &self.clipboard.items,
-            self.clip_scroll,
-            self.clip_hover,
-            self.clip_copied_flash,
+            self.ai_page,
+            &self.ai_cfg,
+            self.ai_auth,
+            &self.ai_quotas,
+            self.ai_scroll,
+            self.grok_field,
+            &self.grok_team_draft,
+            &self.grok_key_draft,
+            self.ai_hover,
             &self.text,
         );
-        push_dib(self.clip_hwnd, &self.clip_dib, pos);
+        push_dib(self.ai_hwnd, &self.ai_dib, pos);
     }
 
     // ------------------------------------------------------------ Liquid-Glass Screen Time Today Popup
@@ -2520,7 +2608,7 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_winlist();
 
         self.usage_hover = UsageHit::None;
@@ -2595,7 +2683,7 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
-        self.close_clip();
+        self.close_ai();
         self.close_usage();
         self.cancel_winlist_hover();
 
@@ -3117,9 +3205,7 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
         KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
-        KillTimer(self.dock_hwnd, TIMER_CLIP_FLASH);
         self.screentime.save();
-        clipboard::unregister_listener(self.dock_hwnd);
         self.stop_speed_test();
         self.close_preview();
         self.animating = false;
@@ -3136,7 +3222,7 @@ impl DockApp {
             self.power_hwnd,
             self.control_hwnd,
             self.calendar_hwnd,
-            self.clip_hwnd,
+            self.ai_hwnd,
             self.usage_hwnd,
             self.osd_hwnd,
             self.rem_hwnd,
@@ -3152,7 +3238,7 @@ impl DockApp {
         self.power_hwnd = null_mut();
         self.control_hwnd = null_mut();
         self.calendar_hwnd = null_mut();
-        self.clip_hwnd = null_mut();
+        self.ai_hwnd = null_mut();
         self.usage_hwnd = null_mut();
         self.osd_hwnd = null_mut();
         self.rem_hwnd = null_mut();
@@ -3171,7 +3257,7 @@ impl DockApp {
         self.power_dib.destroy();
         self.control_dib.destroy();
         self.calendar_dib.destroy();
-        self.clip_dib.destroy();
+        self.ai_dib.destroy();
         self.usage_dib.destroy();
         self.osd_dib.destroy();
         self.rem_dib.destroy();
@@ -3990,7 +4076,7 @@ unsafe extern "system" fn calendar_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-unsafe extern "system" fn clip_wnd_proc(
+unsafe extern "system" fn ai_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -3999,37 +4085,159 @@ unsafe extern "system" fn clip_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
-                with_app(|app| app.close_clip());
+                with_app(|app| app.close_ai());
             }
             return 0;
         }
-        WM_KEYDOWN => {
-            if wparam as u16 == VK_ESCAPE {
-                with_app(|app| app.close_clip());
-            }
-            return 0;
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as u16 as i16) as i32;
+
+        WM_AI_READY => {
+            let drained: Vec<(usize, ProviderQuota)> = latest_ai_slot()
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
             with_app(|app| {
-                let max_sc = app.clipboard.items.len().saturating_sub(CLIP_MAX_ROWS);
-                let next = if delta > 0 {
-                    app.clip_scroll.saturating_sub(1)
-                } else {
-                    (app.clip_scroll + 1).min(max_sc)
-                };
-                if next != app.clip_scroll {
-                    app.clip_scroll = next;
-                    app.redraw_clip(None);
+                let mut changed = false;
+                for (gen, q) in drained {
+                    if gen == app.ai_gen {
+                        let idx = q.provider.idx();
+                        app.ai_quotas[idx] = q;
+                        changed = true;
+                    }
+                }
+                if changed && app.ai_open {
+                    app.redraw_ai(None);
                 }
             });
             return 0;
         }
+
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            with_app(|app| {
+                if app.ai_page == AiPage::GrokConfig && app.grok_field != GrokField::None {
+                    match vk {
+                        VK_ESCAPE => {
+                            app.grok_field = GrokField::None;
+                            app.redraw_ai(None);
+                        }
+                        VK_BACK => {
+                            let buf = match app.grok_field {
+                                GrokField::TeamId => &mut app.grok_team_draft,
+                                GrokField::MgmtKey => &mut app.grok_key_draft,
+                                GrokField::None => return,
+                            };
+                            if buf.pop().is_some() {
+                                app.redraw_ai(None);
+                            }
+                        }
+                        VK_RETURN => {
+                            if app.grok_field == GrokField::TeamId {
+                                app.grok_field = GrokField::MgmtKey;
+                                app.redraw_ai(None);
+                            } else {
+                                app.ai_cfg.xai_team_id = app.grok_team_draft.trim().to_string();
+                                app.ai_cfg.xai_mgmt_key = app.grok_key_draft.trim().to_string();
+                                if !app.ai_cfg.xai_team_id.is_empty()
+                                    && !app.ai_cfg.xai_mgmt_key.is_empty()
+                                {
+                                    app.ai_cfg.enabled[AiProvider::Grok.idx()] = true;
+                                    aimonitor::save_config(&app.ai_cfg);
+                                    app.refresh_ai_auth_badges();
+                                    app.grok_field = GrokField::None;
+                                    app.ai_page = AiPage::Monitor;
+                                    app.ai_hover = AiHit::None;
+                                    app.redraw_ai(None);
+                                    app.refresh_ai_providers(true);
+                                }
+                            }
+                        }
+                        0x56 if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                            if let Some(clip) = read_clipboard_text(hwnd) {
+                                let buf = match app.grok_field {
+                                    GrokField::TeamId => &mut app.grok_team_draft,
+                                    GrokField::MgmtKey => &mut app.grok_key_draft,
+                                    GrokField::None => return,
+                                };
+                                for c in clip.trim().chars() {
+                                    if buf.len() >= 160 {
+                                        break;
+                                    }
+                                    if c > ' ' && c != '\x7F' {
+                                        buf.push(c);
+                                    }
+                                }
+                                app.redraw_ai(None);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if vk == VK_ESCAPE {
+                    match app.ai_page {
+                        AiPage::GrokConfig => {
+                            app.ai_page = AiPage::Setup;
+                            app.grok_field = GrokField::None;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                        }
+                        AiPage::Setup if app.ai_cfg.any_enabled() => {
+                            app.ai_page = AiPage::Monitor;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                        }
+                        _ => app.close_ai(),
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_CHAR => {
+            let ch = wparam as u32;
+            if ch > 0x20 && ch != 0x7F {
+                if let Some(c) = char::from_u32(ch) {
+                    with_app(|app| {
+                        if app.ai_page == AiPage::GrokConfig {
+                            let buf = match app.grok_field {
+                                GrokField::TeamId => &mut app.grok_team_draft,
+                                GrokField::MgmtKey => &mut app.grok_key_draft,
+                                GrokField::None => return,
+                            };
+                            if buf.len() < 160 {
+                                buf.push(c);
+                                app.redraw_ai(None);
+                            }
+                        }
+                    });
+                }
+            }
+            return 0;
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                if app.ai_page == AiPage::Monitor {
+                    let count = app.ai_cfg.enabled_providers().len();
+                    let max_sc = count.saturating_sub(1);
+                    let next = if delta > 0 {
+                        app.ai_scroll.saturating_sub(1)
+                    } else {
+                        (app.ai_scroll + 1).min(max_sc)
+                    };
+                    if next != app.ai_scroll {
+                        app.ai_scroll = next;
+                        app.redraw_ai(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
         WM_MOUSEMOVE => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             with_app(|app| {
-                if !app.tracking_clip_mouse {
+                if !app.tracking_ai_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -4037,70 +4245,168 @@ unsafe extern "system" fn clip_wnd_proc(
                         dwHoverTime: 0,
                     };
                     TrackMouseEvent(&mut tme);
-                    app.tracking_clip_mouse = true;
+                    app.tracking_ai_mouse = true;
                 }
-                let h = clip_popup_hit_test(x, y, app.clipboard.items.len(), app.clip_scroll);
-                if h != app.clip_hover {
-                    app.clip_hover = h;
-                    app.redraw_clip(None);
+                let h = ai_popup_hit_test(
+                    x,
+                    y,
+                    app.ai_page,
+                    &app.ai_cfg,
+                    &app.ai_quotas,
+                    app.ai_scroll,
+                );
+                if h != app.ai_hover {
+                    app.ai_hover = h;
+                    app.redraw_ai(None);
                 }
             });
             return 0;
         }
+
         WM_MOUSELEAVE => {
             with_app(|app| {
-                app.tracking_clip_mouse = false;
-                if app.clip_hover != ClipHit::None {
-                    app.clip_hover = ClipHit::None;
-                    if app.clip_open {
-                        app.redraw_clip(None);
+                app.tracking_ai_mouse = false;
+                if app.ai_hover != AiHit::None {
+                    app.ai_hover = AiHit::None;
+                    if app.ai_open {
+                        app.redraw_ai(None);
                     }
                 }
             });
             return 0;
         }
+
         WM_SETCURSOR => {
             let interactive =
-                with_app_ref(|app| app.clip_hover != ClipHit::None).unwrap_or(false);
+                with_app_ref(|app| app.ai_hover != AiHit::None).unwrap_or(false);
             let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
             SetCursor(cur);
             return 1;
         }
+
         WM_LBUTTONUP => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            let mut launch_login: Option<AiProvider> = None;
             with_app(|app| {
-                match clip_popup_hit_test(x, y, app.clipboard.items.len(), app.clip_scroll) {
-                    ClipHit::ClearBtn => {
-                        app.clipboard.clear_unpinned();
-                        app.clip_scroll = 0;
-                        app.clip_copied_flash = None;
-                        app.redraw_clip(None);
+                let hit = ai_popup_hit_test(
+                    x,
+                    y,
+                    app.ai_page,
+                    &app.ai_cfg,
+                    &app.ai_quotas,
+                    app.ai_scroll,
+                );
+                match hit {
+                    AiHit::RefreshBtn => {
+                        app.refresh_ai_providers(true);
                     }
-                    ClipHit::CopyRow(idx) => {
-                        let owner = app.dock_hwnd;
-                        if app.clipboard.copy_to_clipboard(owner, idx) {
-                            app.clip_copied_flash = Some(idx);
-                            SetTimer(owner, TIMER_CLIP_FLASH, 750, None);
-                            app.redraw_clip(None);
+                    AiHit::SetupBtn => {
+                        app.refresh_ai_auth_badges();
+                        app.ai_page = AiPage::Setup;
+                        app.ai_hover = AiHit::None;
+                        app.redraw_ai(None);
+                    }
+                    AiHit::BackBtn => {
+                        match app.ai_page {
+                            AiPage::GrokConfig => {
+                                app.ai_page = AiPage::Setup;
+                                app.grok_field = GrokField::None;
+                            }
+                            AiPage::Setup if app.ai_cfg.any_enabled() => {
+                                app.ai_page = AiPage::Monitor;
+                                app.ai_scroll = 0;
+                                app.refresh_ai_providers(false);
+                            }
+                            _ => {}
+                        }
+                        app.ai_hover = AiHit::None;
+                        app.redraw_ai(None);
+                    }
+                    AiHit::DoneSetupBtn => {
+                        if app.ai_cfg.any_enabled() {
+                            app.ai_page = AiPage::Monitor;
+                            app.ai_scroll = 0;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                            app.refresh_ai_providers(false);
                         }
                     }
-                    ClipHit::PinRow(idx) => {
-                        app.clipboard.toggle_pin(idx);
-                        app.redraw_clip(None);
+                    AiHit::SetupToggle(p) => {
+                        let next = !app.ai_cfg.enabled[p.idx()];
+                        app.ai_cfg.enabled[p.idx()] = next;
+                        aimonitor::save_config(&app.ai_cfg);
+                        if !next {
+                            app.ai_quotas[p.idx()] = ProviderQuota::empty(p);
+                        }
+                        app.redraw_ai(None);
                     }
-                    ClipHit::DelRow(idx) => {
-                        app.clipboard.remove(idx);
-                        let max_sc = app.clipboard.items.len().saturating_sub(CLIP_MAX_ROWS);
-                        app.clip_scroll = app.clip_scroll.min(max_sc);
-                        app.clip_hover = ClipHit::None;
-                        app.redraw_clip(None);
+                    AiHit::SetupAction(p) => {
+                        if p == AiProvider::Grok {
+                            app.grok_team_draft = app.ai_cfg.xai_team_id.clone();
+                            app.grok_key_draft = app.ai_cfg.xai_mgmt_key.clone();
+                            app.grok_field = GrokField::TeamId;
+                            app.ai_page = AiPage::GrokConfig;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                        } else {
+                            app.ai_cfg.enabled[p.idx()] = true;
+                            aimonitor::save_config(&app.ai_cfg);
+                            launch_login = Some(p);
+                            app.close_ai();
+                        }
                     }
-                    ClipHit::None => {}
+                    AiHit::CardLogin(p) => {
+                        if p == AiProvider::Grok {
+                            app.grok_team_draft = app.ai_cfg.xai_team_id.clone();
+                            app.grok_key_draft = app.ai_cfg.xai_mgmt_key.clone();
+                            app.grok_field = GrokField::TeamId;
+                            app.ai_page = AiPage::GrokConfig;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                        } else {
+                            launch_login = Some(p);
+                            app.close_ai();
+                        }
+                    }
+                    AiHit::GrokOpenConsole => {
+                        launch_login = Some(AiProvider::Grok);
+                        app.close_ai();
+                    }
+                    AiHit::GrokTeamField => {
+                        app.grok_field = GrokField::TeamId;
+                        app.redraw_ai(None);
+                    }
+                    AiHit::GrokKeyField => {
+                        app.grok_field = GrokField::MgmtKey;
+                        app.redraw_ai(None);
+                    }
+                    AiHit::GrokSaveBtn => {
+                        let t = app.grok_team_draft.trim().to_string();
+                        let k = app.grok_key_draft.trim().to_string();
+                        if !t.is_empty() && !k.is_empty() {
+                            app.ai_cfg.xai_team_id = t;
+                            app.ai_cfg.xai_mgmt_key = k;
+                            app.ai_cfg.enabled[AiProvider::Grok.idx()] = true;
+                            aimonitor::save_config(&app.ai_cfg);
+                            app.refresh_ai_auth_badges();
+                            app.grok_field = GrokField::None;
+                            app.ai_page = AiPage::Monitor;
+                            app.ai_scroll = 0;
+                            app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                            app.refresh_ai_providers(true);
+                        }
+                    }
+                    AiHit::None => {}
                 }
             });
+            if let Some(p) = launch_login {
+                aimonitor::launch_provider_login(p);
+            }
             return 0;
         }
+
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -5456,45 +5762,34 @@ unsafe extern "system" fn dock_wnd_proc(
             return 0;
         }
 
-        WM_CLIPBOARDUPDATE_MSG => {
-            if let Some(txt) = read_clipboard_text(hwnd) {
+        WM_OSD_HOTKEY => {
+            if let Some((vk, lock_on)) = winkey::take_pending_osd() {
                 with_app(|app| {
-                    app.clipboard.push_captured(txt);
-                    if app.clip_open {
-                        app.redraw_clip(None);
+                    if vk == 0x14 {
+                        app.show_osd(OsdKind::CapsLock { on: lock_on }, 1350);
+                    } else if vk == 0x90 {
+                        app.show_osd(OsdKind::NumLock { on: lock_on }, 1350);
+                    } else {
+                        let snap = app.telemetry.read_with_format(app.clock_fmt, false);
+                        app.sys.volume_pct = snap.volume_pct;
+                        app.sys.muted = snap.muted;
+                        app.osd.last_vol = (snap.volume_pct, snap.muted);
+                        app.show_osd(
+                            OsdKind::Volume {
+                                pct: snap.volume_pct,
+                                muted: snap.muted,
+                            },
+                            1500,
+                        );
+                        if app.dock_shown {
+                            app.redraw_dock();
+                        }
+                        if app.control_open {
+                            app.redraw_control(None);
+                        }
                     }
                 });
             }
-            return 0;
-        }
-
-        WM_OSD_HOTKEY => {
-            let vk = wparam as u32;
-            with_app(|app| {
-                if vk == 0x14 {
-                    let caps_on = (GetKeyState(0x14) & 1) != 0;
-                    app.osd.last_caps_on = caps_on;
-                    app.show_osd(OsdKind::CapsLock { on: caps_on }, 1350);
-                } else {
-                    let snap = app.telemetry.read_with_format(app.clock_fmt, false);
-                    app.sys.volume_pct = snap.volume_pct;
-                    app.sys.muted = snap.muted;
-                    app.osd.last_vol = (snap.volume_pct, snap.muted);
-                    app.show_osd(
-                        OsdKind::Volume {
-                            pct: snap.volume_pct,
-                            muted: snap.muted,
-                        },
-                        1500,
-                    );
-                    if app.dock_shown {
-                        app.redraw_dock();
-                    }
-                    if app.control_open {
-                        app.redraw_control(None);
-                    }
-                }
-            });
             return 0;
         }
 
@@ -5593,7 +5888,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     && !app.power_open
                     && !app.control_open
                     && !app.calendar_open
-                    && !app.clip_open
+                    && !app.ai_open
                     && !app.usage_open
                     && !app.menu_open
                 {
@@ -5727,7 +6022,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         if winkey::is_winkey_enabled() {
@@ -5743,7 +6038,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.cancel_winlist_hover();
                         app.cancel_single_preview_hover();
@@ -5783,7 +6078,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         if app.term_click_pending {
@@ -5798,8 +6093,8 @@ unsafe extern "system" fn dock_wnd_proc(
                             PostClick::None
                         }
                     }
-                    DockHit::ClipBtn => {
-                        app.toggle_clip();
+                    DockHit::AiBtn => {
+                        app.toggle_ai();
                         PostClick::None
                     }
                     DockHit::UsageBtn => {
@@ -5856,7 +6151,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         if app.stats_click_pending {
@@ -5876,7 +6171,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         if app.custom_calendar {
@@ -5892,7 +6187,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
@@ -5911,7 +6206,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         PostClick::ShowDesktop
@@ -5922,7 +6217,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
-                        app.close_clip();
+                        app.close_ai();
                         app.close_usage();
                         app.close_winlist();
                         PostClick::None
@@ -5983,7 +6278,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.close_power();
                 app.close_control();
                 app.close_calendar();
-                app.close_clip();
+                app.close_ai();
                 app.close_usage();
                 app.close_winlist();
                 app.cancel_winlist_hover();
@@ -6152,7 +6447,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.power_open
                             && !app.control_open
                             && !app.calendar_open
-                            && !app.clip_open
+                            && !app.ai_open
                             && !app.usage_open
                             && !app.menu_open
                         {
@@ -6185,21 +6480,13 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.power_open
                             && !app.control_open
                             && !app.calendar_open
-                            && !app.clip_open
+                            && !app.ai_open
                             && !app.usage_open
                             && !app.winlist_open
                             && !app.menu_open
                         {
                             app.show_preview_for_dock_app(idx);
                         }
-                    }
-                });
-            } else if wparam == TIMER_CLIP_FLASH {
-                KillTimer(hwnd, TIMER_CLIP_FLASH);
-                with_app(|app| {
-                    app.clip_copied_flash = None;
-                    if app.clip_open {
-                        app.redraw_clip(None);
                     }
                 });
             }
@@ -6582,11 +6869,11 @@ fn main() {
         };
         RegisterClassExW(&wc_calendar);
 
-        let clip_cls = wide("LucentClipClass");
-        let wc_clip = WNDCLASSEXW {
+        let ai_cls = wide("LucentAiMonitorClass");
+        let wc_ai = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
-            lpfnWndProc: Some(clip_wnd_proc),
+            lpfnWndProc: Some(ai_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
@@ -6594,10 +6881,10 @@ fn main() {
             hCursor: null_mut(),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
-            lpszClassName: clip_cls.as_ptr(),
+            lpszClassName: ai_cls.as_ptr(),
             hIconSm: null_mut(),
         };
-        RegisterClassExW(&wc_clip);
+        RegisterClassExW(&wc_ai);
 
         let usage_cls = wide("LucentUsageClass");
         let wc_usage = WNDCLASSEXW {
@@ -6775,15 +7062,15 @@ fn main() {
             null(),
         );
 
-        let clip_hwnd = CreateWindowExW(
+        let ai_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            clip_cls.as_ptr(),
-            wide("Lucent Clipboard History").as_ptr(),
+            ai_cls.as_ptr(),
+            wide("Lucent AI Limit Monitor").as_ptr(),
             WS_POPUP,
             0,
             0,
-            CLIP_W,
-            CLIP_H,
+            AI_W,
+            AI_H,
             null_mut(),
             null_mut(),
             hinst,
@@ -6887,11 +7174,10 @@ fn main() {
             return;
         }
 
-        // Enable Drag & Drop pinning + event-driven Clipboard History listener (0% polling!)
+        // Enable Drag & Drop pinning
         DragAcceptFiles(dock_hwnd, 1);
         ChangeWindowMessageFilterEx(dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(dock_hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
-        clipboard::register_listener(dock_hwnd);
 
         // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar; hardware Volume/Caps OSD)
         winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE, WM_OSD_HOTKEY);
@@ -6942,7 +7228,7 @@ fn main() {
                 power_hwnd,
                 control_hwnd,
                 calendar_hwnd,
-                clip_hwnd,
+                ai_hwnd,
                 usage_hwnd,
                 osd_hwnd,
                 rem_hwnd,
@@ -7055,13 +7341,24 @@ fn main() {
                 media_gen: 0,
                 osd: OsdState::new(),
                 osd_shown: false,
-                clip_open: false,
-                last_clip_close: Instant::now() - std::time::Duration::from_secs(5),
-                clip_hover: ClipHit::None,
-                clip_scroll: 0,
-                clip_copied_flash: None,
-                tracking_clip_mouse: false,
-                clipboard: ClipboardHistory::load(),
+                ai_open: false,
+                last_ai_close: Instant::now() - std::time::Duration::from_secs(5),
+                ai_page: AiPage::Monitor,
+                ai_hover: AiHit::None,
+                ai_scroll: 0,
+                ai_gen: 0,
+                tracking_ai_mouse: false,
+                ai_cfg: aimonitor::load_config(),
+                ai_auth: [AuthStatus::Missing; 4],
+                ai_quotas: [
+                    ProviderQuota::empty(AiProvider::Codex),
+                    ProviderQuota::empty(AiProvider::Antigravity),
+                    ProviderQuota::empty(AiProvider::Claude),
+                    ProviderQuota::empty(AiProvider::Grok),
+                ],
+                grok_field: GrokField::None,
+                grok_team_draft: String::new(),
+                grok_key_draft: String::new(),
                 usage_open: false,
                 last_usage_close: Instant::now() - std::time::Duration::from_secs(5),
                 usage_hover: UsageHit::None,
@@ -7099,7 +7396,7 @@ fn main() {
                 power_dib: DibSurface::empty(),
                 control_dib: DibSurface::empty(),
                 calendar_dib: DibSurface::empty(),
-                clip_dib: DibSurface::empty(),
+                ai_dib: DibSurface::empty(),
                 usage_dib: DibSurface::empty(),
                 osd_dib: DibSurface::empty(),
                 rem_dib: DibSurface::empty(),
@@ -7670,39 +7967,78 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         };
         write_bmp_h(&cal_path, h3, &bg3);
 
-        // Image 4: v2.0.0 Showcase (Clipboard History + Screen Time Today + Now Playing + Floating OSD Pill!)
-        let clip_pw = scale_px(CLIP_W);
-        let clip_ph = scale_px(CLIP_H);
+        // Image 4: v2.2.0 Showcase (Dynamic AI Limit Monitor + Provider Setup + Screen Time Today + Floating OSD!)
+        let ai_pw = scale_px(AI_W);
+        let ai_ph = scale_px(AI_H);
         let usage_pw = scale_px(USAGE_W);
         let usage_ph = scale_px(USAGE_H);
         let osd_pw = scale_px(OSD_W);
         let osd_ph = scale_px(OSD_H);
-        let mut clip_buf = vec![0u8; (clip_pw * clip_ph * 4) as usize];
+        let mut ai_mon_buf = vec![0u8; (ai_pw * ai_ph * 4) as usize];
+        let mut ai_setup_buf = vec![0u8; (ai_pw * ai_ph * 4) as usize];
         let mut usage_buf = vec![0u8; (usage_pw * usage_ph * 4) as usize];
         let mut osd_buf = vec![0u8; (osd_pw * osd_ph * 4) as usize];
 
-        let demo_clips = vec![
-            clipboard::ClipEntry {
-                text: "cargo build --release --locked".to_string(),
-                preview: "cargo build --release --locked".to_string(),
-                pinned: true,
-            },
-            clipboard::ClipEntry {
-                text: "https://github.com/ELith03/lucent-rust".to_string(),
-                preview: "https://github.com/ELith03/lucent-rust".to_string(),
-                pinned: true,
-            },
-            clipboard::ClipEntry {
-                text: "Meet at 3:30 PM — bring design notes".to_string(),
-                preview: "Meet at 3:30 PM — bring design notes".to_string(),
-                pinned: false,
-            },
-            clipboard::ClipEntry {
-                text: "SHA256SUMS verified cleanly".to_string(),
-                preview: "SHA256SUMS verified cleanly".to_string(),
-                pinned: false,
-            },
+        let mut demo_ai_cfg = AiMonitorConfig::default();
+        demo_ai_cfg.enabled[AiProvider::Codex.idx()] = true;
+        demo_ai_cfg.enabled[AiProvider::Antigravity.idx()] = true;
+        let demo_ai_auth = [
+            AuthStatus::Detected,
+            AuthStatus::Detected,
+            AuthStatus::Missing,
+            AuthStatus::Missing,
         ];
+        let demo_ai_quotas = [
+            ProviderQuota {
+                provider: AiProvider::Codex,
+                connected: true,
+                loading: false,
+                plan_badge: "Plus".to_string(),
+                subtitle: String::new(),
+                bars: vec![
+                    QuotaBar {
+                        label: "5h Session".to_string(),
+                        used_pct: Some(28.0),
+                        value_text: "28% used".to_string(),
+                        reset_text: "Resets in 3h 42m".to_string(),
+                    },
+                    QuotaBar {
+                        label: "Weekly".to_string(),
+                        used_pct: Some(64.0),
+                        value_text: "64% used".to_string(),
+                        reset_text: "Resets in 4d 11h".to_string(),
+                    },
+                ],
+                error: None,
+                fetched_at: None,
+            },
+            ProviderQuota {
+                provider: AiProvider::Antigravity,
+                connected: true,
+                loading: false,
+                plan_badge: "Antigravity".to_string(),
+                subtitle: String::new(),
+                bars: vec![
+                    QuotaBar {
+                        label: "Gemini Pool · 5h".to_string(),
+                        used_pct: Some(18.0),
+                        value_text: "82% left".to_string(),
+                        reset_text: "Resets in 4h 12m".to_string(),
+                    },
+                    QuotaBar {
+                        label: "Claude / GPT · Weekly".to_string(),
+                        used_pct: Some(88.0),
+                        value_text: "12% left".to_string(),
+                        reset_text: "Resets in 2d 6h".to_string(),
+                    },
+                ],
+                error: None,
+                fetched_at: None,
+            },
+            ProviderQuota::empty(AiProvider::Claude),
+            ProviderQuota::empty(AiProvider::Grok),
+        ];
+
         let demo_usage: Vec<screentime::AppUsageRow> = items
             .iter()
             .take(4)
@@ -7720,7 +8056,32 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             })
             .collect();
         let total_demo_secs: u32 = demo_usage.iter().map(|r| r.secs).sum();
-        render_clip_popup(&mut clip_buf, &demo_clips, 0, ClipHit::CopyRow(2), None, &text);
+        render_ai_popup(
+            &mut ai_mon_buf,
+            AiPage::Monitor,
+            &demo_ai_cfg,
+            demo_ai_auth,
+            &demo_ai_quotas,
+            0,
+            GrokField::None,
+            "",
+            "",
+            AiHit::None,
+            &text,
+        );
+        render_ai_popup(
+            &mut ai_setup_buf,
+            AiPage::Setup,
+            &demo_ai_cfg,
+            demo_ai_auth,
+            &demo_ai_quotas,
+            0,
+            GrokField::None,
+            "",
+            "",
+            AiHit::None,
+            &text,
+        );
         render_usage_popup(
             &mut usage_buf,
             total_demo_secs,
@@ -7729,14 +8090,14 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             UsageHit::None,
             &text,
         );
-        render_osd_popup(&mut osd_buf, &OsdKind::Volume { pct: 64, muted: false }, &text);
+        render_osd_popup(&mut osd_buf, &OsdKind::NumLock { on: true }, &text);
 
-        let h4 = scale_px(560);
+        let h4 = scale_px(600);
         let dock_y4 = h4 - dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg4 = make_bg_h(h4);
-        composite(&mut bg4, w, h4, &clip_buf, clip_pw, clip_ph, scale_px(60), dock_y4 + pill_y_p - clip_ph - scale_px(6));
-        composite(&mut bg4, w, h4, &usage_buf, usage_pw, usage_ph, scale_px(468), dock_y4 + pill_y_p - usage_ph - scale_px(6));
-        composite(&mut bg4, w, h4, &ctrl_main, cw_mp, ch_mp, scale_px(876), dock_y4 + pill_y_p - ch_mp - scale_px(6));
+        composite(&mut bg4, w, h4, &ai_mon_buf, ai_pw, ai_ph, scale_px(44), dock_y4 + pill_y_p - ai_ph - scale_px(6));
+        composite(&mut bg4, w, h4, &ai_setup_buf, ai_pw, ai_ph, scale_px(460), dock_y4 + pill_y_p - ai_ph - scale_px(6));
+        composite(&mut bg4, w, h4, &usage_buf, usage_pw, usage_ph, scale_px(876), dock_y4 + pill_y_p - usage_ph - scale_px(6));
         composite(&mut bg4, w, h4, &osd_buf, osd_pw, osd_ph, (w - osd_pw) / 2, scale_px(18));
         composite(&mut bg4, w, h4, &dock_buf, dock_pw, dock_ph, dock_x, dock_y4);
         let v2_path = if let Some(stem) = path.strip_suffix(".bmp") {

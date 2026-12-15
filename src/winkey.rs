@@ -10,8 +10,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
@@ -26,15 +26,28 @@ static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TOGGLE_MSG: AtomicU32 = AtomicU32::new(0);
 static NOTIFY_RESTORE_MSG: AtomicU32 = AtomicU32::new(0);
 static NOTIFY_OSD_MSG: AtomicU32 = AtomicU32::new(0);
+static OSD_PENDING: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
 
 const VK_R: u32 = 0x52;
 const VK_CAPITAL_U32: u32 = 0x14;
+const VK_NUMLOCK_U32: u32 = 0x90;
 const VK_VOLUME_MUTE_U32: u32 = 0xAD;
 const VK_VOLUME_DOWN_U32: u32 = 0xAE;
 const VK_VOLUME_UP_U32: u32 = 0xAF;
+
+/// Atomically drains the latest coalesced OSD hotkey event `(vk, lock_on)`.
+/// Rapid Caps Lock / Num Lock / Volume presses collapse into a single UI update with zero lag!
+pub fn take_pending_osd() -> Option<(u32, bool)> {
+    let packed = OSD_PENDING.swap(0, Ordering::SeqCst);
+    if packed == 0 {
+        None
+    } else {
+        Some((packed >> 2, (packed & 3) == 2))
+    }
+}
 
 pub fn set_winkey_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -191,17 +204,34 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let vk = info.vkCode;
 
-        // Instant OSD trigger for hardware Volume / Mute / Caps Lock keys (never blocks the key!)
-        if pressed
-            && matches!(
+        // Instant coalesced OSD trigger for Caps Lock, Num Lock, and hardware Volume/Mute keys.
+        // Never blocks the keystroke and collapses rapid presses into one atomic slot (zero queue lag!).
+        if pressed {
+            let packed_osd = if vk == VK_CAPITAL_U32 || vk == VK_NUMLOCK_U32 {
+                // Ignore keyboard auto-repeat while held (bit 15 is still 0 on the initial press!)
+                let is_repeat = (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                if !is_repeat {
+                    // WH_KEYBOARD_LL runs right before Windows flips the toggle bit,
+                    // so inverting the current toggle bit gives the exact post-press state with 0ms race!
+                    let new_on = (GetKeyState(vk as i32) & 1) == 0;
+                    (vk << 2) | if new_on { 2 } else { 1 }
+                } else {
+                    0
+                }
+            } else if matches!(
                 vk,
-                VK_VOLUME_MUTE_U32 | VK_VOLUME_DOWN_U32 | VK_VOLUME_UP_U32 | VK_CAPITAL_U32
-            )
-        {
-            let h = NOTIFY_HWND.load(Ordering::Relaxed) as HWND;
-            let msg = NOTIFY_OSD_MSG.load(Ordering::Relaxed);
-            if !h.is_null() && msg != 0 {
-                PostMessageW(h, msg, vk as usize, 0);
+                VK_VOLUME_MUTE_U32 | VK_VOLUME_DOWN_U32 | VK_VOLUME_UP_U32
+            ) {
+                (vk << 2) | 1
+            } else {
+                0
+            };
+            if packed_osd != 0 && OSD_PENDING.swap(packed_osd, Ordering::SeqCst) == 0 {
+                let h = NOTIFY_HWND.load(Ordering::Relaxed) as HWND;
+                let msg = NOTIFY_OSD_MSG.load(Ordering::Relaxed);
+                if !h.is_null() && msg != 0 {
+                    PostMessageW(h, msg, 0, 0);
+                }
             }
         }
 

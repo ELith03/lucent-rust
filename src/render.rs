@@ -19,12 +19,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_DEFAULT_PRECIS,
 };
 
+use crate::aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota};
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
 use crate::calendar::{
     build_month_grid, date_diff_label, format_hm, month_full_name, month_short_name,
     weekday_full_name, CalendarNotes, FocusTimer, ReminderItem, Ymd,
 };
-use crate::clipboard::ClipEntry;
 use crate::media::MediaSnapshot;
 use crate::osd::OsdKind;
 use crate::screentime::{format_duration_short, AppUsageRow};
@@ -80,7 +80,7 @@ pub enum DockHit {
     App(usize),
     TrayBtn,
     TermBtn,
-    ClipBtn,
+    AiBtn,
     UsageBtn,
     Battery,
     Volume,
@@ -106,7 +106,7 @@ pub struct DockMetrics {
     pub apps_count: usize,
     pub tray_rect: [f32; 4],
     pub term_rect: [f32; 4],
-    pub clip_rect: [f32; 4],
+    pub ai_rect: [f32; 4],
     pub usage_rect: [f32; 4],
     pub stats_rect: [f32; 4],
     pub bat_rect: [f32; 4],
@@ -211,7 +211,7 @@ impl DockMetrics {
             apps_count: app_count,
             tray_rect: [tray_x, card_y, tray_w, half_btn_h],
             term_rect: [tray_x, card_y + half_btn_h + 2.0, tray_w, half_btn_h],
-            clip_rect: [util_x, card_y, util_w, half_btn_h],
+            ai_rect: [util_x, card_y, util_w, half_btn_h],
             usage_rect: [util_x, card_y + half_btn_h + 2.0, util_w, half_btn_h],
             stats_rect: [stats_x, card_y, stats_w, card_h],
             bat_rect: [bat_x, card_y, bat_w, card_h],
@@ -268,8 +268,8 @@ impl DockMetrics {
         if in_r(self.term_rect) {
             return DockHit::TermBtn;
         }
-        if in_r(self.clip_rect) {
-            return DockHit::ClipBtn;
+        if in_r(self.ai_rect) {
+            return DockHit::AiBtn;
         }
         if in_r(self.usage_rect) {
             return DockHit::UsageBtn;
@@ -927,14 +927,20 @@ thread_local! {
     static DOCK_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
     /// Single reusable popup glass cache (0 bytes at idle startup; populated only when a popup opens).
     static POPUP_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
+    /// Tiny on-demand OSD pill glass cache (< 55 KB while visible; freed immediately when OSD hides -> 0 B idle!).
+    static OSD_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
 }
 
-/// Fills `dst` with a cached bit-exact pre-rendered Liquid Glass panel (replacing `dst.fill(0)` +
-/// `draw_liquid_glass_panel` with a single `copy_from_slice` on cache hit).
-#[allow(clippy::too_many_arguments)]
 /// Releases the shared cached popup glass background when all popups are closed to keep idle RAM ~3 MB.
 pub fn clear_popup_glass_cache() {
     POPUP_GLASS_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+/// Releases the cached OSD pill glass backdrop as soon as the OSD hides (0 bytes idle RAM).
+pub fn clear_osd_glass_cache() {
+    OSD_GLASS_CACHE.with(|c| {
         *c.borrow_mut() = None;
     });
 }
@@ -1468,7 +1474,7 @@ pub unsafe fn render_dock(
     power_open: bool,
     control_open: bool,
     calendar_open: bool,
-    clip_open: bool,
+    ai_open: bool,
     usage_open: bool,
     focus_mmss: Option<&str>,
     winlist_open: bool,
@@ -1680,26 +1686,28 @@ pub unsafe fn render_dock(
     }
 
     // 4b. Second Stacked Mini-Button Column (matching 26x40 footprint):
-    //     Top: Clipboard History  |  Bottom: Screen Time Today
-    draw_mini_tile(dst, metrics.clip_rect, hover == DockHit::ClipBtn, clip_open);
-    let cr = metrics.clip_rect;
-    let ccx = cr[0] + cr[2] * 0.5;
-    let ccy = cr[1] + cr[3] * 0.5;
-    let clip_col = if clip_open || hover == DockHit::ClipBtn {
-        [110, 198, 255, 255]
+    //     Top: AI Limit Monitor (Sparkle Gauge)  |  Bottom: Screen Time Today
+    draw_mini_tile(dst, metrics.ai_rect, hover == DockHit::AiBtn, ai_open);
+    let ar = metrics.ai_rect;
+    let acx = ar[0] + ar[2] * 0.5;
+    let acy = ar[1] + ar[3] * 0.5;
+    let ai_ring_col = if ai_open || hover == DockHit::AiBtn {
+        [110, 206, 255, 255]
     } else {
-        [226, 232, 244, 220]
+        [192, 212, 240, 215]
     };
-    // Crisp clipboard board outline + top clip bar
-    draw_segment(dst, cw, ch, ccx - 3.6, ccy - 3.6, ccx + 3.6, ccy - 3.6, 0.72, clip_col);
-    draw_segment(dst, cw, ch, ccx - 3.6, ccy + 4.4, ccx + 3.6, ccy + 4.4, 0.72, clip_col);
-    draw_segment(dst, cw, ch, ccx - 3.6, ccy - 3.6, ccx - 3.6, ccy + 4.4, 0.72, clip_col);
-    draw_segment(dst, cw, ch, ccx + 3.6, ccy - 3.6, ccx + 3.6, ccy + 4.4, 0.72, clip_col);
-    fill_rrect(dst, cw, ch, ccx - 2.0, ccy - 5.0, 4.0, 2.2, 1.0, clip_col);
-    draw_segment(dst, cw, ch, ccx - 1.8, ccy - 0.5, ccx + 1.8, ccy - 0.5, 0.65, clip_col);
-    draw_segment(dst, cw, ch, ccx - 1.8, ccy + 1.8, ccx + 1.2, ccy + 1.8, 0.65, clip_col);
-    if hover == DockHit::ClipBtn {
-        tooltip = Some((ccx, "Clipboard History"));
+    let ai_star_col = if ai_open || hover == DockHit::AiBtn {
+        [244, 250, 255, 255]
+    } else {
+        [136, 208, 255, 240]
+    };
+    // Crisp open-bottom quota gauge arc + 4-point AI sparkle right inside
+    draw_arc(dst, cw, ch, acx, acy + 0.3, 5.1, 0.78, -PI * 1.28, PI * 0.28, ai_ring_col);
+    draw_segment(dst, cw, ch, acx, acy - 3.1, acx, acy + 3.1, 0.76, ai_star_col);
+    draw_segment(dst, cw, ch, acx - 3.1, acy, acx + 3.1, acy, 0.76, ai_star_col);
+    fill_rrect(dst, cw, ch, acx - 1.15, acy - 1.15, 2.3, 2.3, 1.15, ai_star_col);
+    if hover == DockHit::AiBtn {
+        tooltip = Some((acx, "AI Limit Monitor"));
     }
 
     draw_mini_tile(dst, metrics.usage_rect, hover == DockHit::UsageBtn, usage_open);
@@ -7101,21 +7109,8 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
     let pw = (cw - OSD_PAD * 2) as f32;
     let ph = (ch - OSD_PAD * 2) as f32;
 
-    // Fresh obsidian Liquid-Glass pill (OSD has its own tiny 236x58 surface -> < 0.05 MB!)
-    let s = render_scale();
-    dst.fill(0);
-    draw_liquid_glass_panel(
-        dst,
-        scale_px(cw),
-        scale_px(ch),
-        px * s,
-        py * s,
-        pw * s,
-        ph * s,
-        (ph * 0.5) * s,
-        0.93,
-        s,
-    );
+    // Cached obsidian Liquid-Glass pill (< 55 KB while active, freed on hide -> 0 B idle, <0.08ms rapid redraw!)
+    blit_cached_liquid_glass_panel(&OSD_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, ph * 0.5, 0.93);
 
     let icx = px + 22.0;
     let icy = py + ph * 0.5;
@@ -7226,6 +7221,39 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
                 if on { [146, 214, 255, 255] } else { [214, 220, 234, 225] },
             );
         }
+        OsdKind::NumLock { on } => {
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                icx - 9.0,
+                icy - 9.0,
+                18.0,
+                18.0,
+                6.0,
+                if on { [32, 188, 168, 225] } else { [255, 255, 255, 26] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "#",
+                icx,
+                icy as i32 - 8,
+                [255, 255, 255, 255],
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                if on { "Num Lock ON" } else { "Num Lock OFF" },
+                bar_x as i32,
+                icy as i32 - 8,
+                if on { [134, 240, 222, 255] } else { [214, 220, 234, 225] },
+            );
+        }
         OsdKind::Dnd { on } => {
             draw_sleep_moon_icon(
                 dst,
@@ -7290,243 +7318,810 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
 }
 
 // ============================================================================
-// Liquid-Glass Clipboard History Shelf Popup
+// Liquid-Glass Dynamic AI Limit Monitor Popup (Codex, Antigravity, Claude, Grok)
 // ============================================================================
 
-pub const CLIP_W: i32 = 344;
-pub const CLIP_H: i32 = 416;
-pub const CLIP_MAX_ROWS: usize = 6;
-const CLIP_PAD: i32 = 12;
+pub const AI_W: i32 = 360;
+pub const AI_H: i32 = 446;
+const AI_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ClipHit {
+pub enum AiPage {
+    Monitor,
+    Setup,
+    GrokConfig,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GrokField {
     None,
-    ClearBtn,
-    CopyRow(usize),
-    PinRow(usize),
-    DelRow(usize),
+    TeamId,
+    MgmtKey,
 }
 
-fn clip_clear_rect() -> [f32; 4] {
-    [262.0, 25.0, 58.0, 24.0]
-}
-fn clip_row_rect(vis_idx: usize) -> [f32; 4] {
-    [24.0, 64.0 + (vis_idx as f32) * 52.0, 296.0, 46.0]
-}
-fn clip_pin_rect(vis_idx: usize) -> [f32; 4] {
-    let r = clip_row_rect(vis_idx);
-    [r[0] + r[2] - 54.0, r[1] + 10.0, 24.0, 26.0]
-}
-fn clip_del_rect(vis_idx: usize) -> [f32; 4] {
-    let r = clip_row_rect(vis_idx);
-    [r[0] + r[2] - 28.0, r[1] + 10.0, 24.0, 26.0]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AiHit {
+    None,
+    RefreshBtn,
+    SetupBtn,
+    BackBtn,
+    DoneSetupBtn,
+    CardLogin(AiProvider),
+    SetupToggle(AiProvider),
+    SetupAction(AiProvider),
+    GrokOpenConsole,
+    GrokTeamField,
+    GrokKeyField,
+    GrokSaveBtn,
 }
 
-pub fn clip_popup_hit_test(x: i32, y: i32, total: usize, scroll: usize) -> ClipHit {
-    if cal_hit_rect(x, y, clip_clear_rect()) {
-        return ClipHit::ClearBtn;
+fn ai_refresh_rect() -> [f32; 4] {
+    [270.0, 24.0, 28.0, 26.0]
+}
+fn ai_setup_btn_rect() -> [f32; 4] {
+    [304.0, 24.0, 28.0, 26.0]
+}
+fn ai_back_rect() -> [f32; 4] {
+    [24.0, 24.0, 28.0, 26.0]
+}
+fn ai_setup_row_rect(i: usize) -> [f32; 4] {
+    [24.0, 66.0 + (i as f32) * 74.0, 312.0, 66.0]
+}
+fn ai_setup_toggle_rect(i: usize) -> [f32; 4] {
+    let r = ai_setup_row_rect(i);
+    [r[0] + r[2] - 46.0, r[1] + 10.0, 36.0, 20.0]
+}
+fn ai_setup_action_rect(i: usize) -> [f32; 4] {
+    let r = ai_setup_row_rect(i);
+    [r[0] + r[2] - 72.0, r[1] + 36.0, 62.0, 22.0]
+}
+fn ai_done_setup_rect() -> [f32; 4] {
+    [24.0, 370.0, 312.0, 32.0]
+}
+fn ai_grok_console_rect() -> [f32; 4] {
+    [24.0, 128.0, 312.0, 28.0]
+}
+fn ai_grok_team_rect() -> [f32; 4] {
+    [24.0, 186.0, 312.0, 32.0]
+}
+fn ai_grok_key_rect() -> [f32; 4] {
+    [24.0, 248.0, 312.0, 32.0]
+}
+fn ai_grok_save_rect() -> [f32; 4] {
+    [24.0, 304.0, 312.0, 34.0]
+}
+
+fn ai_bar_height(has_reset: bool) -> f32 {
+    if has_reset {
+        41.0
+    } else {
+        30.0
     }
-    let visible = total.saturating_sub(scroll).min(CLIP_MAX_ROWS);
-    for vi in 0..visible {
-        let idx = scroll + vi;
-        if cal_hit_rect(x, y, clip_del_rect(vi)) {
-            return ClipHit::DelRow(idx);
-        }
-        if cal_hit_rect(x, y, clip_pin_rect(vi)) {
-            return ClipHit::PinRow(idx);
-        }
-        if cal_hit_rect(x, y, clip_row_rect(vi)) {
-            return ClipHit::CopyRow(idx);
-        }
-    }
-    ClipHit::None
 }
 
-pub unsafe fn render_clip_popup(
-    dst: &mut [u8],
-    items: &[ClipEntry],
+fn ai_card_height(q: &ProviderQuota) -> f32 {
+    if q.loading || q.error.is_some() || q.bars.is_empty() {
+        72.0
+    } else {
+        let bars_h: f32 = q.bars.iter().map(|b| ai_bar_height(!b.reset_text.is_empty())).sum();
+        34.0 + bars_h + 8.0
+    }
+}
+
+fn draw_ai_refresh_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
+    draw_arc(dst, cw, ch, cx, cy, 4.8, 0.85, -PI * 0.78, PI * 0.85, col);
+    draw_segment(dst, cw, ch, cx + 2.2, cy - 4.8, cx + 4.8, cy - 3.6, 0.85, col);
+    draw_segment(dst, cw, ch, cx + 4.8, cy - 3.6, cx + 3.4, cy - 1.0, 0.85, col);
+}
+
+fn ai_usage_bar_color(used_pct: f32, accent: [u8; 4]) -> [u8; 4] {
+    if used_pct >= 85.0 {
+        [255, 92, 92, 255]
+    } else if used_pct >= 60.0 {
+        [255, 186, 64, 255]
+    } else if used_pct < 35.0 {
+        accent
+    } else {
+        [52, 211, 128, 255]
+    }
+}
+
+pub fn ai_popup_hit_test(
+    x: i32,
+    y: i32,
+    page: AiPage,
+    cfg: &AiMonitorConfig,
+    quotas: &[ProviderQuota; 4],
     scroll: usize,
-    hover: ClipHit,
-    copied_flash: Option<usize>,
+) -> AiHit {
+    match page {
+        AiPage::Monitor => {
+            if cal_hit_rect(x, y, ai_refresh_rect()) {
+                return AiHit::RefreshBtn;
+            }
+            if cal_hit_rect(x, y, ai_setup_btn_rect()) {
+                return AiHit::SetupBtn;
+            }
+            let enabled = cfg.enabled_providers();
+            let mut cy = 66.0f32;
+            for p in enabled.into_iter().skip(scroll) {
+                let q = &quotas[p.idx()];
+                let ch_card = ai_card_height(q);
+                if cy + ch_card > 406.0 {
+                    break;
+                }
+                if q.error.is_some() {
+                    let btn = [252.0, cy + 36.0, 72.0, 24.0];
+                    if cal_hit_rect(x, y, btn) {
+                        return AiHit::CardLogin(p);
+                    }
+                }
+                cy += ch_card + 8.0;
+            }
+            AiHit::None
+        }
+        AiPage::Setup => {
+            if cfg.any_enabled() && cal_hit_rect(x, y, ai_back_rect()) {
+                return AiHit::BackBtn;
+            }
+            for (i, p) in AiProvider::ALL.iter().copied().enumerate() {
+                if cal_hit_rect(x, y, ai_setup_action_rect(i)) {
+                    return AiHit::SetupAction(p);
+                }
+                if cal_hit_rect(x, y, ai_setup_toggle_rect(i))
+                    || cal_hit_rect(x, y, ai_setup_row_rect(i))
+                {
+                    return AiHit::SetupToggle(p);
+                }
+            }
+            if cfg.any_enabled() && cal_hit_rect(x, y, ai_done_setup_rect()) {
+                return AiHit::DoneSetupBtn;
+            }
+            AiHit::None
+        }
+        AiPage::GrokConfig => {
+            if cal_hit_rect(x, y, ai_back_rect()) {
+                return AiHit::BackBtn;
+            }
+            if cal_hit_rect(x, y, ai_grok_console_rect()) {
+                return AiHit::GrokOpenConsole;
+            }
+            if cal_hit_rect(x, y, ai_grok_team_rect()) {
+                return AiHit::GrokTeamField;
+            }
+            if cal_hit_rect(x, y, ai_grok_key_rect()) {
+                return AiHit::GrokKeyField;
+            }
+            if cal_hit_rect(x, y, ai_grok_save_rect()) {
+                return AiHit::GrokSaveBtn;
+            }
+            AiHit::None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn render_ai_popup(
+    dst: &mut [u8],
+    page: AiPage,
+    cfg: &AiMonitorConfig,
+    auth_states: [AuthStatus; 4],
+    quotas: &[ProviderQuota; 4],
+    scroll: usize,
+    grok_field: GrokField,
+    grok_team_draft: &str,
+    grok_key_draft: &str,
+    hover: AiHit,
     text: &TextPainter,
 ) {
-    let cw = CLIP_W;
-    let ch = CLIP_H;
-    let px = CLIP_PAD as f32;
-    let py = CLIP_PAD as f32;
-    let pw = (cw - CLIP_PAD * 2) as f32;
-    let ph = (ch - CLIP_PAD * 2) as f32;
+    let cw = AI_W;
+    let ch = AI_H;
+    let px = AI_PAD as f32;
+    let py = AI_PAD as f32;
+    let pw = (cw - AI_PAD * 2) as f32;
+    let ph = (ch - AI_PAD * 2) as f32;
 
     blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.92);
 
-    // Header
-    text.draw(dst, cw, ch, text.font_bold_13, "Clipboard History", 26, 28, [248, 250, 255, 255]);
-    let rc = clip_clear_rect();
-    fill_rrect(
-        dst,
-        cw,
-        ch,
-        rc[0],
-        rc[1],
-        rc[2],
-        rc[3],
-        9.0,
-        if hover == ClipHit::ClearBtn {
-            [255, 255, 255, 36]
-        } else {
-            [255, 255, 255, 16]
-        },
-    );
-    text.draw_centered(
-        dst,
-        cw,
-        ch,
-        text.font_small_10,
-        "Clear",
-        rc[0] + rc[2] * 0.5,
-        rc[1] as i32 + 5,
-        [226, 232, 245, 230],
-    );
-    fill_rrect(dst, cw, ch, 24.0, 56.0, 296.0, 1.0, 0.5, [255, 255, 255, 24]);
+    match page {
+        AiPage::Monitor => {
+            // Header: Title + Refresh + Manage Providers Gear
+            text.draw(dst, cw, ch, text.font_bold_13, "AI Limit Monitor", 26, 28, [248, 250, 255, 255]);
 
-    if items.is_empty() {
-        text.draw_centered(
-            dst,
-            cw,
-            ch,
-            text.font_semi_12,
-            "Clipboard is empty",
-            cw as f32 * 0.5,
-            195,
-            [200, 208, 224, 195],
-        );
-        text.draw_centered(
-            dst,
-            cw,
-            ch,
-            text.font_small_10,
-            "Copy any text anywhere to save it here",
-            cw as f32 * 0.5,
-            218,
-            [162, 172, 192, 165],
-        );
-    } else {
-        let visible = items.len().saturating_sub(scroll).min(CLIP_MAX_ROWS);
-        for vi in 0..visible {
-            let idx = scroll + vi;
-            let entry = &items[idx];
-            let r = clip_row_rect(vi);
-            let row_hov = matches!(
-                hover,
-                ClipHit::CopyRow(i) | ClipHit::PinRow(i) | ClipHit::DelRow(i) if i == idx
+            let rr = ai_refresh_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rr[0],
+                rr[1],
+                rr[2],
+                rr[3],
+                9.0,
+                if hover == AiHit::RefreshBtn { [255, 255, 255, 36] } else { [255, 255, 255, 16] },
             );
-            let bg = if copied_flash == Some(idx) {
-                [52, 211, 108, 72]
-            } else if entry.pinned {
-                if row_hov { [10, 132, 255, 68] } else { [10, 132, 255, 40] }
-            } else if row_hov {
-                [255, 255, 255, 28]
-            } else {
-                [255, 255, 255, 14]
-            };
-            fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 11.0, bg);
+            draw_ai_refresh_icon(
+                dst,
+                cw,
+                ch,
+                rr[0] + rr[2] * 0.5,
+                rr[1] + rr[3] * 0.5,
+                if hover == AiHit::RefreshBtn { [252, 254, 255, 255] } else { [218, 226, 240, 225] },
+            );
 
-            let line1 = if copied_flash == Some(idx) {
-                "Copied to clipboard!"
+            let rs = ai_setup_btn_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rs[0],
+                rs[1],
+                rs[2],
+                rs[3],
+                9.0,
+                if hover == AiHit::SetupBtn { [255, 255, 255, 36] } else { [255, 255, 255, 16] },
+            );
+            draw_gear_icon(
+                dst,
+                cw,
+                ch,
+                rs[0] + rs[2] * 0.5,
+                rs[1] + rs[3] * 0.5,
+                if hover == AiHit::SetupBtn { [252, 254, 255, 255] } else { [218, 226, 240, 225] },
+            );
+
+            fill_rrect(dst, cw, ch, 24.0, 56.0, 312.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            let enabled = cfg.enabled_providers();
+            let mut cy = 66.0f32;
+            let mut drawn = 0usize;
+            for p in enabled.iter().copied().skip(scroll) {
+                let q = &quotas[p.idx()];
+                let card_h = ai_card_height(q);
+                if cy + card_h > 406.0 && drawn > 0 {
+                    break;
+                }
+                let accent = p.accent();
+                fill_rrect(dst, cw, ch, 24.0, cy, 312.0, card_h, 13.0, [255, 255, 255, 14]);
+                fill_rrect(dst, cw, ch, 34.0, cy, 292.0, 1.0, 0.5, [255, 255, 255, 32]);
+
+                // Colored provider accent dot + Name
+                fill_rrect(dst, cw, ch, 34.0, cy + 12.0, 7.0, 7.0, 3.5, accent);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_semi_12,
+                    p.name(),
+                    47,
+                    cy as i32 + 8,
+                    [246, 249, 255, 252],
+                );
+
+                // Plan badge on right (e.g. "Plus", "Pro", "Max", "Antigravity", "xAI API")
+                if !q.plan_badge.is_empty() {
+                    let (bw, _) = text.measure(text.font_small_10, &q.plan_badge);
+                    let pw_b = (bw as f32 + 12.0).clamp(36.0, 96.0);
+                    let px_b = 326.0 - pw_b;
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        px_b,
+                        cy + 8.0,
+                        pw_b,
+                        16.0,
+                        8.0,
+                        [accent[0], accent[1], accent[2], 44],
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        &q.plan_badge,
+                        px_b + pw_b * 0.5,
+                        cy as i32 + 9,
+                        [242, 248, 255, 245],
+                    );
+                }
+
+                if q.loading {
+                    text.draw(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_reg_11,
+                        "Fetching live limits...",
+                        36,
+                        cy as i32 + 38,
+                        [146, 204, 255, 225],
+                    );
+                } else if let Some(ref err) = q.error {
+                    text.draw_clipped(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        err,
+                        36,
+                        cy as i32 + 40,
+                        210,
+                        [255, 178, 152, 235],
+                    );
+                    let btn = [252.0, cy + 36.0, 72.0, 24.0];
+                    let b_hov = hover == AiHit::CardLogin(p);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        btn[0],
+                        btn[1],
+                        btn[2],
+                        btn[3],
+                        8.0,
+                        if b_hov { [30, 148, 255, 235] } else { [10, 132, 255, 185] },
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        if p == AiProvider::Grok { "Configure" } else { "Login" },
+                        btn[0] + btn[2] * 0.5,
+                        btn[1] as i32 + 5,
+                        [255, 255, 255, 255],
+                    );
+                } else {
+                    let mut by = cy + 32.0;
+                    for bar in &q.bars {
+                        text.draw_clipped(
+                            dst,
+                            cw,
+                            ch,
+                            text.font_reg_11,
+                            &bar.label,
+                            36,
+                            by as i32,
+                            195,
+                            [226, 232, 246, 238],
+                        );
+                        let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
+                        let val_col = match bar.used_pct {
+                            Some(pct) => ai_usage_bar_color(pct, [168, 224, 255, 255]),
+                            None => [186, 234, 206, 245],
+                        };
+                        text.draw(
+                            dst,
+                            cw,
+                            ch,
+                            text.font_small_10,
+                            &bar.value_text,
+                            (324 - vw).max(200),
+                            by as i32 + 1,
+                            val_col,
+                        );
+
+                        // Dynamic progress track + fill
+                        let track_x = 36.0f32;
+                        let track_y = by + 16.0;
+                        let track_w = 288.0f32;
+                        fill_rrect(dst, cw, ch, track_x, track_y, track_w, 4.5, 2.25, [255, 255, 255, 22]);
+                        if let Some(pct) = bar.used_pct {
+                            let fill_col = ai_usage_bar_color(pct, accent);
+                            let fw = ((pct.clamp(0.0, 100.0) / 100.0) * track_w).max(if pct > 0.5 { 4.5 } else { 0.0 });
+                            if fw > 0.5 {
+                                fill_rrect(dst, cw, ch, track_x, track_y, fw, 4.5, 2.25, fill_col);
+                            }
+                        }
+
+                        if !bar.reset_text.is_empty() {
+                            text.draw(
+                                dst,
+                                cw,
+                                ch,
+                                text.font_small_10,
+                                &bar.reset_text,
+                                36,
+                                by as i32 + 23,
+                                [162, 174, 198, 192],
+                            );
+                        }
+                        by += ai_bar_height(!bar.reset_text.is_empty());
+                    }
+                }
+
+                cy += card_h + 8.0;
+                drawn += 1;
+            }
+
+            let foot = if enabled.len() > drawn || scroll > 0 {
+                format!("Showing {}-{} of {} · Scroll for more", scroll + 1, scroll + drawn, enabled.len())
             } else {
-                &entry.preview
+                "Dynamic live caps · Click ↻ to refresh or ⚙ to manage".to_string()
+            };
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &foot,
+                cw as f32 * 0.5,
+                413,
+                [168, 178, 198, 190],
+            );
+        }
+
+        AiPage::Setup => {
+            let has_any = cfg.any_enabled();
+            if has_any {
+                let rb = ai_back_rect();
+                if hover == AiHit::BackBtn {
+                    fill_rrect(dst, cw, ch, rb[0], rb[1], rb[2], rb[3], 9.0, [255, 255, 255, 32]);
+                }
+                draw_back_arrow_icon(
+                    dst,
+                    cw,
+                    ch,
+                    rb[0] + rb[2] * 0.5,
+                    rb[1] + rb[3] * 0.5,
+                    [242, 246, 252, 255],
+                );
+                text.draw(dst, cw, ch, text.font_bold_13, "Manage AI Providers", 58, 28, [248, 250, 255, 255]);
+            } else {
+                text.draw(dst, cw, ch, text.font_bold_13, "Connect AI Providers", 26, 28, [248, 250, 255, 255]);
+                fill_rrect(dst, cw, ch, 268.0, 27.0, 64.0, 20.0, 10.0, [10, 132, 255, 76]);
+                text.draw_centered(dst, cw, ch, text.font_small_10, "Pick 1–4", 300.0, 30, [168, 220, 255, 255]);
+            }
+            fill_rrect(dst, cw, ch, 24.0, 56.0, 312.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            for (i, p) in AiProvider::ALL.iter().copied().enumerate() {
+                let r = ai_setup_row_rect(i);
+                let on = cfg.enabled[p.idx()];
+                let det = auth_states[p.idx()] == AuthStatus::Detected;
+                let row_hov = hover == AiHit::SetupToggle(p);
+                let accent = p.accent();
+
+                let bg = if on {
+                    if row_hov { [accent[0], accent[1], accent[2], 42] } else { [accent[0], accent[1], accent[2], 24] }
+                } else if row_hov {
+                    [255, 255, 255, 24]
+                } else {
+                    [255, 255, 255, 13]
+                };
+                fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 12.0, bg);
+                // Left accent stripe
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    r[0] + 6.0,
+                    r[1] + 10.0,
+                    3.0,
+                    r[3] - 20.0,
+                    1.5,
+                    if on { accent } else { [accent[0], accent[1], accent[2], 125] },
+                );
+
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_semi_12,
+                    p.name(),
+                    r[0] as i32 + 17,
+                    r[1] as i32 + 10,
+                    [246, 249, 255, 250],
+                );
+
+                // Live local-detection status badge next to title
+                let (nw, _) = text.measure(text.font_semi_12, p.name());
+                let badge_x = r[0] + 22.0 + nw as f32;
+                let badge_lbl = if det { "Detected" } else { "Not linked" };
+                let (bw, _) = text.measure(text.font_small_10, badge_lbl);
+                let badge_w = (bw as f32 + 10.0).min((r[0] + r[2] - 54.0 - badge_x).max(0.0));
+                if badge_w >= 40.0 {
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        badge_x,
+                        r[1] + 11.0,
+                        badge_w,
+                        15.0,
+                        7.5,
+                        if det { [46, 204, 113, 62] } else { [255, 255, 255, 20] },
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        badge_lbl,
+                        badge_x + badge_w * 0.5,
+                        r[1] as i32 + 12,
+                        if det { [134, 248, 176, 255] } else { [186, 196, 214, 195] },
+                    );
+                }
+
+                // Helpful credential hint line
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    p.auth_hint(),
+                    r[0] as i32 + 17,
+                    r[1] as i32 + 37,
+                    214,
+                    [174, 186, 208, 195],
+                );
+
+                // Enable toggle switch top-right
+                let sw = ai_setup_toggle_rect(i);
+                draw_toggle_switch(dst, cw, ch, sw, on, row_hov);
+
+                // Action button bottom-right (`Login` / `API Key` / `Ready`)
+                let ab = ai_setup_action_rect(i);
+                let a_hov = hover == AiHit::SetupAction(p);
+                let a_lbl = if p == AiProvider::Grok {
+                    "API Key"
+                } else if det {
+                    "Relogin"
+                } else {
+                    "Login"
+                };
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    ab[0],
+                    ab[1],
+                    ab[2],
+                    ab[3],
+                    7.0,
+                    if a_hov { [255, 255, 255, 38] } else { [255, 255, 255, 18] },
+                );
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    a_lbl,
+                    ab[0] + ab[2] * 0.5,
+                    ab[1] as i32 + 4,
+                    [232, 238, 250, 235],
+                );
+            }
+
+            // Bottom CTA Button
+            let db = ai_done_setup_rect();
+            if has_any {
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    db[0],
+                    db[1],
+                    db[2],
+                    db[3],
+                    10.0,
+                    if hover == AiHit::DoneSetupBtn { [30, 148, 255, 245] } else { [10, 132, 255, 215] },
+                );
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_semi_12,
+                    "View Live Limits",
+                    db[0] + db[2] * 0.5,
+                    db[1] as i32 + 8,
+                    [255, 255, 255, 255],
+                );
+            } else {
+                fill_rrect(dst, cw, ch, db[0], db[1], db[2], db[3], 10.0, [255, 255, 255, 14]);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    "Toggle any provider above to start monitoring",
+                    db[0] + db[2] * 0.5,
+                    db[1] as i32 + 8,
+                    [176, 188, 210, 195],
+                );
+            }
+
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Quotas fetch only when opened · 0% idle network & RAM",
+                cw as f32 * 0.5,
+                413,
+                [162, 174, 196, 185],
+            );
+        }
+
+        AiPage::GrokConfig => {
+            let rb = ai_back_rect();
+            if hover == AiHit::BackBtn {
+                fill_rrect(dst, cw, ch, rb[0], rb[1], rb[2], rb[3], 9.0, [255, 255, 255, 32]);
+            }
+            draw_back_arrow_icon(
+                dst,
+                cw,
+                ch,
+                rb[0] + rb[2] * 0.5,
+                rb[1] + rb[3] * 0.5,
+                [242, 246, 252, 255],
+            );
+            text.draw(dst, cw, ch, text.font_bold_13, "Grok (xAI) Setup", 58, 28, [248, 250, 255, 255]);
+            fill_rrect(dst, cw, ch, 24.0, 56.0, 312.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            // Honest info note
+            fill_rrect(dst, cw, ch, 24.0, 66.0, 312.0, 54.0, 12.0, [255, 255, 255, 14]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Consumer grok.com has no public quota API. Enter",
+                36,
+                75,
+                [206, 216, 234, 225],
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "your xAI Console Team ID + Management Key below.",
+                36,
+                92,
+                [206, 216, 234, 225],
+            );
+
+            let rc = ai_grok_console_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rc[0],
+                rc[1],
+                rc[2],
+                rc[3],
+                9.0,
+                if hover == AiHit::GrokOpenConsole { [255, 255, 255, 34] } else { [255, 255, 255, 16] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Open xAI Console (console.x.ai)",
+                rc[0] + rc[2] * 0.5,
+                rc[1] as i32 + 6,
+                [146, 210, 255, 250],
+            );
+
+            // Team ID field
+            text.draw(dst, cw, ch, text.font_small_10, "Team ID (Ctrl+V to paste)", 26, 169, [186, 198, 218, 220]);
+            let rt = ai_grok_team_rect();
+            let t_act = grok_field == GrokField::TeamId;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rt[0],
+                rt[1],
+                rt[2],
+                rt[3],
+                9.0,
+                if t_act { [10, 132, 255, 44] } else if hover == AiHit::GrokTeamField { [255, 255, 255, 24] } else { [255, 255, 255, 14] },
+            );
+            if t_act {
+                fill_rrect(dst, cw, ch, rt[0] + 6.0, rt[1] + rt[3] - 1.5, rt[2] - 12.0, 1.5, 0.75, [48, 168, 255, 235]);
+            }
+            let t_disp = if t_act {
+                format!("{grok_team_draft}|")
+            } else if grok_team_draft.is_empty() {
+                "e.g. team_01abc...".to_string()
+            } else {
+                grok_team_draft.to_string()
             };
             text.draw_clipped(
                 dst,
                 cw,
                 ch,
                 text.font_reg_11,
-                line1,
-                r[0] as i32 + 12,
-                r[1] as i32 + 8,
-                226,
-                if copied_flash == Some(idx) {
-                    [130, 246, 168, 255]
-                } else {
-                    [242, 246, 255, 245]
-                },
+                &t_disp,
+                rt[0] as i32 + 10,
+                rt[1] as i32 + 8,
+                rt[2] as i32 - 20,
+                if grok_team_draft.is_empty() && !t_act { [162, 174, 196, 165] } else { [248, 250, 255, 255] },
             );
-            let sub = if entry.pinned {
-                format!("Pinned · {} chars", entry.text.chars().count())
+
+            // Management Key field (masked cleanly for privacy!)
+            text.draw(dst, cw, ch, text.font_small_10, "Management API Key (Ctrl+V to paste)", 26, 231, [186, 198, 218, 220]);
+            let rk = ai_grok_key_rect();
+            let k_act = grok_field == GrokField::MgmtKey;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rk[0],
+                rk[1],
+                rk[2],
+                rk[3],
+                9.0,
+                if k_act { [10, 132, 255, 44] } else if hover == AiHit::GrokKeyField { [255, 255, 255, 24] } else { [255, 255, 255, 14] },
+            );
+            if k_act {
+                fill_rrect(dst, cw, ch, rk[0] + 6.0, rk[1] + rk[3] - 1.5, rk[2] - 12.0, 1.5, 0.75, [48, 168, 255, 235]);
+            }
+            let k_masked = if grok_key_draft.is_empty() {
+                if k_act { "|".to_string() } else { "Paste xAI Management Key...".to_string() }
             } else {
-                format!("Click to copy · {} chars", entry.text.chars().count())
+                let n = grok_key_draft.chars().count();
+                let tail: String = grok_key_draft.chars().skip(n.saturating_sub(4)).collect();
+                let dots = "•".repeat(n.saturating_sub(4).min(18));
+                if k_act { format!("{dots}{tail}|") } else { format!("{dots}{tail}") }
             };
             text.draw_clipped(
                 dst,
                 cw,
                 ch,
-                text.font_small_10,
-                &sub,
-                r[0] as i32 + 12,
-                r[1] as i32 + 25,
-                220,
-                if entry.pinned {
-                    [136, 206, 255, 220]
-                } else {
-                    [172, 182, 202, 180]
-                },
+                text.font_reg_11,
+                &k_masked,
+                rk[0] as i32 + 10,
+                rk[1] as i32 + 8,
+                rk[2] as i32 - 20,
+                if grok_key_draft.is_empty() && !k_act { [162, 174, 196, 165] } else { [248, 250, 255, 255] },
             );
 
-            // Pin button
-            let rp = clip_pin_rect(vi);
-            let p_hov = hover == ClipHit::PinRow(idx);
-            if p_hov {
-                fill_rrect(dst, cw, ch, rp[0], rp[1], rp[2], rp[3], 7.0, [255, 255, 255, 34]);
-            }
-            draw_pin_icon(
+            // Save & Connect button
+            let rsave = ai_grok_save_rect();
+            let ready = !grok_team_draft.trim().is_empty() && !grok_key_draft.trim().is_empty();
+            fill_rrect(
                 dst,
                 cw,
                 ch,
-                rp[0] + rp[2] * 0.5,
-                rp[1] + rp[3] * 0.5,
-                entry.pinned,
-                if entry.pinned {
-                    [110, 206, 255, 255]
-                } else if p_hov {
-                    [245, 248, 255, 240]
+                rsave[0],
+                rsave[1],
+                rsave[2],
+                rsave[3],
+                10.0,
+                if ready {
+                    if hover == AiHit::GrokSaveBtn { [30, 148, 255, 245] } else { [10, 132, 255, 215] }
                 } else {
-                    [186, 196, 214, 175]
+                    [255, 255, 255, 18]
                 },
             );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Save & Connect Grok",
+                rsave[0] + rsave[2] * 0.5,
+                rsave[1] as i32 + 9,
+                if ready { [255, 255, 255, 255] } else { [180, 192, 212, 185] },
+            );
 
-            // Delete `x` button
-            let rd = clip_del_rect(vi);
-            let d_hov = hover == ClipHit::DelRow(idx);
-            if d_hov {
-                fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 7.0, [255, 69, 58, 96]);
-            }
-            let dcx = rd[0] + rd[2] * 0.5;
-            let dcy = rd[1] + rd[3] * 0.5;
-            let xcol = if d_hov {
-                [255, 220, 218, 255]
-            } else {
-                [186, 196, 214, 170]
-            };
-            draw_segment(dst, cw, ch, dcx - 3.2, dcy - 3.2, dcx + 3.2, dcy + 3.2, 0.85, xcol);
-            draw_segment(dst, cw, ch, dcx + 3.2, dcy - 3.2, dcx - 3.2, dcy + 3.2, 0.85, xcol);
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Saved locally in %APPDATA%\\lucent-rust\\ai_monitor.txt",
+                cw as f32 * 0.5,
+                413,
+                [162, 174, 196, 180],
+            );
         }
     }
-
-    let foot = if items.len() > CLIP_MAX_ROWS {
-        format!("{} items · Scroll to see more", items.len())
-    } else {
-        format!("{} items · Pinned snippets stay saved", items.len())
-    };
-    text.draw_centered(
-        dst,
-        cw,
-        ch,
-        text.font_small_10,
-        &foot,
-        cw as f32 * 0.5,
-        382,
-        [168, 178, 198, 185],
-    );
 }
 
 // ============================================================================

@@ -1,0 +1,1615 @@
+//! Ultra-lightweight pure-Rust AI Limit & Quota Monitor for Windows 11.
+//! - Zero external crates (reuses Win32 `winhttp.dll` dynamically loaded on demand -> 0 B idle).
+//! - Zero background network traffic when the popup is closed.
+//! - Dynamically renders whatever quota windows each provider's live API returns:
+//!   1. ChatGPT / Codex  (`%USERPROFILE%\.codex\auth.json` -> `chatgpt.com/backend-api/wham/usage`)
+//!   2. Antigravity      (`agy usage --json` -> `command.data.groups[].buckets[]`)
+//!   3. Claude           (`%USERPROFILE%\.claude\.credentials.json` -> `api.anthropic.com/api/oauth/usage`)
+//!   4. Grok (xAI API)   (xAI Management Key + Team ID -> `management-api.x.ai/v1/billing/teams/{id}/prepaid/balance`)
+
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AiProvider {
+    Codex = 0,
+    Antigravity = 1,
+    Claude = 2,
+    Grok = 3,
+}
+
+impl AiProvider {
+    pub const ALL: [AiProvider; 4] = [
+        AiProvider::Codex,
+        AiProvider::Antigravity,
+        AiProvider::Claude,
+        AiProvider::Grok,
+    ];
+
+    pub fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub fn id_str(self) -> &'static str {
+        match self {
+            AiProvider::Codex => "codex",
+            AiProvider::Antigravity => "antigravity",
+            AiProvider::Claude => "claude",
+            AiProvider::Grok => "grok",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim() {
+            "codex" => Some(AiProvider::Codex),
+            "antigravity" => Some(AiProvider::Antigravity),
+            "claude" => Some(AiProvider::Claude),
+            "grok" => Some(AiProvider::Grok),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AiProvider::Codex => "ChatGPT / Codex",
+            AiProvider::Antigravity => "Antigravity",
+            AiProvider::Claude => "Claude",
+            AiProvider::Grok => "Grok (xAI)",
+        }
+    }
+
+    pub fn accent(self) -> [u8; 4] {
+        match self {
+            AiProvider::Codex => [34, 211, 152, 255],       // Emerald
+            AiProvider::Antigravity => [64, 174, 255, 255], // Electric Blue
+            AiProvider::Claude => [238, 140, 96, 255],      // Warm Terracotta
+            AiProvider::Grok => [196, 212, 236, 255],       // Silver Ice
+        }
+    }
+
+    pub fn auth_hint(self) -> &'static str {
+        match self {
+            AiProvider::Codex => "Uses ~/.codex/auth.json (codex login)",
+            AiProvider::Antigravity => "Uses Antigravity CLI (agy usage --json)",
+            AiProvider::Claude => "Uses Claude Code OAuth (claude login)",
+            AiProvider::Grok => "xAI Management Key (console.x.ai)",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AuthStatus {
+    Detected,
+    Missing,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuotaBar {
+    pub label: String,
+    pub used_pct: Option<f32>, // 0.0..=100.0 (None = text-only readout)
+    pub value_text: String,    // e.g. "24% used", "82% left", "$48.50 left"
+    pub reset_text: String,    // e.g. "Resets in 3h 18m"
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderQuota {
+    pub provider: AiProvider,
+    pub connected: bool,
+    pub loading: bool,
+    pub plan_badge: String,
+    pub subtitle: String,
+    pub bars: Vec<QuotaBar>,
+    pub error: Option<String>,
+    pub fetched_at: Option<Instant>,
+}
+
+impl ProviderQuota {
+    pub fn empty(provider: AiProvider) -> Self {
+        Self {
+            provider,
+            connected: false,
+            loading: false,
+            plan_badge: String::new(),
+            subtitle: String::new(),
+            bars: Vec::new(),
+            error: None,
+            fetched_at: None,
+        }
+    }
+}
+
+/// Persisted user configuration (`%APPDATA%\lucent-rust\ai_monitor.txt`).
+/// Starts completely clean (all providers off) until the user chooses which ones to connect & show.
+#[derive(Clone, Debug, Default)]
+pub struct AiMonitorConfig {
+    pub enabled: [bool; 4],
+    pub xai_team_id: String,
+    pub xai_mgmt_key: String,
+}
+
+impl AiMonitorConfig {
+    pub fn any_enabled(&self) -> bool {
+        self.enabled.iter().any(|&v| v)
+    }
+
+    pub fn enabled_providers(&self) -> Vec<AiProvider> {
+        AiProvider::ALL
+            .iter()
+            .copied()
+            .filter(|p| self.enabled[p.idx()])
+            .collect()
+    }
+}
+
+fn config_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("lucent-rust").join("ai_monitor.txt"))
+}
+
+pub fn load_config() -> AiMonitorConfig {
+    let mut cfg = AiMonitorConfig::default();
+    if let Some(path) = config_file() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            for line in raw.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                match k.trim() {
+                    "enabled" => {
+                        for tok in v.split(',') {
+                            if let Some(p) = AiProvider::from_id(tok) {
+                                cfg.enabled[p.idx()] = true;
+                            }
+                        }
+                    }
+                    "xai_team_id" => cfg.xai_team_id = v.trim().to_string(),
+                    "xai_mgmt_key" => cfg.xai_mgmt_key = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    cfg
+}
+
+pub fn save_config(cfg: &AiMonitorConfig) {
+    if let Some(path) = config_file() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let enabled_list: Vec<&str> = cfg
+            .enabled_providers()
+            .into_iter()
+            .map(|p| p.id_str())
+            .collect();
+        let out = format!(
+            "enabled={}\nxai_team_id={}\nxai_mgmt_key={}\n",
+            enabled_list.join(","),
+            cfg.xai_team_id.trim(),
+            cfg.xai_mgmt_key.trim()
+        );
+        let _ = std::fs::write(path, out);
+    }
+}
+
+fn user_profile_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
+}
+
+fn codex_auth_path() -> Option<PathBuf> {
+    user_profile_dir().map(|h| h.join(".codex").join("auth.json"))
+}
+
+fn claude_creds_path() -> Option<PathBuf> {
+    user_profile_dir().map(|h| h.join(".claude").join(".credentials.json"))
+}
+
+fn find_exe_on_path(candidates: &[&str]) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let npm_dir = PathBuf::from(appdata).join("npm");
+        for name in candidates {
+            let p = npm_dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local_bin = PathBuf::from(local).join("Programs").join("Antigravity").join("bin");
+        for name in candidates {
+            let p = local_bin.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Fast local check (0 network, < 0.2ms) for whether credentials/CLI are present on this PC.
+pub fn detect_auth(provider: AiProvider, cfg: &AiMonitorConfig) -> AuthStatus {
+    match provider {
+        AiProvider::Codex => {
+            if codex_auth_path().is_some_and(|p| p.is_file()) {
+                AuthStatus::Detected
+            } else {
+                AuthStatus::Missing
+            }
+        }
+        AiProvider::Antigravity => {
+            if find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]).is_some() {
+                AuthStatus::Detected
+            } else {
+                AuthStatus::Missing
+            }
+        }
+        AiProvider::Claude => {
+            if claude_creds_path().is_some_and(|p| p.is_file()) {
+                AuthStatus::Detected
+            } else {
+                AuthStatus::Missing
+            }
+        }
+        AiProvider::Grok => {
+            let has_key = !cfg.xai_mgmt_key.trim().is_empty()
+                || std::env::var("XAI_MANAGEMENT_KEY")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            let has_team = !cfg.xai_team_id.trim().is_empty()
+                || std::env::var("XAI_TEAM_ID")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            if has_key && has_team {
+                AuthStatus::Detected
+            } else {
+                AuthStatus::Missing
+            }
+        }
+    }
+}
+
+/// Launches the official login flow or setup page for a provider when the user clicks "Login / Setup".
+pub fn launch_provider_login(provider: AiProvider) {
+    match provider {
+        AiProvider::Codex => {
+            if find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]).is_some() {
+                let _ = Command::new("cmd.exe")
+                    .args(["/K", "codex login"])
+                    .spawn();
+            } else {
+                crate::apps::launch_path("https://developers.openai.com/codex/cli/");
+            }
+        }
+        AiProvider::Antigravity => {
+            if let Some(agy) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) {
+                let _ = Command::new("cmd.exe")
+                    .args(["/K", &format!("\"{}\" login", agy.display())])
+                    .spawn();
+            } else {
+                crate::apps::launch_path("https://antigravity.google/docs/getting-started");
+            }
+        }
+        AiProvider::Claude => {
+            if find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]).is_some() {
+                let _ = Command::new("cmd.exe")
+                    .args(["/K", "claude login"])
+                    .spawn();
+            } else {
+                crate::apps::launch_path("https://docs.anthropic.com/en/docs/claude-code/overview");
+            }
+        }
+        AiProvider::Grok => {
+            crate::apps::launch_path("https://console.x.ai/");
+        }
+    }
+}
+
+/// Fetches live dynamic quota snapshot for a single provider (runs on a background thread).
+pub fn fetch_provider(provider: AiProvider, cfg: &AiMonitorConfig) -> ProviderQuota {
+    match provider {
+        AiProvider::Codex => fetch_codex(),
+        AiProvider::Antigravity => fetch_antigravity(),
+        AiProvider::Claude => fetch_claude(),
+        AiProvider::Grok => fetch_grok(cfg),
+    }
+}
+
+// ============================================================================
+// 1. ChatGPT / Codex Dynamic Quota Fetcher
+// ============================================================================
+
+fn fetch_codex() -> ProviderQuota {
+    let mut out = ProviderQuota::empty(AiProvider::Codex);
+    out.fetched_at = Some(Instant::now());
+
+    let Some(path) = codex_auth_path() else {
+        out.error = Some("Sign in with `codex login` to connect".to_string());
+        return out;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        out.error = Some("No ~/.codex/auth.json found · run `codex login`".to_string());
+        return out;
+    };
+    let Some(root) = parse_json(&raw) else {
+        out.error = Some("Could not parse ~/.codex/auth.json".to_string());
+        return out;
+    };
+
+    let tokens = root.get("tokens");
+    let mut access_token = tokens
+        .and_then(|t| t.get("access_token"))
+        .and_then(|v| v.as_str())
+        .or_else(|| root.get("access_token").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let refresh_token = tokens
+        .and_then(|t| t.get("refresh_token"))
+        .and_then(|v| v.as_str())
+        .or_else(|| root.get("refresh_token").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let account_id = tokens
+        .and_then(|t| t.get("account_id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| root.get("account_id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+
+    if access_token.is_empty() {
+        out.error = Some("No OAuth token in ~/.codex/auth.json · run `codex login`".to_string());
+        return out;
+    }
+
+    let mut resp = query_codex_usage(&access_token, &account_id);
+    if matches!(resp.as_ref().map(|r| r.status), Ok(401)) && !refresh_token.is_empty() {
+        if let Some(new_tok) = refresh_codex_token(&refresh_token) {
+            access_token = new_tok;
+            resp = query_codex_usage(&access_token, &account_id);
+        }
+    }
+
+    let http = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
+
+    if http.status == 401 || http.status == 403 {
+        out.error = Some("Session expired · run `codex login` to refresh".to_string());
+        return out;
+    }
+    if http.status == 429 {
+        out.error = Some("Rate-limited (429) · wait a minute & refresh".to_string());
+        return out;
+    }
+    if http.status < 200 || http.status >= 300 {
+        out.error = Some(format!("OpenAI usage HTTP {}", http.status));
+        return out;
+    }
+
+    let Some(json) = parse_json(&http.body) else {
+        out.error = Some("Unexpected response from ChatGPT usage API".to_string());
+        return out;
+    };
+
+    out.connected = true;
+    let plan = json
+        .get("plan_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ChatGPT");
+    out.plan_badge = capitalize_plan(plan);
+    if let Some(email) = json.get("email").and_then(|v| v.as_str()) {
+        out.subtitle = email.to_string();
+    }
+
+    // Dynamically inspect primary_window & secondary_window (either may be null/omitted on Pro or promos!)
+    if let Some(rl) = json.get("rate_limit") {
+        if let Some(w) = rl.get("primary_window").filter(|v| !v.is_null()) {
+            if let Some(bar) = parse_codex_window(w, None) {
+                out.bars.push(bar);
+            }
+        }
+        if let Some(w) = rl.get("secondary_window").filter(|v| !v.is_null()) {
+            if let Some(bar) = parse_codex_window(w, None) {
+                out.bars.push(bar);
+            }
+        }
+    }
+
+    // Optional code review or additional model-specific rate limits (dynamically rendered if present!)
+    if let Some(cr) = json.get("code_review_rate_limit") {
+        if let Some(w) = cr.get("primary_window").filter(|v| !v.is_null()) {
+            if let Some(bar) = parse_codex_window(w, Some("Code Review")) {
+                out.bars.push(bar);
+            }
+        }
+    }
+    if let Some(add_arr) = json.get("additional_rate_limits").and_then(|v| v.as_arr()) {
+        for item in add_arr {
+            let prefix = item
+                .get("limit_name")
+                .or_else(|| item.get("metered_feature"))
+                .and_then(|v| v.as_str())
+                .map(prettify_key);
+            if let Some(rl) = item.get("rate_limit") {
+                for wk in ["primary_window", "secondary_window"] {
+                    if let Some(w) = rl.get(wk).filter(|v| !v.is_null()) {
+                        if let Some(bar) = parse_codex_window(w, prefix.as_deref()) {
+                            out.bars.push(bar);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Credits balance if active
+    if let Some(cr) = json.get("credits") {
+        let has_cr = cr.get("has_credits").and_then(|v| v.as_bool()).unwrap_or(false);
+        let unlim = cr.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+        if unlim {
+            out.bars.push(QuotaBar {
+                label: "Extra Credits".to_string(),
+                used_pct: Some(0.0),
+                value_text: "Unlimited".to_string(),
+                reset_text: String::new(),
+            });
+        } else if has_cr {
+            if let Some(bal) = cr.get("balance").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_f64().map(|n| format!("{n:.2}")))
+            }) {
+                out.bars.push(QuotaBar {
+                    label: "Extra Credits".to_string(),
+                    used_pct: None,
+                    value_text: format!("{bal} credits"),
+                    reset_text: String::new(),
+                });
+            }
+        }
+    }
+
+    if out.bars.is_empty() {
+        let allowed = json
+            .get("rate_limit")
+            .and_then(|r| r.get("allowed"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        out.bars.push(QuotaBar {
+            label: "Active Caps".to_string(),
+            used_pct: Some(if allowed { 0.0 } else { 100.0 }),
+            value_text: if allowed {
+                "No active limit".to_string()
+            } else {
+                "Limit reached".to_string()
+            },
+            reset_text: String::new(),
+        });
+    }
+
+    out
+}
+
+fn parse_codex_window(w: &JsonVal, prefix: Option<&str>) -> Option<QuotaBar> {
+    let used = w.get("used_percent").and_then(|v| v.as_f64())? as f32;
+    let clamped = used.clamp(0.0, 100.0);
+    let win_secs = w
+        .get("limit_window_seconds")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as i64)
+        .unwrap_or(0);
+    let base_lbl = format_window_duration_label(win_secs);
+    let label = match prefix {
+        Some(p) if !p.is_empty() => format!("{p} · {base_lbl}"),
+        _ => base_lbl,
+    };
+
+    let reset_text = if let Some(after) = w.get("reset_after_seconds").and_then(|v| v.as_f64()) {
+        format_countdown_secs(after.round() as i64)
+    } else if let Some(epoch) = w.get("reset_at").and_then(|v| v.as_f64()) {
+        format_countdown_epoch(epoch.round() as i64)
+    } else {
+        String::new()
+    };
+
+    Some(QuotaBar {
+        label,
+        used_pct: Some(clamped),
+        value_text: format!("{}% used", clamped.round() as i32),
+        reset_text,
+    })
+}
+
+fn query_codex_usage(access_token: &str, account_id: &str) -> Result<HttpResp, String> {
+    let mut headers = format!(
+        "Authorization: Bearer {access_token}\r\nAccept: application/json\r\n"
+    );
+    if !account_id.is_empty() {
+        headers.push_str(&format!("ChatGPT-Account-Id: {account_id}\r\n"));
+    }
+    winhttp_request(
+        "GET",
+        "chatgpt.com",
+        "/backend-api/wham/usage",
+        &headers,
+        None,
+        "lucent-rust/2.2",
+    )
+}
+
+fn refresh_codex_token(refresh_token: &str) -> Option<String> {
+    let body = format!(
+        "grant_type=refresh_token&client_id=app_EMoamEEZ73f0CkXaXp7hrann&refresh_token={}",
+        url_encode(refresh_token)
+    );
+    let resp = winhttp_request(
+        "POST",
+        "auth.openai.com",
+        "/oauth/token",
+        "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n",
+        Some(body.as_bytes()),
+        "lucent-rust/2.2",
+    )
+    .ok()?;
+    if resp.status < 200 || resp.status >= 300 {
+        return None;
+    }
+    let json = parse_json(&resp.body)?;
+    json.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+// ============================================================================
+// 2. Antigravity Dynamic Quota Fetcher (`agy usage --json`)
+// ============================================================================
+
+fn fetch_antigravity() -> ProviderQuota {
+    let mut out = ProviderQuota::empty(AiProvider::Antigravity);
+    out.fetched_at = Some(Instant::now());
+
+    let Some(agy_bin) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) else {
+        out.error = Some("`agy` CLI not found · install Antigravity CLI & run `agy login`".to_string());
+        return out;
+    };
+
+    let output = Command::new(&agy_bin)
+        .args(["usage", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(res) = output else {
+        out.error = Some("Failed to run `agy usage --json`".to_string());
+        return out;
+    };
+
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    let json_text = stdout
+        .find('{')
+        .map(|i| &stdout[i..])
+        .unwrap_or(stdout.trim());
+
+    let Some(root) = parse_json(json_text) else {
+        let msg = if !stderr.trim().is_empty() {
+            stderr.lines().next().unwrap_or("Not signed in").trim().to_string()
+        } else {
+            "Sign in with `agy login` to read Antigravity quotas".to_string()
+        };
+        out.error = Some(msg.chars().take(72).collect());
+        return out;
+    };
+
+    let groups = root
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| root.get("data").and_then(|d| d.get("groups")))
+        .or_else(|| root.get("groups"))
+        .and_then(|v| v.as_arr());
+
+    let Some(groups) = groups else {
+        out.error = Some("No quota pools returned · run `agy login`".to_string());
+        return out;
+    };
+
+    out.connected = true;
+    out.plan_badge = root
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("tier").or_else(|| d.get("plan")))
+        .and_then(|v| v.as_str())
+        .map(capitalize_plan)
+        .unwrap_or_else(|| "Antigravity".to_string());
+
+    for g in groups {
+        let group_name = g
+            .get("description")
+            .or_else(|| g.get("name"))
+            .or_else(|| g.get("id"))
+            .and_then(|v| v.as_str())
+            .map(short_ag_group)
+            .unwrap_or_else(|| "Model Pool".to_string());
+
+        if let Some(buckets) = g.get("buckets").and_then(|v| v.as_arr()) {
+            let multi = buckets.len() > 1;
+            for b in buckets {
+                let rem_frac = b
+                    .get("remaining_fraction")
+                    .or_else(|| b.get("remainingFraction"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                let used_pct = ((1.0 - rem_frac) * 100.0) as f32;
+                let left_pct = (rem_frac * 100.0).round() as i32;
+
+                let bucket_id = b
+                    .get("id")
+                    .or_else(|| b.get("window"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let win_tag = prettify_ag_bucket_id(bucket_id);
+                let label = if multi && !win_tag.is_empty() {
+                    format!("{group_name} · {win_tag}")
+                } else {
+                    group_name.clone()
+                };
+
+                let reset_raw = b
+                    .get("reset_time")
+                    .or_else(|| b.get("resetTime"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let reset_text = if reset_raw.starts_with("1970-01-01") || reset_raw.is_empty() {
+                    if left_pct >= 100 {
+                        "Full · Ready".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    parse_iso8601_epoch(reset_raw)
+                        .map(format_countdown_epoch)
+                        .unwrap_or_default()
+                };
+
+                out.bars.push(QuotaBar {
+                    label,
+                    used_pct: Some(used_pct),
+                    value_text: format!("{left_pct}% left"),
+                    reset_text,
+                });
+            }
+        }
+    }
+
+    if out.bars.is_empty() {
+        out.bars.push(QuotaBar {
+            label: "Active Quota".to_string(),
+            used_pct: Some(0.0),
+            value_text: "100% left".to_string(),
+            reset_text: "Ready".to_string(),
+        });
+    }
+
+    out
+}
+
+fn short_ag_group(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= 22 {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(21).collect::<String>() + "…"
+}
+
+fn prettify_ag_bucket_id(id: &str) -> String {
+    let low = id.to_ascii_lowercase();
+    if low.contains("5h") || low.contains("five_hour") || low.contains("session") {
+        "5h".to_string()
+    } else if low.contains("week") || low.contains("7d") || low.contains("seven_day") {
+        "Weekly".to_string()
+    } else if low.contains("day") || low.contains("24h") {
+        "Daily".to_string()
+    } else if id.is_empty() {
+        String::new()
+    } else {
+        prettify_key(id)
+    }
+}
+
+// ============================================================================
+// 3. Claude Dynamic Quota Fetcher (`api.anthropic.com/api/oauth/usage`)
+// ============================================================================
+
+fn fetch_claude() -> ProviderQuota {
+    let mut out = ProviderQuota::empty(AiProvider::Claude);
+    out.fetched_at = Some(Instant::now());
+
+    let Some(path) = claude_creds_path() else {
+        out.error = Some("Sign in with `claude login` to connect".to_string());
+        return out;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        out.error = Some("No ~/.claude/.credentials.json · run `claude login`".to_string());
+        return out;
+    };
+    let Some(creds) = parse_json(&raw) else {
+        out.error = Some("Could not parse Claude credentials".to_string());
+        return out;
+    };
+
+    let oauth = creds.get("claudeAiOauth");
+    let token = oauth
+        .and_then(|o| o.get("accessToken"))
+        .and_then(|v| v.as_str())
+        .or_else(|| creds.get("accessToken").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if token.is_empty() {
+        out.error = Some("No OAuth token in Claude credentials · run `claude login`".to_string());
+        return out;
+    }
+
+    let sub_type = oauth
+        .and_then(|o| o.get("subscriptionType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Claude");
+
+    let headers = format!(
+        "Authorization: Bearer {token}\r\nanthropic-beta: oauth-2025-04-20\r\nAccept: application/json\r\nContent-Type: application/json\r\n"
+    );
+    let http = match winhttp_request(
+        "GET",
+        "api.anthropic.com",
+        "/api/oauth/usage",
+        &headers,
+        None,
+        "claude-code/2.0.0",
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
+
+    if http.status == 401 || http.status == 403 {
+        out.error = Some("Claude token expired · run `claude login`".to_string());
+        return out;
+    }
+    if http.status == 429 {
+        out.error = Some("Anthropic rate-limit (429) · try again in 1m".to_string());
+        return out;
+    }
+    if http.status < 200 || http.status >= 300 {
+        out.error = Some(format!("Claude usage HTTP {}", http.status));
+        return out;
+    }
+
+    let Some(json) = parse_json(&http.body) else {
+        out.error = Some("Unexpected response from Claude usage API".to_string());
+        return out;
+    };
+
+    out.connected = true;
+    out.plan_badge = capitalize_plan(sub_type);
+
+    // Dynamically inspect EVERY non-null quota bucket returned by Anthropic!
+    // Adapts automatically to Pro, Max, Ultra, or newly added model caps (Sonnet, Opus, etc.)
+    if let Some(entries) = json.as_obj() {
+        // Preferred display order first, then any unknown future buckets dynamically!
+        let preferred = [
+            "five_hour",
+            "seven_day",
+            "seven_day_sonnet",
+            "seven_day_opus",
+            "seven_day_haiku",
+        ];
+        for key in preferred {
+            if let Some(val) = json.get(key).filter(|v| !v.is_null()) {
+                if let Some(bar) = parse_claude_bucket(key, val) {
+                    out.bars.push(bar);
+                }
+            }
+        }
+        for (key, val) in entries {
+            if preferred.contains(&key.as_str()) || key == "extra_usage" || val.is_null() {
+                continue;
+            }
+            if let Some(bar) = parse_claude_bucket(key, val) {
+                out.bars.push(bar);
+            }
+        }
+    }
+
+    // Extra usage credits if enabled
+    if let Some(ex) = json.get("extra_usage") {
+        if ex.get("is_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let util = ex.get("utilization").and_then(|v| v.as_f64()).map(|n| n.clamp(0.0, 100.0) as f32);
+            let used = ex.get("used_credits").and_then(|v| v.as_f64());
+            let limit = ex.get("monthly_limit").and_then(|v| v.as_f64());
+            let val_txt = match (used, limit, util) {
+                (Some(u), Some(l), _) => format!("${:.2} / ${:.0}", u / 100.0, l / 100.0),
+                (_, _, Some(p)) => format!("{}% used", p.round() as i32),
+                _ => "Enabled".to_string(),
+            };
+            out.bars.push(QuotaBar {
+                label: "Extra Usage".to_string(),
+                used_pct: util,
+                value_text: val_txt,
+                reset_text: String::new(),
+            });
+        }
+    }
+
+    if out.bars.is_empty() {
+        out.bars.push(QuotaBar {
+            label: "Active Caps".to_string(),
+            used_pct: Some(0.0),
+            value_text: "No active limit".to_string(),
+            reset_text: String::new(),
+        });
+    }
+
+    out
+}
+
+fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
+    let util = val.get("utilization").and_then(|v| v.as_f64())? as f32;
+    let clamped = util.clamp(0.0, 100.0);
+    let label = match key {
+        "five_hour" => "5h Session".to_string(),
+        "seven_day" => "Weekly (All)".to_string(),
+        "seven_day_sonnet" => "Weekly · Sonnet".to_string(),
+        "seven_day_opus" => "Weekly · Opus".to_string(),
+        "seven_day_haiku" => "Weekly · Haiku".to_string(),
+        other => prettify_key(other),
+    };
+    let reset_text = val
+        .get("resets_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_iso8601_epoch)
+        .map(format_countdown_epoch)
+        .unwrap_or_default();
+
+    Some(QuotaBar {
+        label,
+        used_pct: Some(clamped),
+        value_text: format!("{}% used", clamped.round() as i32),
+        reset_text,
+    })
+}
+
+// ============================================================================
+// 4. Grok / xAI Dynamic Billing & Credit Fetcher (xAI Management API)
+// ============================================================================
+
+fn fetch_grok(cfg: &AiMonitorConfig) -> ProviderQuota {
+    let mut out = ProviderQuota::empty(AiProvider::Grok);
+    out.fetched_at = Some(Instant::now());
+
+    let team_id = if !cfg.xai_team_id.trim().is_empty() {
+        cfg.xai_team_id.trim().to_string()
+    } else {
+        std::env::var("XAI_TEAM_ID").unwrap_or_default().trim().to_string()
+    };
+    let mgmt_key = if !cfg.xai_mgmt_key.trim().is_empty() {
+        cfg.xai_mgmt_key.trim().to_string()
+    } else {
+        std::env::var("XAI_MANAGEMENT_KEY").unwrap_or_default().trim().to_string()
+    };
+
+    if team_id.is_empty() || mgmt_key.is_empty() {
+        out.error = Some("Add xAI Team ID & Management Key in Setup (⚙)".to_string());
+        return out;
+    }
+
+    let path = format!("/v1/billing/teams/{team_id}/prepaid/balance");
+    let headers = format!(
+        "Authorization: Bearer {mgmt_key}\r\nAccept: application/json\r\n"
+    );
+    let http = match winhttp_request(
+        "GET",
+        "management-api.x.ai",
+        &path,
+        &headers,
+        None,
+        "lucent-rust/2.2",
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
+
+    if http.status == 401 || http.status == 403 {
+        out.error = Some("Invalid xAI Management Key or Team ID".to_string());
+        return out;
+    }
+    if http.status < 200 || http.status >= 300 {
+        out.error = Some(format!("xAI Management API HTTP {}", http.status));
+        return out;
+    }
+
+    let Some(json) = parse_json(&http.body) else {
+        out.error = Some("Unexpected response from xAI API".to_string());
+        return out;
+    };
+
+    out.connected = true;
+    out.plan_badge = "xAI API".to_string();
+
+    // xAI represents prepaid balance in cents (often negative ledger convention for credit remaining)
+    let raw_total = json
+        .get("total")
+        .and_then(|t| t.get("val"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let remaining_cents = if raw_total < 0.0 { -raw_total } else { raw_total };
+    let remaining_usd = remaining_cents / 100.0;
+
+    let mut topped_up_cents = 0.0f64;
+    let mut spent_cents = 0.0f64;
+    if let Some(changes) = json.get("changes").and_then(|v| v.as_arr()) {
+        for ch in changes {
+            let amt = ch
+                .get("amount")
+                .and_then(|a| a.get("val"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let kind = ch.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind.contains("top_up") || kind.contains("credit") || amt < 0.0 {
+                topped_up_cents += amt.abs();
+            } else if amt > 0.0 {
+                spent_cents += amt;
+            }
+        }
+    }
+
+    let used_pct = if topped_up_cents > 0.5 {
+        Some(((1.0 - (remaining_cents / topped_up_cents)).clamp(0.0, 1.0) * 100.0) as f32)
+    } else {
+        None
+    };
+
+    out.bars.push(QuotaBar {
+        label: "Prepaid Balance".to_string(),
+        used_pct,
+        value_text: format!("${remaining_usd:.2} left"),
+        reset_text: if spent_cents > 0.5 {
+            format!("${:.2} spent", spent_cents / 100.0)
+        } else {
+            String::new()
+        },
+    });
+
+    out
+}
+
+// ============================================================================
+// Dynamic Formatting Helpers (Window Labels, ISO-8601 & Countdown Math)
+// ============================================================================
+
+fn format_window_duration_label(secs: i64) -> String {
+    if secs <= 0 {
+        return "Session".to_string();
+    }
+    if (secs - 18_000).abs() <= 600 {
+        return "5h Session".to_string();
+    }
+    if (secs - 604_800).abs() <= 3600 {
+        return "Weekly".to_string();
+    }
+    if (secs - 86_400).abs() <= 1800 {
+        return "Daily".to_string();
+    }
+    if secs >= 86_400 && secs % 86_400 == 0 {
+        format!("{}d Limit", secs / 86_400)
+    } else if secs >= 3600 {
+        format!("{}h Limit", (secs + 1800) / 3600)
+    } else {
+        format!("{}m Limit", (secs + 30) / 60)
+    }
+}
+
+fn format_countdown_epoch(target_epoch: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_countdown_secs(target_epoch - now)
+}
+
+fn format_countdown_secs(rem: i64) -> String {
+    if rem <= 0 {
+        return "Resetting now".to_string();
+    }
+    if rem < 60 {
+        return "Resets <1m".to_string();
+    }
+    let mins = rem / 60;
+    if mins < 60 {
+        return format!("Resets in {mins}m");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        return format!("Resets in {hours}h {rem_m}m");
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    format!("Resets in {days}d {rem_h}h")
+}
+
+/// Parses ISO-8601 UTC / offset timestamps (`2026-12-15T18:00:00Z` or `...+00:00`) into Unix epoch secs.
+fn parse_iso8601_epoch(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+
+    // Howard Hinnant's civil-to-days formula
+    let y_adj = y - if mo <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let m64 = mo as u64;
+    let d64 = d as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + d64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let mut epoch = days * 86_400 + hh * 3600 + mm * 60 + ss;
+
+    // Handle optional timezone offset (+HH:MM or -HH:MM) after fractional seconds
+    let rest = &s[19..];
+    if let Some(pos) = rest.find(['+', '-']) {
+        let sign = if rest.as_bytes()[pos] == b'+' { 1i64 } else { -1i64 };
+        let tz = &rest[pos + 1..];
+        if tz.len() >= 5 {
+            if let (Ok(oh), Ok(om)) = (tz[0..2].parse::<i64>(), tz[3..5].parse::<i64>()) {
+                epoch -= sign * (oh * 3600 + om * 60);
+            }
+        }
+    }
+    Some(epoch)
+}
+
+fn capitalize_plan(s: &str) -> String {
+    let clean = s.trim();
+    if clean.is_empty() {
+        return "Active".to_string();
+    }
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => "Active".to_string(),
+    }
+}
+
+fn prettify_key(s: &str) -> String {
+    s.split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(capitalize_plan)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// ============================================================================
+// On-Demand WinHTTP HTTPS Client (Zero External Crates, RAII Handles)
+// ============================================================================
+
+type HInternet = *mut c_void;
+
+type FnWinHttpOpen = extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> HInternet;
+type FnWinHttpSetTimeouts = extern "system" fn(HInternet, i32, i32, i32, i32) -> i32;
+type FnWinHttpConnect = extern "system" fn(HInternet, *const u16, u16, u32) -> HInternet;
+type FnWinHttpOpenRequest = extern "system" fn(
+    HInternet,
+    *const u16,
+    *const u16,
+    *const u16,
+    *const u16,
+    *const *const u16,
+    u32,
+) -> HInternet;
+type FnWinHttpSendRequest =
+    extern "system" fn(HInternet, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
+type FnWinHttpReceiveResponse = extern "system" fn(HInternet, *mut c_void) -> i32;
+type FnWinHttpQueryHeaders =
+    extern "system" fn(HInternet, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32;
+type FnWinHttpReadData = extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> i32;
+type FnWinHttpCloseHandle = extern "system" fn(HInternet) -> i32;
+
+struct WinHttpApi {
+    open: FnWinHttpOpen,
+    set_timeouts: FnWinHttpSetTimeouts,
+    connect: FnWinHttpConnect,
+    open_request: FnWinHttpOpenRequest,
+    send_request: FnWinHttpSendRequest,
+    receive_response: FnWinHttpReceiveResponse,
+    query_headers: FnWinHttpQueryHeaders,
+    read_data: FnWinHttpReadData,
+    close_handle: FnWinHttpCloseHandle,
+}
+
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn winhttp() -> Option<&'static WinHttpApi> {
+    static API: OnceLock<Option<WinHttpApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = wide_z("winhttp.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        Some(WinHttpApi {
+            open: std::mem::transmute(GetProcAddress(hmod, b"WinHttpOpen\0".as_ptr())?),
+            set_timeouts: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpSetTimeouts\0".as_ptr(),
+            )?),
+            connect: std::mem::transmute(GetProcAddress(hmod, b"WinHttpConnect\0".as_ptr())?),
+            open_request: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpOpenRequest\0".as_ptr(),
+            )?),
+            send_request: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpSendRequest\0".as_ptr(),
+            )?),
+            receive_response: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpReceiveResponse\0".as_ptr(),
+            )?),
+            query_headers: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpQueryHeaders\0".as_ptr(),
+            )?),
+            read_data: std::mem::transmute(GetProcAddress(hmod, b"WinHttpReadData\0".as_ptr())?),
+            close_handle: std::mem::transmute(GetProcAddress(
+                hmod,
+                b"WinHttpCloseHandle\0".as_ptr(),
+            )?),
+        })
+    })
+    .as_ref()
+}
+
+struct HttpGuard {
+    api: &'static WinHttpApi,
+    h: HInternet,
+}
+impl Drop for HttpGuard {
+    fn drop(&mut self) {
+        if !self.h.is_null() {
+            (self.api.close_handle)(self.h);
+        }
+    }
+}
+
+struct HttpResp {
+    status: u32,
+    body: String,
+}
+
+fn winhttp_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    user_agent: &str,
+) -> Result<HttpResp, String> {
+    let api = winhttp().ok_or_else(|| "winhttp.dll unavailable".to_string())?;
+    let ua_w = wide_z(user_agent);
+    let mut h_sess = (api.open)(
+        ua_w.as_ptr(),
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        null(),
+        null(),
+        0,
+    );
+    if h_sess.is_null() {
+        h_sess = (api.open)(
+            ua_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        );
+    }
+    if h_sess.is_null() {
+        return Err("Network init failed".to_string());
+    }
+    let _g_sess = HttpGuard { api, h: h_sess };
+    (api.set_timeouts)(h_sess, 5000, 6000, 8000, 10_000);
+
+    let host_w = wide_z(host);
+    let h_conn = (api.connect)(h_sess, host_w.as_ptr(), 443, 0);
+    if h_conn.is_null() {
+        return Err(format!("Could not connect to {host}"));
+    }
+    let _g_conn = HttpGuard { api, h: h_conn };
+
+    let method_w = wide_z(method);
+    let path_w = wide_z(path);
+    let h_req = (api.open_request)(
+        h_conn,
+        method_w.as_ptr(),
+        path_w.as_ptr(),
+        null(),
+        null(),
+        null(),
+        WINHTTP_FLAG_SECURE,
+    );
+    if h_req.is_null() {
+        return Err("Request creation failed".to_string());
+    }
+    let _g_req = HttpGuard { api, h: h_req };
+
+    let hdr_w = wide_z(headers);
+    let (body_ptr, body_len) = match body {
+        Some(b) if !b.is_empty() => (b.as_ptr() as *const c_void, b.len() as u32),
+        _ => (null(), 0),
+    };
+    if (api.send_request)(
+        h_req,
+        hdr_w.as_ptr(),
+        (hdr_w.len() - 1) as u32,
+        body_ptr,
+        body_len,
+        body_len,
+        0,
+    ) == 0
+    {
+        return Err(format!("Offline or blocked reaching {host}"));
+    }
+    if (api.receive_response)(h_req, null_mut()) == 0 {
+        return Err(format!("No response from {host}"));
+    }
+
+    let mut status: u32 = 0;
+    let mut status_sz = std::mem::size_of::<u32>() as u32;
+    let _ = (api.query_headers)(
+        h_req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        null(),
+        &mut status as *mut u32 as *mut c_void,
+        &mut status_sz,
+        null_mut(),
+    );
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut read_n: u32 = 0;
+        if (api.read_data)(
+            h_req,
+            chunk.as_mut_ptr() as *mut c_void,
+            chunk.len() as u32,
+            &mut read_n,
+        ) == 0
+            || read_n == 0
+        {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read_n as usize]);
+        if raw.len() > 512 * 1024 {
+            break;
+        }
+    }
+
+    Ok(HttpResp {
+        status,
+        body: String::from_utf8_lossy(&raw).into_owned(),
+    })
+}
+
+// ============================================================================
+// Lightweight Zero-Dependency JSON Parser (~130 lines, safe & panic-free)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn is_null(&self) -> bool {
+        matches!(self, JsonVal::Null)
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match *self {
+            JsonVal::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            JsonVal::Num(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+    fn as_obj(&self) -> Option<&[(String, JsonVal)]> {
+        match self {
+            JsonVal::Obj(o) => Some(o.as_slice()),
+            _ => None,
+        }
+    }
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Obj(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+fn parse_json(s: &str) -> Option<JsonVal> {
+    let mut p = JsonParser {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.parse_value(0)
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: u32) -> Option<JsonVal> {
+        if depth > 32 {
+            return None;
+        }
+        self.skip_ws();
+        let &ch = self.b.get(self.i)?;
+        match ch {
+            b'{' => self.parse_obj(depth + 1),
+            b'[' => self.parse_arr(depth + 1),
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b't' if self.b[self.i..].starts_with(b"true") => {
+                self.i += 4;
+                Some(JsonVal::Bool(true))
+            }
+            b'f' if self.b[self.i..].starts_with(b"false") => {
+                self.i += 5;
+                Some(JsonVal::Bool(false))
+            }
+            b'n' if self.b[self.i..].starts_with(b"null") => {
+                self.i += 4;
+                Some(JsonVal::Null)
+            }
+            b'-' | b'0'..=b'9' => self.parse_num().map(JsonVal::Num),
+            _ => None,
+        }
+    }
+
+    fn parse_str(&mut self) -> Option<String> {
+        if *self.b.get(self.i)? != b'"' {
+            return None;
+        }
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                return Some(out);
+            }
+            if c == b'\\' {
+                let esc = *self.b.get(self.i)?;
+                self.i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+                        self.i += 4;
+                        if let Ok(code) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+            } else if c < 0x80 {
+                out.push(c as char);
+            } else {
+                // Multi-byte UTF-8 sequence
+                let start = self.i - 1;
+                while self.i < self.b.len() && (self.b[self.i] & 0xC0) == 0x80 {
+                    self.i += 1;
+                }
+                if let Ok(seg) = std::str::from_utf8(&self.b[start..self.i]) {
+                    out.push_str(seg);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_num(&mut self) -> Option<f64> {
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        while self.i < self.b.len()
+            && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+        {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i]).ok()?.parse::<f64>().ok()
+    }
+
+    fn parse_arr(&mut self, depth: u32) -> Option<JsonVal> {
+        self.i += 1; // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b']') {
+                self.i += 1;
+                return Some(JsonVal::Arr(items));
+            }
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.b.get(self.i) {
+                Some(&b',') => self.i += 1,
+                Some(&b']') => {
+                    self.i += 1;
+                    return Some(JsonVal::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_obj(&mut self, depth: u32) -> Option<JsonVal> {
+        self.i += 1; // '{'
+        let mut pairs = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b'}') {
+                self.i += 1;
+                return Some(JsonVal::Obj(pairs));
+            }
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if *self.b.get(self.i)? != b':' {
+                return None;
+            }
+            self.i += 1;
+            let val = self.parse_value(depth)?;
+            pairs.push((key, val));
+            self.skip_ws();
+            match self.b.get(self.i) {
+                Some(&b',') => self.i += 1,
+                Some(&b'}') => {
+                    self.i += 1;
+                    return Some(JsonVal::Obj(pairs));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_codex_and_dynamic_parsers() {
+        // 1. Verify dynamic Claude parser adapts if five_hour is absent (e.g. Ultra) or new model buckets appear
+        let sample_claude = r#"{
+            "five_hour": null,
+            "seven_day": {"utilization": 42.5, "resets_at": "2026-12-20T12:00:00+00:00"},
+            "seven_day_sonnet": {"utilization": 15.0, "resets_at": "2026-12-20T12:00:00Z"},
+            "seven_day_fable": {"utilization": 8.0, "resets_at": "2026-12-20T12:00:00Z"}
+        }"#;
+        let parsed = parse_json(sample_claude).expect("parse claude json");
+        let bar_sd = parse_claude_bucket("seven_day", parsed.get("seven_day").unwrap()).unwrap();
+        assert_eq!(bar_sd.label, "Weekly (All)");
+        assert_eq!(bar_sd.value_text, "43% used");
+        let bar_fable =
+            parse_claude_bucket("seven_day_fable", parsed.get("seven_day_fable").unwrap()).unwrap();
+        assert_eq!(bar_fable.label, "Seven Day Fable");
+
+        // 2. Verify dynamic Codex window parser handles missing 5h window (e.g. Pro or temporary Plus lift)
+        let w_week = parse_json(r#"{"used_percent": 31, "limit_window_seconds": 604800, "reset_after_seconds": 172800}"#).unwrap();
+        let bar_w = parse_codex_window(&w_week, None).unwrap();
+        assert_eq!(bar_w.label, "Weekly");
+        assert_eq!(bar_w.value_text, "31% used");
+        assert!(bar_w.reset_text.contains("2d"));
+
+        // 3. Live Codex verification against user's local ~/.codex/auth.json (prints ONLY sanitized quota metadata!)
+        let q = fetch_codex();
+        eprintln!(
+            "LIVE_CODEX connected={} plan={} bars={} err={:?}",
+            q.connected,
+            q.plan_badge,
+            q.bars.len(),
+            q.error
+        );
+        for b in &q.bars {
+            eprintln!("  BAR: {} | {} | {}", b.label, b.value_text, b.reset_text);
+        }
+    }
+}

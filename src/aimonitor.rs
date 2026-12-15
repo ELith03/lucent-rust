@@ -95,9 +95,9 @@ pub enum AuthStatus {
 #[derive(Clone, Debug)]
 pub struct QuotaBar {
     pub label: String,
-    pub used_pct: Option<f32>, // 0.0..=100.0 (None = text-only readout)
-    pub value_text: String,    // e.g. "24% used", "82% left", "$48.50 left"
-    pub reset_text: String,    // e.g. "Resets in 3h 18m"
+    pub rem_pct: Option<f32>, // 0.0..=100.0 remaining capacity (None = text-only readout)
+    pub value_text: String,   // e.g. "94% left", "$48.50 left"
+    pub reset_text: String,   // e.g. "Resets in 3h 18m"
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +132,7 @@ impl ProviderQuota {
 #[derive(Clone, Debug, Default)]
 pub struct AiMonitorConfig {
     pub enabled: [bool; 4],
+    pub collapsed: [bool; 4],
     pub xai_team_id: String,
     pub xai_mgmt_key: String,
 }
@@ -171,6 +172,13 @@ pub fn load_config() -> AiMonitorConfig {
                             }
                         }
                     }
+                    "collapsed" => {
+                        for tok in v.split(',') {
+                            if let Some(p) = AiProvider::from_id(tok) {
+                                cfg.collapsed[p.idx()] = true;
+                            }
+                        }
+                    }
                     "xai_team_id" => cfg.xai_team_id = v.trim().to_string(),
                     "xai_mgmt_key" => cfg.xai_mgmt_key = v.trim().to_string(),
                     _ => {}
@@ -191,9 +199,16 @@ pub fn save_config(cfg: &AiMonitorConfig) {
             .into_iter()
             .map(|p| p.id_str())
             .collect();
+        let collapsed_list: Vec<&str> = AiProvider::ALL
+            .iter()
+            .copied()
+            .filter(|p| cfg.collapsed[p.idx()])
+            .map(|p| p.id_str())
+            .collect();
         let out = format!(
-            "enabled={}\nxai_team_id={}\nxai_mgmt_key={}\n",
+            "enabled={}\ncollapsed={}\nxai_team_id={}\nxai_mgmt_key={}\n",
             enabled_list.join(","),
+            collapsed_list.join(","),
             cfg.xai_team_id.trim(),
             cfg.xai_mgmt_key.trim()
         );
@@ -523,7 +538,7 @@ fn fetch_codex() -> ProviderQuota {
         if unlim {
             out.bars.push(QuotaBar {
                 label: "Extra Credits".to_string(),
-                used_pct: Some(0.0),
+                rem_pct: Some(100.0),
                 value_text: "Unlimited".to_string(),
                 reset_text: String::new(),
             });
@@ -535,7 +550,7 @@ fn fetch_codex() -> ProviderQuota {
             }) {
                 out.bars.push(QuotaBar {
                     label: "Extra Credits".to_string(),
-                    used_pct: None,
+                    rem_pct: None,
                     value_text: format!("{bal} credits"),
                     reset_text: String::new(),
                 });
@@ -551,11 +566,11 @@ fn fetch_codex() -> ProviderQuota {
             .unwrap_or(true);
         out.bars.push(QuotaBar {
             label: "Active Caps".to_string(),
-            used_pct: Some(if allowed { 0.0 } else { 100.0 }),
+            rem_pct: Some(if allowed { 100.0 } else { 0.0 }),
             value_text: if allowed {
                 "No active limit".to_string()
             } else {
-                "Limit reached".to_string()
+                "0% left".to_string()
             },
             reset_text: String::new(),
         });
@@ -566,7 +581,7 @@ fn fetch_codex() -> ProviderQuota {
 
 fn parse_codex_window(w: &JsonVal, prefix: Option<&str>) -> Option<QuotaBar> {
     let used = w.get("used_percent").and_then(|v| v.as_f64())? as f32;
-    let clamped = used.clamp(0.0, 100.0);
+    let rem = (100.0 - used).clamp(0.0, 100.0);
     let win_secs = w
         .get("limit_window_seconds")
         .and_then(|v| v.as_f64())
@@ -588,8 +603,8 @@ fn parse_codex_window(w: &JsonVal, prefix: Option<&str>) -> Option<QuotaBar> {
 
     Some(QuotaBar {
         label,
-        used_pct: Some(clamped),
-        value_text: format!("{}% used", clamped.round() as i32),
+        rem_pct: Some(rem),
+        value_text: format!("{}% left", rem.round() as i32),
         reset_text,
     })
 }
@@ -697,16 +712,18 @@ fn fetch_antigravity() -> ProviderQuota {
         .unwrap_or_else(|| "Antigravity".to_string());
 
     for g in groups {
+        // Prefer crisp `name` (e.g. "Gemini Models", "Claude and GPT models"), NOT long `description`!
         let group_name = g
-            .get("description")
-            .or_else(|| g.get("name"))
+            .get("name")
             .or_else(|| g.get("id"))
+            .or_else(|| g.get("description"))
             .and_then(|v| v.as_str())
             .map(short_ag_group)
             .unwrap_or_else(|| "Model Pool".to_string());
 
         if let Some(buckets) = g.get("buckets").and_then(|v| v.as_arr()) {
             let multi = buckets.len() > 1;
+            let mut group_bars: Vec<(u8, QuotaBar)> = Vec::new();
             for b in buckets {
                 let rem_frac = b
                     .get("remaining_fraction")
@@ -714,15 +731,24 @@ fn fetch_antigravity() -> ProviderQuota {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(1.0)
                     .clamp(0.0, 1.0);
-                let used_pct = ((1.0 - rem_frac) * 100.0) as f32;
-                let left_pct = (rem_frac * 100.0).round() as i32;
+                let rem_pct = (rem_frac * 100.0) as f32;
+                let left_pct = rem_pct.round() as i32;
 
                 let bucket_id = b
-                    .get("id")
-                    .or_else(|| b.get("window"))
+                    .get("window")
+                    .or_else(|| b.get("id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let win_tag = prettify_ag_bucket_id(bucket_id);
+                let sort_rank = if win_tag == "5h" {
+                    0u8
+                } else if win_tag == "Daily" {
+                    1
+                } else if win_tag == "Weekly" {
+                    2
+                } else {
+                    3
+                };
                 let label = if multi && !win_tag.is_empty() {
                     format!("{group_name} · {win_tag}")
                 } else {
@@ -746,12 +772,19 @@ fn fetch_antigravity() -> ProviderQuota {
                         .unwrap_or_default()
                 };
 
-                out.bars.push(QuotaBar {
-                    label,
-                    used_pct: Some(used_pct),
-                    value_text: format!("{left_pct}% left"),
-                    reset_text,
-                });
+                group_bars.push((
+                    sort_rank,
+                    QuotaBar {
+                        label,
+                        rem_pct: Some(rem_pct),
+                        value_text: format!("{left_pct}% left"),
+                        reset_text,
+                    },
+                ));
+            }
+            group_bars.sort_by_key(|(rank, _)| *rank);
+            for (_, bar) in group_bars {
+                out.bars.push(bar);
             }
         }
     }
@@ -759,7 +792,7 @@ fn fetch_antigravity() -> ProviderQuota {
     if out.bars.is_empty() {
         out.bars.push(QuotaBar {
             label: "Active Quota".to_string(),
-            used_pct: Some(0.0),
+            rem_pct: Some(100.0),
             value_text: "100% left".to_string(),
             reset_text: "Ready".to_string(),
         });
@@ -769,11 +802,25 @@ fn fetch_antigravity() -> ProviderQuota {
 }
 
 fn short_ag_group(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() <= 22 {
-        return trimmed.to_string();
+    let mut clean = s.trim().to_string();
+    // Make Google's pool names super crisp and scannable
+    if clean.eq_ignore_ascii_case("Gemini Models") {
+        return "Gemini".to_string();
     }
-    trimmed.chars().take(21).collect::<String>() + "…"
+    if clean.eq_ignore_ascii_case("Claude and GPT models") {
+        return "Claude & GPT".to_string();
+    }
+    if let Some(stripped) = clean.strip_suffix(" Models") {
+        clean = stripped.trim().to_string();
+    } else if let Some(stripped) = clean.strip_suffix(" models") {
+        clean = stripped.trim().to_string();
+    }
+    clean = clean.replace(" and ", " & ");
+    if clean.chars().count() <= 18 {
+        clean
+    } else {
+        clean.chars().take(17).collect::<String>() + "…"
+    }
 }
 
 fn prettify_ag_bucket_id(id: &str) -> String {
@@ -902,17 +949,20 @@ fn fetch_claude() -> ProviderQuota {
     // Extra usage credits if enabled
     if let Some(ex) = json.get("extra_usage") {
         if ex.get("is_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let util = ex.get("utilization").and_then(|v| v.as_f64()).map(|n| n.clamp(0.0, 100.0) as f32);
+            let rem = ex
+                .get("utilization")
+                .and_then(|v| v.as_f64())
+                .map(|n| (100.0 - n).clamp(0.0, 100.0) as f32);
             let used = ex.get("used_credits").and_then(|v| v.as_f64());
             let limit = ex.get("monthly_limit").and_then(|v| v.as_f64());
-            let val_txt = match (used, limit, util) {
+            let val_txt = match (used, limit, rem) {
                 (Some(u), Some(l), _) => format!("${:.2} / ${:.0}", u / 100.0, l / 100.0),
-                (_, _, Some(p)) => format!("{}% used", p.round() as i32),
+                (_, _, Some(p)) => format!("{}% left", p.round() as i32),
                 _ => "Enabled".to_string(),
             };
             out.bars.push(QuotaBar {
                 label: "Extra Usage".to_string(),
-                used_pct: util,
+                rem_pct: rem,
                 value_text: val_txt,
                 reset_text: String::new(),
             });
@@ -922,7 +972,7 @@ fn fetch_claude() -> ProviderQuota {
     if out.bars.is_empty() {
         out.bars.push(QuotaBar {
             label: "Active Caps".to_string(),
-            used_pct: Some(0.0),
+            rem_pct: Some(100.0),
             value_text: "No active limit".to_string(),
             reset_text: String::new(),
         });
@@ -933,7 +983,7 @@ fn fetch_claude() -> ProviderQuota {
 
 fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
     let util = val.get("utilization").and_then(|v| v.as_f64())? as f32;
-    let clamped = util.clamp(0.0, 100.0);
+    let rem = (100.0 - util).clamp(0.0, 100.0);
     let label = match key {
         "five_hour" => "5h Session".to_string(),
         "seven_day" => "Weekly (All)".to_string(),
@@ -951,8 +1001,8 @@ fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
 
     Some(QuotaBar {
         label,
-        used_pct: Some(clamped),
-        value_text: format!("{}% used", clamped.round() as i32),
+        rem_pct: Some(rem),
+        value_text: format!("{}% left", rem.round() as i32),
         reset_text,
     })
 }
@@ -1044,15 +1094,15 @@ fn fetch_grok(cfg: &AiMonitorConfig) -> ProviderQuota {
         }
     }
 
-    let used_pct = if topped_up_cents > 0.5 {
-        Some(((1.0 - (remaining_cents / topped_up_cents)).clamp(0.0, 1.0) * 100.0) as f32)
+    let rem_pct = if topped_up_cents > 0.5 {
+        Some(((remaining_cents / topped_up_cents).clamp(0.0, 1.0) * 100.0) as f32)
     } else {
         None
     };
 
     out.bars.push(QuotaBar {
         label: "Prepaid Balance".to_string(),
-        used_pct,
+        rem_pct,
         value_text: format!("${remaining_usd:.2} left"),
         reset_text: if spent_cents > 0.5 {
             format!("${:.2} spent", spent_cents / 100.0)
@@ -1643,7 +1693,7 @@ mod tests {
         let parsed = parse_json(sample_claude).expect("parse claude json");
         let bar_sd = parse_claude_bucket("seven_day", parsed.get("seven_day").unwrap()).unwrap();
         assert_eq!(bar_sd.label, "Weekly (All)");
-        assert_eq!(bar_sd.value_text, "43% used");
+        assert_eq!(bar_sd.value_text, "58% left");
         let bar_fable =
             parse_claude_bucket("seven_day_fable", parsed.get("seven_day_fable").unwrap()).unwrap();
         assert_eq!(bar_fable.label, "Seven Day Fable");
@@ -1652,10 +1702,10 @@ mod tests {
         let w_week = parse_json(r#"{"used_percent": 31, "limit_window_seconds": 604800, "reset_after_seconds": 172800}"#).unwrap();
         let bar_w = parse_codex_window(&w_week, None).unwrap();
         assert_eq!(bar_w.label, "Weekly");
-        assert_eq!(bar_w.value_text, "31% used");
+        assert_eq!(bar_w.value_text, "69% left");
         assert!(bar_w.reset_text.contains("2d"));
 
-        // 3. Live Codex verification against user's local ~/.codex/auth.json (prints ONLY sanitized quota metadata!)
+        // 3. Live Codex + Antigravity verification (sanitized metadata only!)
         let q = fetch_codex();
         eprintln!(
             "LIVE_CODEX connected={} plan={} bars={} err={:?}",
@@ -1665,6 +1715,17 @@ mod tests {
             q.error
         );
         for b in &q.bars {
+            eprintln!("  BAR: {} | {} | {}", b.label, b.value_text, b.reset_text);
+        }
+        let qa = fetch_antigravity();
+        eprintln!(
+            "LIVE_AGY connected={} plan={} bars={} err={:?}",
+            qa.connected,
+            qa.plan_badge,
+            qa.bars.len(),
+            qa.error
+        );
+        for b in &qa.bars {
             eprintln!("  BAR: {} | {} | {}", b.label, b.value_text, b.reset_text);
         }
     }

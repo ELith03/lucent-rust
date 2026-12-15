@@ -7346,6 +7346,7 @@ pub enum AiHit {
     SetupBtn,
     BackBtn,
     DoneSetupBtn,
+    ToggleCollapse(AiProvider),
     CardLogin(AiProvider),
     SetupToggle(AiProvider),
     SetupAction(AiProvider),
@@ -7399,8 +7400,10 @@ fn ai_bar_height(has_reset: bool) -> f32 {
     }
 }
 
-fn ai_card_height(q: &ProviderQuota) -> f32 {
-    if q.loading || q.error.is_some() || q.bars.is_empty() {
+fn ai_card_height(q: &ProviderQuota, collapsed: bool) -> f32 {
+    if collapsed {
+        34.0
+    } else if q.loading || q.error.is_some() || q.bars.is_empty() {
         72.0
     } else {
         let bars_h: f32 = q.bars.iter().map(|b| ai_bar_height(!b.reset_text.is_empty())).sum();
@@ -7414,12 +7417,13 @@ fn draw_ai_refresh_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col:
     draw_segment(dst, cw, ch, cx + 4.8, cy - 3.6, cx + 3.4, cy - 1.0, 0.85, col);
 }
 
-fn ai_usage_bar_color(used_pct: f32, accent: [u8; 4]) -> [u8; 4] {
-    if used_pct >= 85.0 {
+/// Fuel-gauge remaining-capacity color: plenty left -> accent/emerald, low (<=40%) -> amber, critical (<=15%) -> red.
+fn ai_remaining_bar_color(rem_pct: f32, accent: [u8; 4]) -> [u8; 4] {
+    if rem_pct <= 15.0 {
         [255, 92, 92, 255]
-    } else if used_pct >= 60.0 {
+    } else if rem_pct <= 40.0 {
         [255, 186, 64, 255]
-    } else if used_pct < 35.0 {
+    } else if rem_pct >= 70.0 {
         accent
     } else {
         [52, 211, 128, 255]
@@ -7444,19 +7448,27 @@ pub fn ai_popup_hit_test(
             }
             let enabled = cfg.enabled_providers();
             let mut cy = 66.0f32;
+            let mut drawn = 0usize;
             for p in enabled.into_iter().skip(scroll) {
+                let collapsed = cfg.collapsed[p.idx()];
                 let q = &quotas[p.idx()];
-                let ch_card = ai_card_height(q);
-                if cy + ch_card > 406.0 {
+                let ch_card = ai_card_height(q, collapsed);
+                if cy + ch_card > 408.0 && drawn > 0 {
                     break;
                 }
-                if q.error.is_some() {
+                // Entire header row (or entire collapsed pill) toggles shrink/expand
+                let hdr_rect = [24.0, cy, 312.0, if collapsed { ch_card } else { 32.0 }];
+                if cal_hit_rect(x, y, hdr_rect) {
+                    return AiHit::ToggleCollapse(p);
+                }
+                if !collapsed && q.error.is_some() {
                     let btn = [252.0, cy + 36.0, 72.0, 24.0];
                     if cal_hit_rect(x, y, btn) {
                         return AiHit::CardLogin(p);
                     }
                 }
                 cy += ch_card + 8.0;
+                drawn += 1;
             }
             AiHit::None
         }
@@ -7576,30 +7588,80 @@ pub unsafe fn render_ai_popup(
             let mut cy = 66.0f32;
             let mut drawn = 0usize;
             for p in enabled.iter().copied().skip(scroll) {
+                let collapsed = cfg.collapsed[p.idx()];
                 let q = &quotas[p.idx()];
-                let card_h = ai_card_height(q);
-                if cy + card_h > 406.0 && drawn > 0 {
+                let card_h = ai_card_height(q, collapsed);
+                if cy + card_h > 408.0 && drawn > 0 {
                     break;
                 }
                 let accent = p.accent();
-                fill_rrect(dst, cw, ch, 24.0, cy, 312.0, card_h, 13.0, [255, 255, 255, 14]);
-                fill_rrect(dst, cw, ch, 34.0, cy, 292.0, 1.0, 0.5, [255, 255, 255, 32]);
+                let hdr_hov = hover == AiHit::ToggleCollapse(p);
+                let card_bg = if collapsed {
+                    if hdr_hov { [255, 255, 255, 24] } else { [255, 255, 255, 11] }
+                } else {
+                    [255, 255, 255, 14]
+                };
+                fill_rrect(dst, cw, ch, 24.0, cy, 312.0, card_h, 13.0, card_bg);
+                fill_rrect(dst, cw, ch, 34.0, cy, 292.0, 1.0, 0.5, [255, 255, 255, if collapsed { 24 } else { 32 }]);
+
+                // Subtle header highlight when hovering to shrink/expand
+                if !collapsed && hdr_hov {
+                    fill_rrect(dst, cw, ch, 26.0, cy + 2.0, 308.0, 28.0, 10.0, [255, 255, 255, 14]);
+                }
+
+                // Crisp shrink/expand chevron (`▾` expanded, `▸` collapsed)
+                let chev_col = if hdr_hov { [248, 250, 255, 245] } else { [184, 196, 218, 195] };
+                let chx = 36.5f32;
+                let chy = cy + 16.5;
+                if collapsed {
+                    draw_segment(dst, cw, ch, chx - 1.5, chy - 3.2, chx + 2.0, chy, 0.85, chev_col);
+                    draw_segment(dst, cw, ch, chx + 2.0, chy, chx - 1.5, chy + 3.2, 0.85, chev_col);
+                } else {
+                    draw_segment(dst, cw, ch, chx - 3.2, chy - 1.5, chx, chy + 2.0, 0.85, chev_col);
+                    draw_segment(dst, cw, ch, chx, chy + 2.0, chx + 3.2, chy - 1.5, 0.85, chev_col);
+                }
 
                 // Colored provider accent dot + Name
-                fill_rrect(dst, cw, ch, 34.0, cy + 12.0, 7.0, 7.0, 3.5, accent);
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    46.0,
+                    cy + 13.0,
+                    7.0,
+                    7.0,
+                    3.5,
+                    if collapsed { [accent[0], accent[1], accent[2], 145] } else { accent },
+                );
                 text.draw(
                     dst,
                     cw,
                     ch,
                     text.font_semi_12,
                     p.name(),
-                    47,
-                    cy as i32 + 8,
-                    [246, 249, 255, 252],
+                    59,
+                    cy as i32 + 9,
+                    if collapsed { [204, 212, 228, 215] } else { [246, 249, 255, 252] },
                 );
 
-                // Plan badge on right (e.g. "Plus", "Pro", "Max", "Antigravity", "xAI API")
-                if !q.plan_badge.is_empty() {
+                // Right badge: "Paused" when collapsed (skipped on refresh!), or live Plan badge when expanded
+                if collapsed {
+                    let lbl = "Paused";
+                    let (bw, _) = text.measure(text.font_small_10, lbl);
+                    let pw_b = (bw as f32 + 12.0).clamp(44.0, 74.0);
+                    let px_b = 326.0 - pw_b;
+                    fill_rrect(dst, cw, ch, px_b, cy + 9.0, pw_b, 16.0, 8.0, [255, 255, 255, 18]);
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        lbl,
+                        px_b + pw_b * 0.5,
+                        cy as i32 + 10,
+                        [178, 188, 208, 210],
+                    );
+                } else if !q.plan_badge.is_empty() {
                     let (bw, _) = text.measure(text.font_small_10, &q.plan_badge);
                     let pw_b = (bw as f32 + 12.0).clamp(36.0, 96.0);
                     let px_b = 326.0 - pw_b;
@@ -7608,7 +7670,7 @@ pub unsafe fn render_ai_popup(
                         cw,
                         ch,
                         px_b,
-                        cy + 8.0,
+                        cy + 9.0,
                         pw_b,
                         16.0,
                         8.0,
@@ -7621,119 +7683,121 @@ pub unsafe fn render_ai_popup(
                         text.font_small_10,
                         &q.plan_badge,
                         px_b + pw_b * 0.5,
-                        cy as i32 + 9,
+                        cy as i32 + 10,
                         [242, 248, 255, 245],
                     );
                 }
 
-                if q.loading {
-                    text.draw(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_reg_11,
-                        "Fetching live limits...",
-                        36,
-                        cy as i32 + 38,
-                        [146, 204, 255, 225],
-                    );
-                } else if let Some(ref err) = q.error {
-                    text.draw_clipped(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        err,
-                        36,
-                        cy as i32 + 40,
-                        210,
-                        [255, 178, 152, 235],
-                    );
-                    let btn = [252.0, cy + 36.0, 72.0, 24.0];
-                    let b_hov = hover == AiHit::CardLogin(p);
-                    fill_rrect(
-                        dst,
-                        cw,
-                        ch,
-                        btn[0],
-                        btn[1],
-                        btn[2],
-                        btn[3],
-                        8.0,
-                        if b_hov { [30, 148, 255, 235] } else { [10, 132, 255, 185] },
-                    );
-                    text.draw_centered(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        if p == AiProvider::Grok {
-                            "Configure"
-                        } else if !crate::aimonitor::cli_installed(p) {
-                            "Install"
-                        } else {
-                            "Login"
-                        },
-                        btn[0] + btn[2] * 0.5,
-                        btn[1] as i32 + 5,
-                        [255, 255, 255, 255],
-                    );
-                } else {
-                    let mut by = cy + 32.0;
-                    for bar in &q.bars {
-                        text.draw_clipped(
-                            dst,
-                            cw,
-                            ch,
-                            text.font_reg_11,
-                            &bar.label,
-                            36,
-                            by as i32,
-                            195,
-                            [226, 232, 246, 238],
-                        );
-                        let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
-                        let val_col = match bar.used_pct {
-                            Some(pct) => ai_usage_bar_color(pct, [168, 224, 255, 255]),
-                            None => [186, 234, 206, 245],
-                        };
+                if !collapsed {
+                    if q.loading {
                         text.draw(
                             dst,
                             cw,
                             ch,
-                            text.font_small_10,
-                            &bar.value_text,
-                            (324 - vw).max(200),
-                            by as i32 + 1,
-                            val_col,
+                            text.font_reg_11,
+                            "Fetching live limits...",
+                            36,
+                            cy as i32 + 38,
+                            [146, 204, 255, 225],
                         );
-
-                        // Dynamic progress track + fill
-                        let track_x = 36.0f32;
-                        let track_y = by + 16.0;
-                        let track_w = 288.0f32;
-                        fill_rrect(dst, cw, ch, track_x, track_y, track_w, 4.5, 2.25, [255, 255, 255, 22]);
-                        if let Some(pct) = bar.used_pct {
-                            let fill_col = ai_usage_bar_color(pct, accent);
-                            let fw = ((pct.clamp(0.0, 100.0) / 100.0) * track_w).max(if pct > 0.5 { 4.5 } else { 0.0 });
-                            if fw > 0.5 {
-                                fill_rrect(dst, cw, ch, track_x, track_y, fw, 4.5, 2.25, fill_col);
-                            }
-                        }
-
-                        if !bar.reset_text.is_empty() {
+                    } else if let Some(ref err) = q.error {
+                        text.draw_clipped(
+                            dst,
+                            cw,
+                            ch,
+                            text.font_small_10,
+                            err,
+                            36,
+                            cy as i32 + 40,
+                            210,
+                            [255, 178, 152, 235],
+                        );
+                        let btn = [252.0, cy + 36.0, 72.0, 24.0];
+                        let b_hov = hover == AiHit::CardLogin(p);
+                        fill_rrect(
+                            dst,
+                            cw,
+                            ch,
+                            btn[0],
+                            btn[1],
+                            btn[2],
+                            btn[3],
+                            8.0,
+                            if b_hov { [30, 148, 255, 235] } else { [10, 132, 255, 185] },
+                        );
+                        text.draw_centered(
+                            dst,
+                            cw,
+                            ch,
+                            text.font_small_10,
+                            if p == AiProvider::Grok {
+                                "Configure"
+                            } else if !crate::aimonitor::cli_installed(p) {
+                                "Install"
+                            } else {
+                                "Login"
+                            },
+                            btn[0] + btn[2] * 0.5,
+                            btn[1] as i32 + 5,
+                            [255, 255, 255, 255],
+                        );
+                    } else {
+                        let mut by = cy + 34.0;
+                        for bar in &q.bars {
+                            text.draw_clipped(
+                                dst,
+                                cw,
+                                ch,
+                                text.font_reg_11,
+                                &bar.label,
+                                36,
+                                by as i32,
+                                195,
+                                [226, 232, 246, 238],
+                            );
+                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
+                            let val_col = match bar.rem_pct {
+                                Some(pct) => ai_remaining_bar_color(pct, [168, 224, 255, 255]),
+                                None => [186, 234, 206, 245],
+                            };
                             text.draw(
                                 dst,
                                 cw,
                                 ch,
                                 text.font_small_10,
-                                &bar.reset_text,
-                                36,
-                                by as i32 + 23,
-                                [162, 174, 198, 192],
+                                &bar.value_text,
+                                (324 - vw).max(200),
+                                by as i32 + 1,
+                                val_col,
                             );
+
+                            // Remaining-capacity fuel gauge bar (100% = full, 0% = empty)
+                            let track_x = 36.0f32;
+                            let track_y = by + 16.0;
+                            let track_w = 288.0f32;
+                            fill_rrect(dst, cw, ch, track_x, track_y, track_w, 4.5, 2.25, [255, 255, 255, 22]);
+                            if let Some(pct) = bar.rem_pct {
+                                let fill_col = ai_remaining_bar_color(pct, accent);
+                                let fw = ((pct.clamp(0.0, 100.0) / 100.0) * track_w).max(if pct > 0.5 { 4.5 } else { 0.0 });
+                                if fw > 0.5 {
+                                    fill_rrect(dst, cw, ch, track_x, track_y, fw, 4.5, 2.25, fill_col);
+                                }
+                            }
+
+                            if !bar.reset_text.is_empty() {
+                                text.draw(
+                                    dst,
+                                    cw,
+                                    ch,
+                                    text.font_small_10,
+                                    &bar.reset_text,
+                                    36,
+                                    by as i32 + 23,
+                                    [162, 174, 198, 192],
+                                );
+                            }
+                            by += ai_bar_height(!bar.reset_text.is_empty());
                         }
-                        by += ai_bar_height(!bar.reset_text.is_empty());
                     }
                 }
 
@@ -7744,7 +7808,7 @@ pub unsafe fn render_ai_popup(
             let foot = if enabled.len() > drawn || scroll > 0 {
                 format!("Showing {}-{} of {} · Scroll for more", scroll + 1, scroll + drawn, enabled.len())
             } else {
-                "Dynamic live caps · Click ↻ to refresh or ⚙ to manage".to_string()
+                "Click a header to shrink/pause · ↻ Refresh · ⚙ Manage".to_string()
             };
             text.draw_centered(
                 dst,

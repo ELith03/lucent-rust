@@ -2468,6 +2468,11 @@ impl DockApp {
 
         for p in enabled {
             let idx = p.idx();
+            // Skip collapsed (shrunk) providers completely — zero CLI spawns & zero network calls!
+            if self.ai_cfg.collapsed[idx] {
+                self.ai_quotas[idx].loading = false;
+                continue;
+            }
             let min_age_secs = if p == AiProvider::Claude {
                 if force { 30 } else { 60 }
             } else if force {
@@ -4328,6 +4333,19 @@ unsafe extern "system" fn ai_wnd_proc(
                             app.ai_page = AiPage::Monitor;
                             app.ai_scroll = 0;
                             app.ai_hover = AiHit::None;
+                            app.redraw_ai(None);
+                            app.refresh_ai_providers(false);
+                        }
+                    }
+                    AiHit::ToggleCollapse(p) => {
+                        let idx = p.idx();
+                        let now_collapsed = !app.ai_cfg.collapsed[idx];
+                        app.ai_cfg.collapsed[idx] = now_collapsed;
+                        aimonitor::save_config(&app.ai_cfg);
+                        if now_collapsed {
+                            app.ai_quotas[idx].loading = false;
+                            app.redraw_ai(None);
+                        } else {
                             app.redraw_ai(None);
                             app.refresh_ai_providers(false);
                         }
@@ -7998,14 +8016,14 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                 bars: vec![
                     QuotaBar {
                         label: "5h Session".to_string(),
-                        used_pct: Some(28.0),
-                        value_text: "28% used".to_string(),
+                        rem_pct: Some(94.0),
+                        value_text: "94% left".to_string(),
                         reset_text: "Resets in 3h 42m".to_string(),
                     },
                     QuotaBar {
                         label: "Weekly".to_string(),
-                        used_pct: Some(64.0),
-                        value_text: "64% used".to_string(),
+                        rem_pct: Some(69.0),
+                        value_text: "69% left".to_string(),
                         reset_text: "Resets in 4d 11h".to_string(),
                     },
                 ],
@@ -8020,14 +8038,14 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                 subtitle: String::new(),
                 bars: vec![
                     QuotaBar {
-                        label: "Gemini Pool · 5h".to_string(),
-                        used_pct: Some(18.0),
+                        label: "Gemini · 5h".to_string(),
+                        rem_pct: Some(82.0),
                         value_text: "82% left".to_string(),
                         reset_text: "Resets in 4h 12m".to_string(),
                     },
                     QuotaBar {
-                        label: "Claude / GPT · Weekly".to_string(),
-                        used_pct: Some(88.0),
+                        label: "Claude & GPT · Weekly".to_string(),
+                        rem_pct: Some(12.0),
                         value_text: "12% left".to_string(),
                         reset_text: "Resets in 2d 6h".to_string(),
                     },

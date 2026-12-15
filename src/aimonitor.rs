@@ -229,7 +229,7 @@ fn claude_creds_path() -> Option<PathBuf> {
     user_profile_dir().map(|h| h.join(".claude").join(".credentials.json"))
 }
 
-const CLI_CACHE_TTL: Duration = Duration::from_secs(8);
+const CLI_CACHE_TTL: Duration = Duration::from_secs(300);
 
 fn cli_cache() -> &'static Mutex<HashMap<&'static str, (Option<PathBuf>, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<&'static str, (Option<PathBuf>, Instant)>>> =
@@ -243,7 +243,42 @@ pub fn invalidate_cli_cache() {
     }
 }
 
+/// Instant O(1) lookup (< 0.1ms) in standard direct install directories — safe on the UI thread!
+fn find_exe_in_fast_dirs(candidates: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(8);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let l = PathBuf::from(local);
+        dirs.push(l.join("agy").join("bin"));
+        dirs.push(l.join("codex").join("bin"));
+        dirs.push(l.join("Programs").join("Antigravity").join("bin"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".codex").join("bin"));
+        dirs.push(h.join(".codex").join("plugins").join(".plugin-appserver"));
+        dirs.push(h.join(".claude").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    for dir in dirs {
+        for name in candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn find_exe_on_path_uncached(candidates: &[&str]) -> Option<PathBuf> {
+    // 1. Check fast known install dirs FIRST (~0.1ms) before slow %PATH% / extension scans!
+    if let Some(p) = find_exe_in_fast_dirs(candidates) {
+        return Some(p);
+    }
+    // 2. Check %PATH% entries
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in candidates {
@@ -254,20 +289,9 @@ fn find_exe_on_path_uncached(candidates: &[&str]) -> Option<PathBuf> {
             }
         }
     }
-    let mut extra_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let l = PathBuf::from(local);
-        extra_dirs.push(l.join("agy").join("bin"));
-        extra_dirs.push(l.join("codex").join("bin"));
-        extra_dirs.push(l.join("Programs").join("Antigravity").join("bin"));
-    }
+    // 3. Also detect Codex CLI bundled inside VS Code / Antigravity OpenAI extension if present
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let h = PathBuf::from(home);
-        extra_dirs.push(h.join(".local").join("bin"));
-        extra_dirs.push(h.join(".codex").join("bin"));
-        extra_dirs.push(h.join(".codex").join("plugins").join(".plugin-appserver"));
-        extra_dirs.push(h.join(".claude").join("bin"));
-        // Also detect Codex CLI bundled inside VS Code / Antigravity OpenAI extension if present
         for ext_root in [
             h.join(".vscode").join("extensions"),
             h.join(".antigravity").join("extensions"),
@@ -276,20 +300,15 @@ fn find_exe_on_path_uncached(candidates: &[&str]) -> Option<PathBuf> {
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                     if name.starts_with("openai.chatgpt-") {
-                        extra_dirs.push(entry.path().join("bin").join("windows-x86_64"));
+                        let bin_dir = entry.path().join("bin").join("windows-x86_64");
+                        for cand in candidates {
+                            let p = bin_dir.join(cand);
+                            if p.is_file() {
+                                return Some(p);
+                            }
+                        }
                     }
                 }
-            }
-        }
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        extra_dirs.push(PathBuf::from(appdata).join("npm"));
-    }
-    for dir in extra_dirs {
-        for name in candidates {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p);
             }
         }
     }
@@ -312,12 +331,31 @@ fn find_exe_on_path(candidates: &[&'static str]) -> Option<PathBuf> {
     found
 }
 
+/// Zero-stall lookup safe on the UI thread: checks warm cache or fast direct dirs only (never scans %PATH%).
+fn find_exe_fast_ui(candidates: &[&'static str]) -> Option<PathBuf> {
+    let key = candidates.first().copied().unwrap_or("");
+    if let Ok(g) = cli_cache().lock() {
+        if let Some((path, at)) = g.get(key) {
+            if at.elapsed() < CLI_CACHE_TTL {
+                return path.clone();
+            }
+        }
+    }
+    let found = find_exe_in_fast_dirs(candidates);
+    if found.is_some() {
+        if let Ok(mut g) = cli_cache().lock() {
+            g.insert(key, (found.clone(), Instant::now()));
+        }
+    }
+    found
+}
+
 fn ps_single_quote_escape(p: &std::path::Path) -> String {
     p.display().to_string().replace('\'', "''")
 }
 
-/// Returns true if the provider's official CLI binary is installed on this PC.
-pub fn cli_installed(provider: AiProvider) -> bool {
+/// Full CLI lookup (for background worker threads — checks fast dirs first, then %PATH%).
+fn cli_installed(provider: AiProvider) -> bool {
     match provider {
         AiProvider::Codex => find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]).is_some(),
         AiProvider::Antigravity => find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]).is_some(),
@@ -326,7 +364,24 @@ pub fn cli_installed(provider: AiProvider) -> bool {
     }
 }
 
-/// Fast local check (0 network, < 0.2ms) for whether credentials/CLI are present on this PC.
+/// Fast UI-thread check (< 0.2ms, never scans %PATH%) for whether a provider's CLI is installed.
+pub fn cli_installed_fast(provider: AiProvider) -> bool {
+    match provider {
+        AiProvider::Codex => find_exe_fast_ui(&["codex.exe", "codex.cmd", "codex.bat"]).is_some(),
+        AiProvider::Antigravity => find_exe_fast_ui(&["agy.exe", "agy.cmd", "agy.bat"]).is_some(),
+        AiProvider::Claude => find_exe_fast_ui(&["claude.exe", "claude.cmd", "claude.bat"]).is_some(),
+        AiProvider::Grok => true,
+    }
+}
+
+/// Full check (safe on background threads; warms cache for UI thread).
+pub fn warm_cli_cache() {
+    let _ = find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]);
+    let _ = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]);
+    let _ = find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]);
+}
+
+/// Fast local check (0 network, < 0.2ms, never scans %PATH%) for whether credentials/CLI are present.
 pub fn detect_auth(provider: AiProvider, cfg: &AiMonitorConfig) -> AuthStatus {
     match provider {
         AiProvider::Codex => {
@@ -337,7 +392,7 @@ pub fn detect_auth(provider: AiProvider, cfg: &AiMonitorConfig) -> AuthStatus {
             }
         }
         AiProvider::Antigravity => {
-            if find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]).is_some() {
+            if find_exe_fast_ui(&["agy.exe", "agy.cmd", "agy.bat"]).is_some() {
                 AuthStatus::Detected
             } else {
                 AuthStatus::Missing

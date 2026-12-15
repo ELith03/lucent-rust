@@ -72,19 +72,23 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::SetSuspendState;
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId,
+};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
+    VK_RETURN, VK_RWIN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, IsWindowVisible, IsZoomed,
+    AppendMenuW, BringWindowToTop, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, IsZoomed,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
@@ -110,6 +114,7 @@ const WM_OSD_HOTKEY: u32 = WM_USER + 12;
 const WM_MEDIA_READY: u32 = WM_USER + 15;
 const WM_AI_READY: u32 = WM_USER + 16;
 const WM_MEDIA_WATCH: u32 = WM_USER + 17;
+const WM_AI_BADGES_READY: u32 = WM_USER + 18;
 
 static LATEST_MEDIA: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
 
@@ -531,6 +536,8 @@ struct DockApp {
     grok_team_draft: String,
     grok_key_draft: String,
     peek_timer_ms: u32,
+    popup_opened_at: Instant,
+    ai_cli_scan_started: bool,
 
     // Screen Time Today popup state (1 Hz AFK-aware active app tracker)
     usage_open: bool,
@@ -1613,6 +1620,55 @@ impl DockApp {
         }
     }
 
+    unsafe fn activate_popup_window(&mut self, hwnd: HWND) {
+        self.popup_opened_at = Instant::now();
+        ShowWindow(hwnd, SW_SHOW);
+        if SetForegroundWindow(hwnd) == 0 {
+            // Reliable fallback when Windows ForegroundLockTimeout blocks a WS_EX_NOACTIVATE dock click
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != hwnd {
+                let fg_tid = GetWindowThreadProcessId(fg, null_mut());
+                let cur_tid = GetCurrentThreadId();
+                if fg_tid != 0 && fg_tid != cur_tid {
+                    let attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    if attached {
+                        AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn should_ignore_spurious_deactivate(&self, hwnd: HWND, new_active: HWND) -> bool {
+        if self.popup_opened_at.elapsed().as_millis() >= 220 {
+            return false;
+        }
+        // If user actually clicked another window, dismiss immediately!
+        let lbtn = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        let rbtn = unsafe { (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbtn || rbtn {
+            return false;
+        }
+        if !new_active.is_null()
+            && (new_active == self.launcher_hwnd
+                || new_active == self.tray_hwnd
+                || new_active == self.power_hwnd
+                || new_active == self.control_hwnd
+                || new_active == self.calendar_hwnd
+                || new_active == self.ai_hwnd
+                || new_active == self.usage_hwnd
+                || new_active == self.winlist_hwnd)
+        {
+            return false;
+        }
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
     unsafe fn start_popup_spring(&mut self, kind: PopupAnimKind, target_pos: (i32, i32)) {
         self.popup_anim_kind = kind;
         self.popup_anim_pos = target_pos;
@@ -2123,8 +2179,7 @@ impl DockApp {
         );
         self.redraw_launcher(Some((lx, ly)));
         self.start_popup_spring(PopupAnimKind::Launcher, (lx, ly));
-        ShowWindow(self.launcher_hwnd, SW_SHOW);
-        SetForegroundWindow(self.launcher_hwnd);
+        self.activate_popup_window(self.launcher_hwnd);
         self.redraw_dock();
     }
 
@@ -2184,8 +2239,7 @@ impl DockApp {
         SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
         self.redraw_tray(Some((tx, ty)));
         self.start_popup_spring(PopupAnimKind::Tray, (tx, ty));
-        ShowWindow(self.tray_hwnd, SW_SHOW);
-        SetForegroundWindow(self.tray_hwnd);
+        self.activate_popup_window(self.tray_hwnd);
         self.redraw_dock();
     }
 
@@ -2280,8 +2334,7 @@ impl DockApp {
         );
         self.redraw_power(Some((px, py)));
         self.start_popup_spring(PopupAnimKind::Power, (px, py));
-        ShowWindow(self.power_hwnd, SW_SHOW);
-        SetForegroundWindow(self.power_hwnd);
+        self.activate_popup_window(self.power_hwnd);
         self.redraw_dock();
     }
 
@@ -2457,8 +2510,7 @@ impl DockApp {
 
         let pos = self.reposition_and_redraw_control();
         self.start_popup_spring(PopupAnimKind::Control, pos);
-        ShowWindow(self.control_hwnd, SW_SHOW);
-        SetForegroundWindow(self.control_hwnd);
+        self.activate_popup_window(self.control_hwnd);
         self.redraw_dock();
     }
 
@@ -2754,8 +2806,7 @@ impl DockApp {
         );
         self.redraw_calendar(Some((cx, cy)));
         self.start_popup_spring(PopupAnimKind::Calendar, (cx, cy));
-        ShowWindow(self.calendar_hwnd, SW_SHOW);
-        SetForegroundWindow(self.calendar_hwnd);
+        self.activate_popup_window(self.calendar_hwnd);
         self.redraw_dock();
     }
 
@@ -2886,13 +2937,28 @@ impl DockApp {
     fn refresh_ai_auth_badges(&mut self) {
         for p in AiProvider::ALL {
             self.ai_auth[p.idx()] = aimonitor::detect_auth(p, &self.ai_cfg);
-            self.ai_cli_installed[p.idx()] = aimonitor::cli_installed(p);
+            self.ai_cli_installed[p.idx()] = aimonitor::cli_installed_fast(p);
         }
+    }
+
+    unsafe fn warm_ai_cli_badges_async(&mut self) {
+        if self.ai_cli_scan_started {
+            return;
+        }
+        self.ai_cli_scan_started = true;
+        let hwnd_raw = self.ai_hwnd as isize;
+        let _ = std::thread::Builder::new()
+            .name("lucent-ai-cli".into())
+            .spawn(move || {
+                aimonitor::warm_cli_cache();
+                PostMessageW(hwnd_raw as HWND, WM_AI_BADGES_READY, 0, 0);
+            });
     }
 
     unsafe fn refresh_ai_providers(&mut self, force: bool) -> bool {
         if force {
             aimonitor::invalidate_cli_cache();
+            self.warm_ai_cli_badges_async();
         }
         self.refresh_ai_auth_badges();
         let enabled = self.ai_cfg.enabled_providers();
@@ -2961,6 +3027,7 @@ impl DockApp {
         self.close_winlist();
 
         self.refresh_ai_auth_badges();
+        self.warm_ai_cli_badges_async();
         self.ai_page = if self.ai_cfg.any_enabled() {
             AiPage::Monitor
         } else {
@@ -2970,11 +3037,17 @@ impl DockApp {
         self.ai_scroll = 0;
         self.grok_field = GrokField::None;
         self.tracking_ai_mouse = false;
-        self.ai_open = true;
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
         self.dock_slide_spring.snap(0.0);
+
+        // Start async quota fetches BEFORE rendering frame 0 so loading state renders immediately
+        // without causing a redundant alpha=255 redraw during the spring fade-in!
+        if self.ai_page == AiPage::Monitor {
+            let _ = self.refresh_ai_providers(false);
+        }
+        self.ai_open = true;
 
         let cw = scale_px(AI_W);
         let ch = scale_px(AI_H);
@@ -2992,13 +3065,8 @@ impl DockApp {
         SetWindowPos(self.ai_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_ai(Some((cx, cy)));
         self.start_popup_spring(PopupAnimKind::Ai, (cx, cy));
-        ShowWindow(self.ai_hwnd, SW_SHOW);
-        SetForegroundWindow(self.ai_hwnd);
+        self.activate_popup_window(self.ai_hwnd);
         self.redraw_dock();
-
-        if self.ai_page == AiPage::Monitor {
-            let _ = self.refresh_ai_providers(false);
-        }
     }
 
     unsafe fn close_ai(&mut self) {
@@ -3084,8 +3152,7 @@ impl DockApp {
         SetWindowPos(self.usage_hwnd, HWND_TOPMOST, ux, uy, uw, uh, SWP_NOACTIVATE);
         self.redraw_usage(Some((ux, uy)));
         self.start_popup_spring(PopupAnimKind::Usage, (ux, uy));
-        ShowWindow(self.usage_hwnd, SW_SHOW);
-        SetForegroundWindow(self.usage_hwnd);
+        self.activate_popup_window(self.usage_hwnd);
         self.redraw_dock();
     }
 
@@ -3156,8 +3223,7 @@ impl DockApp {
         if by_hover {
             ShowWindow(self.winlist_hwnd, SW_SHOWNOACTIVATE);
         } else {
-            ShowWindow(self.winlist_hwnd, SW_SHOW);
-            SetForegroundWindow(self.winlist_hwnd);
+            self.activate_popup_window(self.winlist_hwnd);
         }
         self.sync_peek_timer();
         self.redraw_dock();
@@ -4088,7 +4154,11 @@ unsafe extern "system" fn calendar_wnd_proc(
         WM_ACTIVATE => {
             let state = (wparam as u32) & 0xFFFF;
             if state == WA_INACTIVE {
-                with_app(|app| app.close_calendar());
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_calendar();
+                    }
+                });
             }
             return 0;
         }
@@ -4578,8 +4648,25 @@ unsafe extern "system" fn ai_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
-                with_app(|app| app.close_ai());
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_ai();
+                    }
+                });
             }
+            return 0;
+        }
+
+        WM_AI_BADGES_READY => {
+            with_app(|app| {
+                app.ai_cli_scan_started = false;
+                let prev_auth = app.ai_auth;
+                let prev_cli = app.ai_cli_installed;
+                app.refresh_ai_auth_badges();
+                if app.ai_open && (app.ai_auth != prev_auth || app.ai_cli_installed != prev_cli) {
+                    app.redraw_ai(None);
+                }
+            });
             return 0;
         }
 
@@ -4941,7 +5028,11 @@ unsafe extern "system" fn usage_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
-                with_app(|app| app.close_usage());
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_usage();
+                    }
+                });
             }
             return 0;
         }
@@ -5383,7 +5474,11 @@ unsafe extern "system" fn power_wnd_proc(
         WM_ACTIVATE => {
             let state = (wparam as u32) & 0xFFFF;
             if state == WA_INACTIVE {
-                with_app(|app| app.close_power());
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_power();
+                    }
+                });
             }
             return 0;
         }
@@ -5686,7 +5781,9 @@ unsafe extern "system" fn control_wnd_proc(
             let state = (wparam as u32) & 0xFFFF;
             if state == WA_INACTIVE {
                 with_app(|app| {
-                    if !app.menu_open {
+                    if !app.menu_open
+                        && !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND)
+                    {
                         app.close_control();
                     }
                 });
@@ -6318,7 +6415,9 @@ unsafe extern "system" fn tray_wnd_proc(
             let state = (wparam as u32) & 0xFFFF;
             if state == WA_INACTIVE {
                 with_app(|app| {
-                    if !app.menu_open {
+                    if !app.menu_open
+                        && !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND)
+                    {
                         app.close_tray();
                     }
                 });
@@ -7321,7 +7420,11 @@ unsafe extern "system" fn launcher_wnd_proc(
         WM_ACTIVATE => {
             let state = (wparam as u32) & 0xFFFF;
             if state == WA_INACTIVE {
-                with_app(|app| app.close_launcher());
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_launcher();
+                    }
+                });
             }
             return 0;
         }
@@ -8214,6 +8317,8 @@ fn main() {
                 grok_team_draft: String::new(),
                 grok_key_draft: String::new(),
                 peek_timer_ms: 0,
+                popup_opened_at: Instant::now() - std::time::Duration::from_secs(5),
+                ai_cli_scan_started: false,
                 usage_open: false,
                 last_usage_close: Instant::now() - std::time::Duration::from_secs(5),
                 usage_hover: UsageHit::None,

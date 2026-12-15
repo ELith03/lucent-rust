@@ -199,17 +199,141 @@ pub fn date_diff_label(selected: Ymd, today: Ymd) -> String {
     }
 }
 
-/// One checkable reminder item pinned to a calendar date.
+/// One checkable reminder item pinned to a calendar date (with optional alarm time `HH:MM`).
 #[derive(Clone, Debug)]
 pub struct ReminderItem {
+    pub id: u64,
     pub text: String,
     pub done: bool,
+    pub time_hm: Option<(u8, u8)>, // 24-hour (hour 0..=23, min 0..=59)
+    pub fired: bool,               // true once alarm popup already triggered for this time
 }
 
-/// Lightweight per-date checkable reminders stored in `%APPDATA%\lucent-rust\calendar_notes.txt`.
-/// Backward-compatible with legacy single-line `YYYY-MM-DD|text` entries!
+/// Formats `(hour, min)` concisely (`"2:30 PM"` or `"14:30"`).
+pub fn format_hm(hm: (u8, u8), use_24h: bool) -> String {
+    let (h, m) = hm;
+    if use_24h {
+        format!("{h:02}:{m:02}")
+    } else {
+        let (h12, ap) = match h {
+            0 => (12, "AM"),
+            1..=11 => (h, "AM"),
+            12 => (12, "PM"),
+            x => (x - 12, "PM"),
+        };
+        format!("{h12}:{m:02} {ap}")
+    }
+}
+
+/// Parses optional leading time from inline input:
+/// - `"14:30 Standup"` -> `(Some((14, 30)), "Standup")`
+/// - `"2:30pm Call Mom"` / `"2:30 PM Call Mom"` -> `(Some((14, 30)), "Call Mom")`
+/// - `"9am Gym"` -> `(Some((9, 0)), "Gym")`
+/// - `"Buy milk"` -> `(None, "Buy milk")`
+pub fn parse_inline_time(raw: &str) -> (Option<(u8, u8)>, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    let mut iter = trimmed.splitn(2, char::is_whitespace);
+    let first = iter.next().unwrap_or("");
+    let rest_raw = iter.next().unwrap_or("").trim();
+
+    // Check if second token is standalone "am"/"pm" (e.g. "2:30 pm Standup")
+    let (token, after) = {
+        let mut r_iter = rest_raw.splitn(2, char::is_whitespace);
+        let maybe_ap = r_iter.next().unwrap_or("");
+        if maybe_ap.eq_ignore_ascii_case("am") || maybe_ap.eq_ignore_ascii_case("pm") {
+            (
+                format!("{first}{maybe_ap}"),
+                r_iter.next().unwrap_or("").trim(),
+            )
+        } else {
+            (first.to_string(), rest_raw)
+        }
+    };
+
+    if let Some(hm) = parse_time_token(&token) {
+        if !after.is_empty() {
+            return (Some(hm), after.to_string());
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn parse_time_token(tok: &str) -> Option<(u8, u8)> {
+    let low = tok.trim().to_ascii_lowercase();
+    let (ampm, core) = if let Some(c) = low.strip_suffix("am") {
+        (Some(false), c)
+    } else if let Some(c) = low.strip_suffix("pm") {
+        (Some(true), c)
+    } else {
+        (None, low.as_str())
+    };
+
+    let (h, m) = if let Some((hs, ms)) = core.split_once(':') {
+        if ms.len() != 2 {
+            return None;
+        }
+        (hs.parse::<u8>().ok()?, ms.parse::<u8>().ok()?)
+    } else if ampm.is_some() {
+        (core.parse::<u8>().ok()?, 0u8)
+    } else {
+        return None;
+    };
+
+    if m > 59 {
+        return None;
+    }
+    match ampm {
+        Some(false) => {
+            if !(1..=12).contains(&h) {
+                return None;
+            }
+            Some((if h == 12 { 0 } else { h }, m))
+        }
+        Some(true) => {
+            if !(1..=12).contains(&h) {
+                return None;
+            }
+            Some((if h == 12 { 12 } else { h + 12 }, m))
+        }
+        None => {
+            if h > 23 {
+                return None;
+            }
+            Some((h, m))
+        }
+    }
+}
+
+/// Adds `add_mins` to `(ymd, hh, mm)` cleanly handling midnight/month/year rollover!
+pub fn add_minutes_to_datetime(ymd: Ymd, hh: u8, mm: u8, add_mins: u32) -> (Ymd, u8, u8) {
+    let total_m = (hh as u32) * 60 + (mm as u32) + add_mins;
+    let extra_days = total_m / (24 * 60);
+    let rem_m = total_m % (24 * 60);
+    let mut cur = ymd;
+    for _ in 0..extra_days {
+        let dim = days_in_month(cur.year, cur.month);
+        if cur.day < dim {
+            cur.day += 1;
+        } else {
+            let (ny, nm) = next_month(cur.year, cur.month);
+            cur = Ymd {
+                year: ny,
+                month: nm,
+                day: 1,
+            };
+        }
+    }
+    (cur, (rem_m / 60) as u8, (rem_m % 60) as u8)
+}
+
+/// Unlimited per-date checkable & timed reminders stored in `%APPDATA%\lucent-rust\calendar_notes.txt`.
+/// Backward-compatible with legacy `YYYY-MM-DD|text` and `YYYY-MM-DD|0|text` entries!
 pub struct CalendarNotes {
     map: HashMap<(i32, u32, u32), Vec<ReminderItem>>,
+    next_id: u64,
 }
 
 fn notes_file() -> Option<PathBuf> {
@@ -217,65 +341,106 @@ fn notes_file() -> Option<PathBuf> {
         .map(|p| PathBuf::from(p).join("lucent-rust").join("calendar_notes.txt"))
 }
 
+fn sort_reminders(list: &mut [ReminderItem]) {
+    list.sort_by_key(|it| match it.time_hm {
+        Some((h, m)) => (0u8, h, m, it.id),
+        None => (1u8, 25, 0, it.id),
+    });
+}
+
 impl CalendarNotes {
     pub fn empty() -> Self {
         Self {
             map: HashMap::new(),
+            next_id: 1,
         }
     }
 
-    pub fn insert_mem(&mut self, ymd: Ymd, text: &str, done: bool) {
+    pub fn insert_mem(&mut self, ymd: Ymd, text: &str, done: bool, time_hm: Option<(u8, u8)>) {
+        let id = self.next_id;
+        self.next_id += 1;
         let list = self.map.entry(ymd.key()).or_default();
-        if list.len() < 3 {
-            list.push(ReminderItem {
-                text: text.to_string(),
-                done,
-            });
-        }
+        list.push(ReminderItem {
+            id,
+            text: text.to_string(),
+            done,
+            time_hm,
+            fired: done,
+        });
+        sort_reminders(list);
     }
 
     pub fn load() -> Self {
-        let mut map: HashMap<(i32, u32, u32), Vec<ReminderItem>> = HashMap::new();
+        let mut s = Self::empty();
         if let Some(path) = notes_file() {
             if let Ok(content) = std::fs::read_to_string(path) {
                 for line in content.lines() {
-                    if let Some((date_part, rest)) = line.split_once('|') {
-                        let mut parts = date_part.trim().split('-');
-                        if let (Some(ys), Some(ms), Some(ds)) =
-                            (parts.next(), parts.next(), parts.next())
-                        {
-                            if let (Ok(y), Ok(m), Ok(d)) = (
-                                ys.parse::<i32>(),
-                                ms.parse::<u32>(),
-                                ds.parse::<u32>(),
-                            ) {
-                                if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-                                    continue;
-                                }
-                                let (done, txt) = if let Some(after) = rest.strip_prefix("1|") {
-                                    (true, after)
-                                } else if let Some(after) = rest.strip_prefix("0|") {
-                                    (false, after)
-                                } else {
-                                    (false, rest)
-                                };
-                                let clean = txt.trim();
-                                if !clean.is_empty() {
-                                    let list = map.entry((y, m, d)).or_default();
-                                    if list.len() < 3 {
-                                        list.push(ReminderItem {
-                                            text: clean.chars().take(64).collect(),
-                                            done,
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                    let Some((date_part, rest)) = line.split_once('|') else {
+                        continue;
+                    };
+                    let mut parts = date_part.trim().split('-');
+                    let (Some(ys), Some(ms), Some(ds)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    let (Ok(y), Ok(m), Ok(d)) = (
+                        ys.parse::<i32>(),
+                        ms.parse::<u32>(),
+                        ds.parse::<u32>(),
+                    ) else {
+                        continue;
+                    };
+                    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                        continue;
                     }
+
+                    // v2.1 format: done|HH:MM|fired|text  OR legacy: done|text  OR legacy: text
+                    let mut segs = rest.splitn(4, '|');
+                    let s0 = segs.next().unwrap_or("");
+                    let s1 = segs.next();
+                    let s2 = segs.next();
+                    let s3 = segs.next();
+
+                    let (done, time_hm, fired, txt) =
+                        if let (Some(tm_s), Some(f_s), Some(text_s)) = (s1, s2, s3) {
+                            if (s0 == "0" || s0 == "1") && (f_s == "0" || f_s == "1") {
+                                let hm = if tm_s == "--:--" {
+                                    None
+                                } else {
+                                    parse_time_token(tm_s)
+                                };
+                                (s0 == "1", hm, f_s == "1", text_s)
+                            } else if s0 == "0" || s0 == "1" {
+                                (s0 == "1", None, false, &rest[2..])
+                            } else {
+                                (false, None, false, rest)
+                            }
+                        } else if s0 == "0" || s0 == "1" {
+                            (s0 == "1", None, false, s1.unwrap_or(""))
+                        } else {
+                            (false, None, false, rest)
+                        };
+
+                    let clean = txt.trim();
+                    if !clean.is_empty() {
+                        let id = s.next_id;
+                        s.next_id += 1;
+                        let list = s.map.entry((y, m, d)).or_default();
+                        list.push(ReminderItem {
+                            id,
+                            text: clean.chars().take(64).collect(),
+                            done,
+                            time_hm,
+                            fired: fired || done,
+                        });
+                    }
+                }
+                for list in s.map.values_mut() {
+                    sort_reminders(list);
                 }
             }
         }
-        Self { map }
+        s
     }
 
     pub fn save(&self) {
@@ -289,8 +454,13 @@ impl CalendarNotes {
             let mut out = String::new();
             for ((y, m, d), list) in entries {
                 for it in list {
-                    let flag = if it.done { 1 } else { 0 };
-                    out.push_str(&format!("{y:04}-{m:02}-{d:02}|{flag}|{}\n", it.text));
+                    let df = if it.done { 1 } else { 0 };
+                    let ff = if it.fired { 1 } else { 0 };
+                    let tm = match it.time_hm {
+                        Some((h, mn)) => format!("{h:02}:{mn:02}"),
+                        None => "--:--".to_string(),
+                    };
+                    out.push_str(&format!("{y:04}-{m:02}-{d:02}|{df}|{tm}|{ff}|{}\n", it.text));
                 }
             }
             let _ = std::fs::write(path, out);
@@ -309,8 +479,10 @@ impl CalendarNotes {
         }
     }
 
-    pub fn add(&mut self, ymd: Ymd, text: &str) {
-        let clean: String = text
+    pub fn add_with_time(&mut self, ymd: Ymd, raw_text: &str, explicit_time: Option<(u8, u8)>) {
+        let (parsed_tm, clean_body) = parse_inline_time(raw_text);
+        let time_hm = parsed_tm.or(explicit_time);
+        let clean: String = clean_body
             .replace(['\r', '\n', '|'], " ")
             .trim()
             .chars()
@@ -319,20 +491,27 @@ impl CalendarNotes {
         if clean.is_empty() {
             return;
         }
+        let id = self.next_id;
+        self.next_id += 1;
         let list = self.map.entry(ymd.key()).or_default();
-        if list.len() < 3 {
-            list.push(ReminderItem {
-                text: clean,
-                done: false,
-            });
-            self.save();
-        }
+        list.push(ReminderItem {
+            id,
+            text: clean,
+            done: false,
+            time_hm,
+            fired: false,
+        });
+        sort_reminders(list);
+        self.save();
     }
 
     pub fn toggle_done(&mut self, ymd: Ymd, idx: usize) {
         if let Some(list) = self.map.get_mut(&ymd.key()) {
             if let Some(it) = list.get_mut(idx) {
                 it.done = !it.done;
+                if it.done {
+                    it.fired = true;
+                }
                 self.save();
             }
         }
@@ -349,9 +528,79 @@ impl CalendarNotes {
             }
         }
     }
+
+    /// Checks whether any unchecked, unfired timed reminder on `today` is due now (within 15-min grace window).
+    pub fn take_due_reminder(&mut self, today: Ymd, hh: u8, mm: u8) -> Option<ReminderItem> {
+        let now_mins = (hh as i32) * 60 + (mm as i32);
+        let mut fired_item: Option<ReminderItem> = None;
+        if let Some(list) = self.map.get_mut(&today.key()) {
+            for it in list.iter_mut() {
+                if it.done || it.fired {
+                    continue;
+                }
+                if let Some((rh, rm)) = it.time_hm {
+                    let rem_mins = (rh as i32) * 60 + (rm as i32);
+                    if rem_mins <= now_mins && (now_mins - rem_mins) <= 15 {
+                        it.fired = true;
+                        fired_item = Some(it.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if fired_item.is_some() {
+            self.save();
+        }
+        fired_item
+    }
+
+    pub fn mark_done_by_id(&mut self, id: u64) {
+        let mut changed = false;
+        for list in self.map.values_mut() {
+            if let Some(it) = list.iter_mut().find(|r| r.id == id) {
+                it.done = true;
+                it.fired = true;
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    /// Snoozes a reminder by `snooze_mins` from the current local time (even across midnight!).
+    pub fn snooze_by_id(&mut self, id: u64, now_ymd: Ymd, now_h: u8, now_m: u8, snooze_mins: u8) {
+        let mut found: Option<((i32, u32, u32), usize)> = None;
+        for (&k, list) in &self.map {
+            if let Some(idx) = list.iter().position(|r| r.id == id) {
+                found = Some((k, idx));
+                break;
+            }
+        }
+        let Some((old_key, idx)) = found else {
+            return;
+        };
+        let Some(old_list) = self.map.get_mut(&old_key) else {
+            return;
+        };
+        let mut item = old_list.remove(idx);
+        if old_list.is_empty() {
+            self.map.remove(&old_key);
+        }
+        let (new_ymd, nh, nm) =
+            add_minutes_to_datetime(now_ymd, now_h, now_m, snooze_mins.max(1) as u32);
+        item.done = false;
+        item.fired = false;
+        item.time_hm = Some((nh, nm));
+        let dest = self.map.entry(new_ymd.key()).or_default();
+        dest.push(item);
+        sort_reminders(dest);
+        self.save();
+    }
 }
 
-/// Built-in Pomodoro / Focus Session countdown timer (driven by the existing 1 Hz `TIMER_POLL`).
+/// Built-in customizable Focus / Pomodoro countdown timer (driven by existing 1 Hz `TIMER_POLL`).
 pub struct FocusTimer {
     pub duration_mins: u32,
     pub remaining_secs: u32,
@@ -371,10 +620,15 @@ impl FocusTimer {
         }
     }
 
-    pub fn set_preset(&mut self, mins: u32) {
-        self.duration_mins = mins.clamp(1, 180);
-        self.remaining_secs = self.duration_mins * 60;
-        self.running = false;
+    /// Adjusts custom focus duration (`1..=180` minutes) cleanly via `-` / `+` buttons or mouse wheel.
+    pub fn adjust_mins(&mut self, delta: i32) {
+        let next = (self.duration_mins as i32 + delta).clamp(1, 180) as u32;
+        self.duration_mins = next;
+        if !self.running {
+            self.remaining_secs = self.duration_mins * 60;
+        } else {
+            self.remaining_secs = self.remaining_secs.min(self.duration_mins * 60);
+        }
         self.finished_ticks = 0;
     }
 

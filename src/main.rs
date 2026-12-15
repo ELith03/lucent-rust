@@ -23,22 +23,26 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
-use calendar::{build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer, Ymd};
+use calendar::{
+    add_minutes_to_datetime, build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer,
+    ReminderItem, Ymd,
+};
 use clipboard::{ClipboardHistory, WM_CLIPBOARDUPDATE_MSG};
 use media::{MediaAction, MediaSnapshot};
 use osd::{OsdKind, OsdState};
 use render::{
     brightness_pct_from_x, calendar_popup_hit_test, clip_popup_hit_test, clock_w_for_format,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
-    magnify_scale, power_popup_hit_test, preview_close_hit, render_calendar_popup,
-    render_clip_popup, render_control_popup, render_dock, render_launcher, render_osd_popup,
-    render_power_popup, render_preview_header, render_scale, render_tray_popup, render_usage_popup,
-    render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test, tray_popup_size,
-    usage_popup_hit_test, winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage,
-    ClipHit, ControlHit, ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter,
+    magnify_scale, power_popup_hit_test, preview_close_hit, reminder_popup_hit_test,
+    render_calendar_popup, render_clip_popup, render_control_popup, render_dock, render_launcher,
+    render_osd_popup, render_power_popup, render_preview_header, render_reminder_popup,
+    render_scale, render_tray_popup, render_usage_popup, render_winlist_popup, scale_px,
+    set_render_scale, tray_popup_hit_test, tray_popup_size, usage_popup_hit_test,
+    winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage, ClipHit, ControlHit,
+    ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, ReminderPopupHit, TextPainter,
     UsageHit, WinListHit, CAL_H, CAL_W, CLIP_H, CLIP_MAX_ROWS, CLIP_W, CTRL_H_COMPACT,
     CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, OSD_H, OSD_W, POWER_H,
-    POWER_W, PREVIEW_HEADER_H, USAGE_H, USAGE_W, WINLIST_W,
+    POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
 };
 use screentime::ScreenTimeTracker;
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
@@ -353,6 +357,7 @@ struct DockApp {
     clip_hwnd: HWND,
     usage_hwnd: HWND,
     osd_hwnd: HWND,
+    rem_hwnd: HWND,
     winlist_hwnd: HWND,
     preview_hwnd: HWND,
     preview_brush: HBRUSH,
@@ -387,6 +392,10 @@ struct DockApp {
     custom_calendar: bool,
     clock_fmt: ClockFormat,
     focus_auto_dnd: bool,
+    reminder_popups: bool,
+    reminder_chime: bool,
+    reminder_pos: u8,
+    reminder_snooze_mins: u8,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -458,9 +467,18 @@ struct DockApp {
     calendar_hover: CalendarHit,
     tracking_calendar_mouse: bool,
     calendar_notes: CalendarNotes,
+    calendar_rem_scroll: usize,
+    calendar_quick_time: u8, // 0=Off, 1=+15m, 2=+30m, 3=+1h
     calendar_note_editing: bool,
     calendar_note_draft: String,
     focus_timer: FocusTimer,
+
+    // Floating Liquid-Glass Reminder Alarm Popup state (on-demand DIB, non-focus-stealing)
+    rem_open: bool,
+    rem_item: Option<ReminderItem>,
+    rem_hover: ReminderPopupHit,
+    rem_spring: Spring,
+    tracking_rem_mouse: bool,
 
     // Now Playing media session (WinRT SMTC, queried on-demand)
     media: MediaSnapshot,
@@ -525,6 +543,7 @@ struct DockApp {
     clip_dib: DibSurface,
     usage_dib: DibSurface,
     osd_dib: DibSurface,
+    rem_dib: DibSurface,
     winlist_dib: DibSurface,
     preview_hdr_dib: DibSurface,
     last_dock_rect: (i32, i32, i32, i32),
@@ -984,6 +1003,10 @@ impl DockApp {
             clock_show_year: self.clock_fmt.show_year,
             clock_date_fmt: self.clock_fmt.date_fmt,
             focus_auto_dnd: self.focus_auto_dnd,
+            reminder_popups: self.reminder_popups,
+            reminder_chime: self.reminder_chime,
+            reminder_pos: self.reminder_pos,
+            reminder_snooze_mins: self.reminder_snooze_mins,
         }
     }
 
@@ -1121,6 +1144,7 @@ impl DockApp {
             self.clip_hwnd,
             self.usage_hwnd,
             self.osd_hwnd,
+            self.rem_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ];
@@ -1158,6 +1182,15 @@ impl DockApp {
         }
         if fs {
             return;
+        }
+
+        // Check timed reminders on 1 Hz poll (even while auto-hidden so alarms never miss!)
+        if self.reminder_popups && !self.rem_open {
+            let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
+            let today = Ymd { year: ty, month: tm, day: td };
+            if let Some(due_item) = self.calendar_notes.take_due_reminder(today, hh as u8, mm as u8) {
+                self.open_reminder_alert(due_item);
+            }
         }
 
         // True zero-work idle sleep while auto-hidden off-screen with no popups open!
@@ -1376,6 +1409,15 @@ impl DockApp {
             }
         }
 
+        // Floating Liquid-Glass Reminder Alarm popup spring reveal
+        if self.rem_open && !self.rem_spring.is_settled() {
+            self.rem_spring.step(dt);
+            self.sync_reminder_window();
+            if !self.rem_spring.is_settled() {
+                settled = false;
+            }
+        }
+
         if self.is_fully_hidden() {
             self.sync_dock_window(false);
         } else if !self.dock_shown
@@ -1449,6 +1491,99 @@ impl DockApp {
             oh,
             SWP_NOACTIVATE,
         );
+    }
+
+    unsafe fn open_reminder_alert(&mut self, item: ReminderItem) {
+        if self.dock_hidden_for_fullscreen {
+            return;
+        }
+        self.rem_item = Some(item);
+        self.rem_open = true;
+        self.rem_hover = ReminderPopupHit::None;
+        self.tracking_rem_mouse = false;
+        self.rem_spring = Spring::osd(0.0);
+        self.rem_spring.set_target(1.0);
+        self.redraw_reminder();
+        ShowWindow(self.rem_hwnd, SW_SHOWNOACTIVATE);
+        if self.reminder_chime {
+            play_system_chime();
+        }
+        self.start_anim();
+    }
+
+    unsafe fn redraw_reminder(&mut self) {
+        let Some(ref item) = self.rem_item else {
+            return;
+        };
+        let rw = scale_px(REM_W);
+        let rh = scale_px(REM_H);
+        self.rem_dib.ensure(rw, rh);
+        if self.rem_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.rem_dib.bits, (rw * rh * 4) as usize);
+        render_reminder_popup(
+            out,
+            item,
+            self.clock_fmt.use_24h,
+            self.reminder_snooze_mins,
+            self.rem_hover,
+            &self.text,
+        );
+        self.sync_reminder_window();
+    }
+
+    unsafe fn sync_reminder_window(&mut self) {
+        if !self.rem_open || self.rem_dib.bits.is_null() {
+            return;
+        }
+        let rw = scale_px(REM_W);
+        let rh = scale_px(REM_H);
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        let t = self.rem_spring.pos;
+        let slide = ((1.0 - t) * scale_px(20) as f32).round() as i32;
+        let (rx, ry) = match self.reminder_pos {
+            1 => {
+                // Bottom Right
+                let x = self.screen_rect.right - rw - scale_px(18);
+                let y = self.screen_rect.bottom - rh - scale_px(24) + slide;
+                (x, y)
+            }
+            2 => {
+                // Above Dock
+                let x = self.screen_rect.left + (sw - rw) / 2;
+                let base_y = if !self.is_fully_hidden() && self.dock_shown {
+                    let (_, dy) = self.dock_origin();
+                    (dy + scale_px(self.metrics.pill_y) - rh - scale_px(14))
+                        .max(self.screen_rect.top + 8)
+                } else {
+                    self.screen_rect.bottom - rh - scale_px(26)
+                };
+                (x, base_y + slide)
+            }
+            _ => {
+                // Top Center (default)
+                let x = self.screen_rect.left + (sw - rw) / 2;
+                let y = self.screen_rect.top + scale_px(18) - slide;
+                (x, y)
+            }
+        };
+        let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
+        push_dib_alpha(self.rem_hwnd, &self.rem_dib, Some((rx, ry)), alpha);
+        SetWindowPos(self.rem_hwnd, HWND_TOPMOST, rx, ry, rw, rh, SWP_NOACTIVATE);
+    }
+
+    unsafe fn close_reminder_alert(&mut self) {
+        if !self.rem_open {
+            return;
+        }
+        self.rem_open = false;
+        self.rem_item = None;
+        self.rem_hover = ReminderPopupHit::None;
+        self.tracking_rem_mouse = false;
+        ShowWindow(self.rem_hwnd, SW_HIDE);
+        // Free alarm DIB immediately on dismiss -> 0 MB retained RAM!
+        self.rem_dib.destroy();
     }
 
     unsafe fn refresh_media_async(&mut self) {
@@ -2128,6 +2263,8 @@ impl DockApp {
         self.calendar_view_year = today.year;
         self.calendar_view_month = today.month;
         self.calendar_selected = today;
+        self.calendar_rem_scroll = 0;
+        self.calendar_quick_time = 0;
         self.calendar_hover = CalendarHit::None;
         self.calendar_note_editing = false;
         self.calendar_note_draft.clear();
@@ -2168,20 +2305,47 @@ impl DockApp {
         self.redraw_dock();
     }
 
+    fn commit_calendar_note_draft(&mut self) {
+        let draft = std::mem::take(&mut self.calendar_note_draft);
+        self.calendar_note_editing = false;
+        let offset_mins = match self.calendar_quick_time {
+            1 => Some(15u32),
+            2 => Some(30),
+            3 => Some(60),
+            _ => None,
+        };
+        self.calendar_quick_time = 0;
+        if draft.trim().is_empty() {
+            return;
+        }
+        let (target_ymd, explicit_hm) = if let Some(add_m) = offset_mins {
+            let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
+            let today = Ymd { year: ty, month: tm, day: td };
+            let (next_ymd, nh, nm) = add_minutes_to_datetime(today, hh as u8, mm as u8, add_m);
+            if self.calendar_selected == today {
+                (next_ymd, Some((nh, nm)))
+            } else {
+                (self.calendar_selected, Some((nh, nm)))
+            }
+        } else {
+            (self.calendar_selected, None)
+        };
+        self.calendar_notes.add_with_time(target_ymd, &draft, explicit_hm);
+    }
+
     unsafe fn close_calendar(&mut self) {
         if !self.calendar_open {
             return;
         }
         // Auto-save any typed reminder if the user clicks outside without pressing Enter first
         if self.calendar_note_editing {
-            let draft = std::mem::take(&mut self.calendar_note_draft);
-            self.calendar_notes.add(self.calendar_selected, &draft);
-            self.calendar_note_editing = false;
+            self.commit_calendar_note_draft();
         }
         self.calendar_open = false;
         self.calendar_page = CalendarPage::Main;
         self.calendar_hover = CalendarHit::None;
         self.calendar_note_draft.clear();
+        self.calendar_quick_time = 0;
         self.tracking_calendar_mouse = false;
         self.last_calendar_close = Instant::now();
         ShowWindow(self.calendar_hwnd, SW_HIDE);
@@ -2206,6 +2370,10 @@ impl DockApp {
             ..self.clock_fmt
         };
         let hero_time = sysinfo::format_clock_time(hh, mm, ss, hero_fmt);
+        let max_scroll = self.calendar_notes.list(self.calendar_selected).len().saturating_sub(3);
+        if self.calendar_rem_scroll > max_scroll {
+            self.calendar_rem_scroll = max_scroll;
+        }
         let out = std::slice::from_raw_parts_mut(self.calendar_dib.bits, (cw * ch * 4) as usize);
         render_calendar_popup(
             out,
@@ -2218,10 +2386,16 @@ impl DockApp {
             &self.sys,
             self.clock_fmt,
             &self.calendar_notes,
+            self.calendar_rem_scroll,
+            self.calendar_quick_time,
             self.calendar_note_editing,
             &self.calendar_note_draft,
             &self.focus_timer,
             self.focus_auto_dnd,
+            self.reminder_popups,
+            self.reminder_chime,
+            self.reminder_pos,
+            self.reminder_snooze_mins,
             self.calendar_hover,
             &self.text,
         );
@@ -2965,6 +3139,7 @@ impl DockApp {
             self.clip_hwnd,
             self.usage_hwnd,
             self.osd_hwnd,
+            self.rem_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ] {
@@ -2980,6 +3155,7 @@ impl DockApp {
         self.clip_hwnd = null_mut();
         self.usage_hwnd = null_mut();
         self.osd_hwnd = null_mut();
+        self.rem_hwnd = null_mut();
         self.winlist_hwnd = null_mut();
         self.preview_hwnd = null_mut();
         if !self.preview_brush.is_null() {
@@ -2998,6 +3174,7 @@ impl DockApp {
         self.clip_dib.destroy();
         self.usage_dib.destroy();
         self.osd_dib.destroy();
+        self.rem_dib.destroy();
         self.winlist_dib.destroy();
         self.preview_hdr_dib.destroy();
     }
@@ -3364,9 +3541,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                             app.redraw_calendar(None);
                         }
                         VK_RETURN => {
-                            let draft = std::mem::take(&mut app.calendar_note_draft);
-                            app.calendar_notes.add(app.calendar_selected, &draft);
-                            app.calendar_note_editing = false;
+                            app.commit_calendar_note_draft();
                             app.redraw_calendar(None);
                         }
                         VK_BACK => {
@@ -3424,8 +3599,41 @@ unsafe extern "system" fn calendar_wnd_proc(
 
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as u16 as i16) as i32;
+            let sy = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let local_y = if GetWindowRect(hwnd, &mut wr) != 0 {
+                to_logical_i32(sy - wr.top)
+            } else {
+                0
+            };
             with_app(|app| {
-                if app.calendar_page == CalendarPage::Main && !app.calendar_note_editing {
+                if app.calendar_page != CalendarPage::Main {
+                    return;
+                }
+                if (324..=456).contains(&local_y) {
+                    // Scroll unlimited reminders list
+                    let max_scroll = app
+                        .calendar_notes
+                        .list(app.calendar_selected)
+                        .len()
+                        .saturating_sub(3);
+                    if delta > 0 {
+                        app.calendar_rem_scroll = app.calendar_rem_scroll.saturating_sub(1);
+                    } else if app.calendar_rem_scroll < max_scroll {
+                        app.calendar_rem_scroll += 1;
+                    }
+                    app.redraw_calendar(None);
+                } else if (464..=526).contains(&local_y) {
+                    // Fine ±1 min Focus duration adjustment via mouse wheel!
+                    app.focus_timer.adjust_mins(if delta > 0 { 1 } else { -1 });
+                    app.redraw_calendar(None);
+                    app.redraw_dock();
+                } else if !app.calendar_note_editing {
                     let (ny, nm) = if delta > 0 {
                         prev_month(app.calendar_view_year, app.calendar_view_month)
                     } else {
@@ -3459,7 +3667,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                     y,
                     app.calendar_page,
                     rem_count,
-                    app.calendar_note_editing,
+                    app.calendar_rem_scroll,
                 );
                 if h != app.calendar_hover {
                     app.calendar_hover = h;
@@ -3500,7 +3708,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                     y,
                     app.calendar_page,
                     rem_count,
-                    app.calendar_note_editing,
+                    app.calendar_rem_scroll,
                 );
                 if matches!(h, CalendarHit::DndToggle | CalendarHit::NotificationsBtn) {
                     app.close_calendar();
@@ -3531,14 +3739,15 @@ unsafe extern "system" fn calendar_wnd_proc(
                     y,
                     app.calendar_page,
                     rem_count,
-                    app.calendar_note_editing,
+                    app.calendar_rem_scroll,
                 );
 
-                // Clicking anywhere outside the reminder box commits an in-progress draft cleanly
-                if app.calendar_note_editing && hit != CalendarHit::NoteBox {
-                    let draft = std::mem::take(&mut app.calendar_note_draft);
-                    app.calendar_notes.add(app.calendar_selected, &draft);
-                    app.calendar_note_editing = false;
+                // Clicking anywhere outside the reminder box & quick time chip commits an in-progress draft cleanly
+                if app.calendar_note_editing
+                    && hit != CalendarHit::NoteBox
+                    && hit != CalendarHit::ReminderTimeChip
+                {
+                    app.commit_calendar_note_draft();
                 }
 
                 match hit {
@@ -3574,6 +3783,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                             month: tm,
                             day: td,
                         };
+                        app.calendar_rem_scroll = 0;
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
@@ -3598,6 +3808,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                             build_month_grid(app.calendar_view_year, app.calendar_view_month);
                         if let Some(cell) = cells.get(idx) {
                             app.calendar_selected = cell.ymd;
+                            app.calendar_rem_scroll = 0;
                             if !cell.in_current_month {
                                 app.calendar_view_year = cell.ymd.year;
                                 app.calendar_view_month = cell.ymd.month;
@@ -3618,13 +3829,16 @@ unsafe extern "system" fn calendar_wnd_proc(
                         CalPostAction::None
                     }
                     CalendarHit::NoteBox => {
-                        if !app.calendar_note_editing
-                            && app.calendar_notes.list(app.calendar_selected).len() < 3
-                        {
+                        if !app.calendar_note_editing {
                             app.calendar_note_draft.clear();
                             app.calendar_note_editing = true;
                             app.redraw_calendar(None);
                         }
+                        CalPostAction::None
+                    }
+                    CalendarHit::ReminderTimeChip => {
+                        app.calendar_quick_time = (app.calendar_quick_time + 1) % 4;
+                        app.redraw_calendar(None);
                         CalPostAction::None
                     }
                     CalendarHit::FocusAutoDnd => {
@@ -3647,11 +3861,14 @@ unsafe extern "system" fn calendar_wnd_proc(
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
-                    CalendarHit::FocusPreset(mins) => {
-                        if let Some(prev_dnd) = app.focus_timer.prev_dnd_before_focus.take() {
-                            app.sys.dnd_on = sysinfo::set_dnd_state(prev_dnd);
-                        }
-                        app.focus_timer.set_preset(mins);
+                    CalendarHit::FocusMinus => {
+                        app.focus_timer.adjust_mins(-5);
+                        app.redraw_calendar(None);
+                        app.redraw_dock();
+                        CalPostAction::None
+                    }
+                    CalendarHit::FocusPlus => {
+                        app.focus_timer.adjust_mins(5);
                         app.redraw_calendar(None);
                         app.redraw_dock();
                         CalPostAction::None
@@ -3712,6 +3929,36 @@ unsafe extern "system" fn calendar_wnd_proc(
                     CalendarHit::DateFmt(fmt_idx) => {
                         app.clock_fmt.date_fmt = fmt_idx.min(4);
                         app.apply_clock_format_change();
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToggleRemPopups => {
+                        app.reminder_popups = !app.reminder_popups;
+                        app.save_settings();
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToggleRemChime => {
+                        app.reminder_chime = !app.reminder_chime;
+                        app.save_settings();
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::RemPos(pos) => {
+                        app.reminder_pos = pos.min(2);
+                        app.save_settings();
+                        app.redraw_calendar(None);
+                        if app.rem_open {
+                            app.sync_reminder_window();
+                        }
+                        CalPostAction::None
+                    }
+                    CalendarHit::RemSnooze(mins) => {
+                        app.reminder_snooze_mins = mins;
+                        app.save_settings();
+                        app.redraw_calendar(None);
+                        if app.rem_open {
+                            app.redraw_reminder();
+                        }
                         CalPostAction::None
                     }
                     CalendarHit::OpenDateTimeSettings => {
@@ -3943,6 +4190,102 @@ unsafe extern "system" fn osd_wnd_proc(
 ) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return MA_NOACTIVATE as LRESULT;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn rem_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+
+        WM_MOUSEMOVE => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if !app.tracking_rem_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_rem_mouse = true;
+                }
+                let h = reminder_popup_hit_test(x, y);
+                if h != app.rem_hover {
+                    app.rem_hover = h;
+                    app.redraw_reminder();
+                }
+            });
+            return 0;
+        }
+
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_rem_mouse = false;
+                if app.rem_hover != ReminderPopupHit::None {
+                    app.rem_hover = ReminderPopupHit::None;
+                    if app.rem_open {
+                        app.redraw_reminder();
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.rem_hover != ReminderPopupHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+
+        WM_LBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                let hit = reminder_popup_hit_test(x, y);
+                let item_id = app.rem_item.as_ref().map(|r| r.id);
+                match hit {
+                    ReminderPopupHit::Done => {
+                        if let Some(id) = item_id {
+                            app.calendar_notes.mark_done_by_id(id);
+                        }
+                        app.close_reminder_alert();
+                        if app.calendar_open {
+                            app.redraw_calendar(None);
+                        }
+                    }
+                    ReminderPopupHit::Snooze => {
+                        if let Some(id) = item_id {
+                            let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
+                            let today = Ymd { year: ty, month: tm, day: td };
+                            let snooze = app.reminder_snooze_mins;
+                            app.calendar_notes
+                                .snooze_by_id(id, today, hh as u8, mm as u8, snooze);
+                        }
+                        app.close_reminder_alert();
+                        if app.calendar_open {
+                            app.redraw_calendar(None);
+                        }
+                    }
+                    ReminderPopupHit::Dismiss => {
+                        app.close_reminder_alert();
+                    }
+                    ReminderPopupHit::None => {}
+                }
+            });
+            return 0;
+        }
+
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -6290,6 +6633,23 @@ fn main() {
         };
         RegisterClassExW(&wc_osd);
 
+        let rem_cls = wide("LucentReminderClass");
+        let wc_rem = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(rem_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: rem_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_rem);
+
         let winlist_cls = wide("LucentWinListClass");
         let wc_winlist = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -6460,6 +6820,21 @@ fn main() {
             null(),
         );
 
+        let rem_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            rem_cls.as_ptr(),
+            wide("Lucent Reminder Alert").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            REM_W,
+            REM_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
         let winlist_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             winlist_cls.as_ptr(),
@@ -6570,6 +6945,7 @@ fn main() {
                 clip_hwnd,
                 usage_hwnd,
                 osd_hwnd,
+                rem_hwnd,
                 winlist_hwnd,
                 preview_hwnd,
                 preview_brush,
@@ -6600,6 +6976,10 @@ fn main() {
                 custom_calendar: dock_settings.custom_calendar,
                 clock_fmt,
                 focus_auto_dnd: dock_settings.focus_auto_dnd,
+                reminder_popups: dock_settings.reminder_popups,
+                reminder_chime: dock_settings.reminder_chime,
+                reminder_pos: dock_settings.reminder_pos,
+                reminder_snooze_mins: dock_settings.reminder_snooze_mins,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -6661,9 +7041,16 @@ fn main() {
                 calendar_hover: CalendarHit::None,
                 tracking_calendar_mouse: false,
                 calendar_notes: CalendarNotes::load(),
+                calendar_rem_scroll: 0,
+                calendar_quick_time: 0,
                 calendar_note_editing: false,
                 calendar_note_draft: String::new(),
                 focus_timer: FocusTimer::new(),
+                rem_open: false,
+                rem_item: None,
+                rem_hover: ReminderPopupHit::None,
+                rem_spring: Spring::osd(0.0),
+                tracking_rem_mouse: false,
                 media: MediaSnapshot::default(),
                 media_gen: 0,
                 osd: OsdState::new(),
@@ -6715,6 +7102,7 @@ fn main() {
                 clip_dib: DibSurface::empty(),
                 usage_dib: DibSurface::empty(),
                 osd_dib: DibSurface::empty(),
+                rem_dib: DibSurface::empty(),
                 winlist_dib: DibSurface::empty(),
                 preview_hdr_dib: DibSurface::empty(),
                 last_dock_rect: (0, 0, 0, 0),
@@ -7151,14 +7539,21 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         let mut cal_main_buf = vec![0u8; (cal_pw * cal_ph * 4) as usize];
         let mut cal_fmt_buf = vec![0u8; (cal_pw * cal_ph * 4) as usize];
         let demo_today = Ymd { year: 2026, month: 12, day: 14 };
-        let demo_sel = Ymd { year: 2026, month: 12, day: 25 };
+        let demo_sel = Ymd { year: 2026, month: 12, day: 14 };
         let mut demo_notes = CalendarNotes::empty();
-        demo_notes.insert_mem(demo_today, "Ship Lucent Rust v2.0.0", true);
-        demo_notes.insert_mem(demo_sel, "Review release notes", true);
-        demo_notes.insert_mem(demo_sel, "Holiday break", false);
+        demo_notes.insert_mem(demo_today, "Ship Lucent Rust v2.1.0", true, Some((10, 0)));
+        demo_notes.insert_mem(demo_today, "Team design sync", false, Some((14, 30)));
+        demo_notes.insert_mem(demo_today, "Deploy release build", false, Some((17, 0)));
+        demo_notes.insert_mem(demo_today, "Update changelog notes", false, None);
+        demo_notes.insert_mem(
+            Ymd { year: 2026, month: 12, day: 25 },
+            "Holiday break",
+            false,
+            None,
+        );
         let mut demo_focus = FocusTimer::new();
-        demo_focus.duration_mins = 25;
-        demo_focus.remaining_secs = 18 * 60 + 42;
+        demo_focus.duration_mins = 35;
+        demo_focus.remaining_secs = 26 * 60 + 18;
         demo_focus.running = true;
         let mut sys_cal = sys_demo.clone();
         sys_cal.dnd_on = true;
@@ -7196,7 +7591,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             true,
             false,
             false,
-            Some("18:42"),
+            Some("26:18"),
             false,
             &text,
         );
@@ -7211,10 +7606,16 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &sys_cal,
             demo_fmt,
             &demo_notes,
+            0,
+            1, // +15m quick chip preview
             false,
             "",
             &demo_focus,
             true,
+            true,
+            true,
+            0,
+            5,
             CalendarHit::None,
             &text,
         );
@@ -7229,18 +7630,36 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &sys_cal,
             demo_fmt,
             &demo_notes,
+            0,
+            0,
             false,
             "",
             &demo_focus,
             true,
+            true,
+            true,
+            0,
+            5,
             CalendarHit::None,
             &text,
         );
-        let h3 = scale_px(690);
+        let rem_pw = scale_px(REM_W);
+        let rem_ph = scale_px(REM_H);
+        let mut rem_buf = vec![0u8; (rem_pw * rem_ph * 4) as usize];
+        let demo_alarm = ReminderItem {
+            id: 99,
+            text: "Team design sync".to_string(),
+            done: false,
+            time_hm: Some((14, 30)),
+            fired: true,
+        };
+        render_reminder_popup(&mut rem_buf, &demo_alarm, false, 5, ReminderPopupHit::None, &text);
+        let h3 = scale_px(810);
         let dock_x3 = (w - cal_dock_pw) / 2;
         let dock_y3 = h3 - cal_dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg3 = make_bg_h(h3);
         let cal_y = (dock_y3 + pill_y_p - cal_ph - scale_px(6)).max(scale_px(10));
+        composite(&mut bg3, w, h3, &rem_buf, rem_pw, rem_ph, (w - rem_pw) / 2, scale_px(14));
         composite(&mut bg3, w, h3, &cal_main_buf, cal_pw, cal_ph, scale_px(250), cal_y);
         composite(&mut bg3, w, h3, &cal_fmt_buf, cal_pw, cal_ph, scale_px(670), cal_y);
         composite(&mut bg3, w, h3, &cal_dock_buf, cal_dock_pw, cal_dock_ph, dock_x3, dock_y3);

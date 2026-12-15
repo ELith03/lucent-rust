@@ -2,7 +2,7 @@
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 
-Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~810 KB** portable `.exe`.
+Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~830 KB** portable `.exe`.
 
 [![Build Windows Release](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml/badge.svg)](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
@@ -17,7 +17,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)
 
-**Windows 11 (64-bit) · Single portable binary (~810 KB) · ~4 MB RAM · Zero installer required**
+**Windows 11 (64-bit) · Single portable binary (~830 KB) · ~4 MB RAM · Zero installer required**
 
 [All releases & SHA-256 checksums](https://github.com/ELith03/lucent-rust/releases)
 
@@ -35,7 +35,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | --- | --- |
 | Private Working Set RAM | **~3.7 – 4.7 MB** *(auto-frees popup surfaces & blur cache on close)* |
 | Idle CPU usage | **0.0%** (event-driven WinEvent hooks + cached glass surfaces) |
-| Binary size | **~810 KB** standalone `.exe` |
+| Binary size | **~830 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |
 | Crate dependencies | **1** (`windows-sys`) |
 
@@ -52,7 +52,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 </p>
 
 <p align="center">
-  <img src="docs/previews/calendar-and-focus.png" alt="Lucent Rust Custom Calendar and Focus Session popup with Do Not Disturb toggle, checkable per-date reminders, Pomodoro timer, and inline Clock and Date Format customizer" width="880">
+  <img src="docs/previews/calendar-and-focus.png" alt="Lucent Rust Custom Calendar with unlimited timed reminders, floating Liquid-Glass alarm popup, compact custom-time Focus strip, and Clock & Reminders settings" width="880">
 </p>
 
 <p align="center">
@@ -75,7 +75,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | **Inline Wi-Fi Manager** | Live scan & refresh, signal strength bars, one-click connect/disconnect, inline password prompt with `Ctrl+V` paste for unsaved secured networks, and right-click context menu (`Connect` / `Disconnect`, `Properties`, `Forget`) |
 | **Native Bluetooth Audio & Device Battery %** | One-click connect & disconnect for paired Bluetooth audio devices via direct Kernel Streaming `IOCTL_KS_PROPERTY` (`KSPROPSETID_BTAUDIO`) + `IOCTL_BTH_DISCONNECT_DEVICE` (never disables audio drivers), plus live **Bluetooth Battery %** via Windows PnP (`DEVPKEY_Bluetooth_Battery`) |
 | **Built-in Internet Speed Test** | Pure-Rust WinHTTP speed test accessible from the Quick Control Center footer and the Wi-Fi sub-page header — shows a live hero readout plus **Download (`Mbps`)**, **Upload (`Mbps`)**, **Idle Latency (`ms`)**, and **Loaded Latency (`ms`)** |
-| **Custom Calendar, Checkable Reminders & Focus Session** | Interactive Liquid-Glass calendar (mouse-wheel month switching, `Today` jump, exact day countdowns like `"In 11 days"`, and up to 3 **checkable reminders** per day with cyan/green dots and `Ctrl+V` paste), native Windows 11 **Do Not Disturb** toggle, quick `Win+N` Notifications button, built-in **Focus / Pomodoro timer** (`15m`/`25m`/`45m`/`60m`, optional Auto-DND, live dock countdown), and an inline **Clock & Date Format** customizer (`12h`/`24h`, seconds, weekday, year, 5 date styles) — toggleable in Dock Menu via **Use Custom Calendar & Focus** |
+| **Custom Calendar, Timed Reminders & Compact Focus** | Interactive Liquid-Glass calendar (mouse-wheel month switching, `Today` jump, exact day countdowns like `"In 11 days"`, and **unlimited scrollable checkable reminders** per date with optional alarm times via smart inline typing like `"14:30 Standup"` / `"2:30pm Call"` or the quick **`+15m` / `+30m` / `+1h`** time chip), **custom non-focus-stealing Liquid-Glass Reminder Alarm Popups** (`Done`, `Snooze +5m/10m/15m`, `Dismiss`, optional chime, configurable Top Center / Bottom Right / Above Dock placement), native Windows 11 **Do Not Disturb** toggle, quick `Win+N` Notifications button, sleek **custom-time Focus strip** (`-`/`+` ±5m, scroll wheel ±1m up to `180m`, Auto-DND, live dock countdown), and an inline **Clock & Reminders** settings sub-page — toggleable via **Use Custom Calendar & Focus** |
 | **Battery, Brightness & Power Popup** | Live battery charge meter & ETA, hardware `\\.\LCD` brightness slider (drag or scroll), native **Energy Saver** (PowrProf) and **Night Light** (CloudStore) toggles, plus 5 power actions (Sleep, Lock, Hibernate, double-click-confirm Restart & Shut down) |
 | **Stacked Utility Columns (`^` / `>_` & Clipboard / Screen Time)** | Left stack opens hidden background tray apps (top) and PowerShell / CMD (bottom: single-click PowerShell, double-click Admin, right-click picker); right stack opens **Clipboard History** (top) and **Screen Time Today** (bottom) |
 | **Live System Telemetry** | Zero-allocation 1 Hz CPU %, RAM %, Battery % (with charging bolt & Energy Saver leaf badges), WASAPI Volume % / Mute, live Wi-Fi & Bluetooth status indicators, Clock/Calendar, and far-right Show Desktop sliver |
@@ -148,7 +148,7 @@ The standalone executable is written to `target\release\lucent-rust.exe` (optimi
 | [`src/media.rs`](src/media.rs) | On-demand pure-Rust WinRT SMTC Now Playing reader and Prev / Play-Pause / Next transport controls |
 | [`src/clipboard.rs`](src/clipboard.rs) | Event-driven `WM_CLIPBOARDUPDATE` clipboard history and persistent pinned snippets |
 | [`src/screentime.rs`](src/screentime.rs) | AFK-aware active desktop app Screen Time tracker with automatic daily rollover |
-| [`src/calendar.rs`](src/calendar.rs) | Pure-Rust civil calendar math, relative day countdowns, checkable per-date reminders, and Pomodoro Focus Session timer |
+| [`src/calendar.rs`](src/calendar.rs) | Pure-Rust civil calendar math, relative day countdowns, unlimited timed & checkable reminders with snooze/alarm scheduling, and custom-time Focus timer |
 | [`src/speedtest.rs`](src/speedtest.rs) | On-demand pure-Rust WinHTTP speed test engine (idle latency, parallel download + loaded latency, adaptive upload) |
 | [`src/taskbar.rs`](src/taskbar.rs) | Non-destructive native taskbar hiding, WinEvent suppression thread, and crash-safe state restoration |
 | [`src/winkey.rs`](src/winkey.rs) | Optional low-level keyboard hook for custom Start launcher + global `Ctrl+Alt+Shift+R` emergency restore |

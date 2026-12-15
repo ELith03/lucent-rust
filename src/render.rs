@@ -21,8 +21,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
 use crate::calendar::{
-    build_month_grid, date_diff_label, month_full_name, month_short_name, weekday_full_name,
-    CalendarNotes, FocusTimer, Ymd,
+    build_month_grid, date_diff_label, format_hm, month_full_name, month_short_name,
+    weekday_full_name, CalendarNotes, FocusTimer, ReminderItem, Ymd,
 };
 use crate::clipboard::ClipEntry;
 use crate::media::MediaSnapshot;
@@ -5629,7 +5629,7 @@ pub unsafe fn render_control_popup(
 // ============================================================================
 
 pub const CAL_W: i32 = 356;
-pub const CAL_H: i32 = 576;
+pub const CAL_H: i32 = 560;
 const CAL_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -5651,17 +5651,23 @@ pub enum CalendarHit {
     ReminderToggle(usize),
     ReminderDelete(usize),
     NoteBox,
+    ReminderTimeChip,
     FocusAutoDnd,
-    FocusPreset(u32), // 15, 25, 45, 60
+    FocusMinus,
+    FocusPlus,
     FocusStartPause,
     FocusReset,
-    // Format sub-page
+    // Format & Reminder Settings sub-page
     FormatBack,
     Toggle24h,
     ToggleSeconds,
     ToggleDay,
     ToggleYear,
     DateFmt(u8), // 0..=4
+    ToggleRemPopups,
+    ToggleRemChime,
+    RemPos(u8),    // 0=Top Center, 1=Bottom Right, 2=Above Dock
+    RemSnooze(u8), // 5, 10, 15
     OpenDateTimeSettings,
     OpenNotifSettings,
 }
@@ -5695,51 +5701,69 @@ fn cal_cell_rect(idx: usize) -> [f32; 4] {
     let row = (idx / 7) as f32;
     [24.0 + col * 44.0 + 4.0, 138.0 + row * 30.0 + 2.0, 36.0, 26.0]
 }
-fn cal_rem_row_rect(row: usize) -> [f32; 4] {
-    [34.0, 350.0 + (row as f32) * 24.0, 288.0, 22.0]
+fn cal_rem_row_rect(vis_row: usize) -> [f32; 4] {
+    [34.0, 350.0 + (vis_row as f32) * 24.0, 288.0, 22.0]
 }
-fn cal_rem_del_rect(row: usize) -> [f32; 4] {
-    [300.0, 350.0 + (row as f32) * 24.0, 22.0, 22.0]
+fn cal_rem_del_rect(vis_row: usize) -> [f32; 4] {
+    [300.0, 350.0 + (vis_row as f32) * 24.0, 22.0, 22.0]
 }
-fn cal_add_box_rect(rem_count: usize) -> [f32; 4] {
-    [34.0, 350.0 + (rem_count.min(2) as f32) * 24.0, 288.0, 22.0]
+fn cal_add_box_rect() -> [f32; 4] {
+    [34.0, 424.0, 232.0, 24.0]
+}
+fn cal_time_chip_rect() -> [f32; 4] {
+    [270.0, 424.0, 52.0, 24.0]
 }
 fn cal_focus_autodnd_rect() -> [f32; 4] {
-    [248.0, 444.0, 74.0, 20.0]
+    [254.0, 470.0, 68.0, 18.0]
 }
-fn cal_focus_preset_rect(i: usize) -> [f32; 4] {
-    let w = 67.0f32;
-    let gap = 6.66f32;
-    [34.0 + (i as f32) * (w + gap), 470.0, w, 22.0]
+fn cal_focus_minus_rect() -> [f32; 4] {
+    [34.0, 492.0, 24.0, 22.0]
+}
+fn cal_focus_plus_rect() -> [f32; 4] {
+    [126.0, 492.0, 24.0, 22.0]
 }
 fn cal_focus_start_rect() -> [f32; 4] {
-    [186.0, 498.0, 72.0, 24.0]
+    [194.0, 492.0, 68.0, 22.0]
 }
 fn cal_focus_reset_rect() -> [f32; 4] {
-    [264.0, 498.0, 58.0, 24.0]
+    [268.0, 492.0, 54.0, 22.0]
 }
 
-// Format sub-page layout rectangles
+// Format & Reminder Settings sub-page layout rectangles
 fn cal_fmt_back_rect() -> [f32; 4] {
-    [24.0, 27.0, 28.0, 26.0]
+    [24.0, 24.0, 28.0, 26.0]
 }
-fn cal_fmt_row_rect(i: usize) -> [f32; 4] {
-    [24.0, 138.0 + (i as f32) * 44.0, 308.0, 38.0]
+fn cal_fmt_toggle_rect(i: usize) -> [f32; 4] {
+    let col = (i % 2) as f32;
+    let row = (i / 2) as f32;
+    [24.0 + col * 158.0, 117.0 + row * 38.0, 150.0, 32.0]
 }
 fn cal_fmt_style_rect(i: u8) -> [f32; 4] {
     match i {
-        0 => [24.0, 352.0, 98.0, 28.0],
-        1 => [129.0, 352.0, 98.0, 28.0],
-        2 => [234.0, 352.0, 98.0, 28.0],
-        3 => [24.0, 388.0, 120.0, 28.0],
-        _ => [152.0, 388.0, 180.0, 28.0],
+        0 => [24.0, 213.0, 98.0, 24.0],
+        1 => [129.0, 213.0, 98.0, 24.0],
+        2 => [234.0, 213.0, 98.0, 24.0],
+        3 => [24.0, 243.0, 120.0, 24.0],
+        _ => [152.0, 243.0, 180.0, 24.0],
     }
 }
+fn cal_fmt_rem_popups_rect() -> [f32; 4] {
+    [24.0, 307.0, 308.0, 34.0]
+}
+fn cal_fmt_rem_chime_rect() -> [f32; 4] {
+    [24.0, 347.0, 308.0, 34.0]
+}
+fn cal_fmt_rem_pos_rect(i: u8) -> [f32; 4] {
+    [24.0 + (i as f32) * 105.0, 405.0, 98.0, 24.0]
+}
+fn cal_fmt_rem_snooze_rect(i: usize) -> [f32; 4] {
+    [24.0 + (i as f32) * 105.0, 453.0, 98.0, 24.0]
+}
 fn cal_fmt_dt_settings_rect() -> [f32; 4] {
-    [24.0, 460.0, 150.0, 34.0]
+    [24.0, 499.0, 150.0, 32.0]
 }
 fn cal_fmt_notif_settings_rect() -> [f32; 4] {
-    [182.0, 460.0, 150.0, 34.0]
+    [182.0, 499.0, 150.0, 32.0]
 }
 
 pub fn calendar_popup_hit_test(
@@ -5747,7 +5771,7 @@ pub fn calendar_popup_hit_test(
     y: i32,
     page: CalendarPage,
     rem_count: usize,
-    note_editing: bool,
+    rem_scroll: usize,
 ) -> CalendarHit {
     match page {
         CalendarPage::Main => {
@@ -5774,25 +5798,32 @@ pub fn calendar_popup_hit_test(
                     return CalendarHit::DayCell(i);
                 }
             }
-            let shown = rem_count.min(3);
-            for i in 0..shown {
-                if cal_hit_rect(x, y, cal_rem_del_rect(i)) {
-                    return CalendarHit::ReminderDelete(i);
+            let max_scroll = rem_count.saturating_sub(3);
+            let scroll = rem_scroll.min(max_scroll);
+            let visible = rem_count.saturating_sub(scroll).min(3);
+            for vi in 0..visible {
+                let real_idx = scroll + vi;
+                if cal_hit_rect(x, y, cal_rem_del_rect(vi)) {
+                    return CalendarHit::ReminderDelete(real_idx);
                 }
-                if cal_hit_rect(x, y, cal_rem_row_rect(i)) {
-                    return CalendarHit::ReminderToggle(i);
+                if cal_hit_rect(x, y, cal_rem_row_rect(vi)) {
+                    return CalendarHit::ReminderToggle(real_idx);
                 }
             }
-            if (shown < 3 || note_editing) && cal_hit_rect(x, y, cal_add_box_rect(shown)) {
+            if cal_hit_rect(x, y, cal_add_box_rect()) {
                 return CalendarHit::NoteBox;
+            }
+            if cal_hit_rect(x, y, cal_time_chip_rect()) {
+                return CalendarHit::ReminderTimeChip;
             }
             if cal_hit_rect(x, y, cal_focus_autodnd_rect()) {
                 return CalendarHit::FocusAutoDnd;
             }
-            for (i, mins) in [15u32, 25, 45, 60].iter().enumerate() {
-                if cal_hit_rect(x, y, cal_focus_preset_rect(i)) {
-                    return CalendarHit::FocusPreset(*mins);
-                }
+            if cal_hit_rect(x, y, cal_focus_minus_rect()) {
+                return CalendarHit::FocusMinus;
+            }
+            if cal_hit_rect(x, y, cal_focus_plus_rect()) {
+                return CalendarHit::FocusPlus;
             }
             if cal_hit_rect(x, y, cal_focus_start_rect()) {
                 return CalendarHit::FocusStartPause;
@@ -5806,21 +5837,37 @@ pub fn calendar_popup_hit_test(
             if cal_hit_rect(x, y, cal_fmt_back_rect()) {
                 return CalendarHit::FormatBack;
             }
-            if cal_hit_rect(x, y, cal_fmt_row_rect(0)) {
+            if cal_hit_rect(x, y, cal_fmt_toggle_rect(0)) {
                 return CalendarHit::Toggle24h;
             }
-            if cal_hit_rect(x, y, cal_fmt_row_rect(1)) {
+            if cal_hit_rect(x, y, cal_fmt_toggle_rect(1)) {
                 return CalendarHit::ToggleSeconds;
             }
-            if cal_hit_rect(x, y, cal_fmt_row_rect(2)) {
+            if cal_hit_rect(x, y, cal_fmt_toggle_rect(2)) {
                 return CalendarHit::ToggleDay;
             }
-            if cal_hit_rect(x, y, cal_fmt_row_rect(3)) {
+            if cal_hit_rect(x, y, cal_fmt_toggle_rect(3)) {
                 return CalendarHit::ToggleYear;
             }
             for i in 0u8..=4 {
                 if cal_hit_rect(x, y, cal_fmt_style_rect(i)) {
                     return CalendarHit::DateFmt(i);
+                }
+            }
+            if cal_hit_rect(x, y, cal_fmt_rem_popups_rect()) {
+                return CalendarHit::ToggleRemPopups;
+            }
+            if cal_hit_rect(x, y, cal_fmt_rem_chime_rect()) {
+                return CalendarHit::ToggleRemChime;
+            }
+            for i in 0u8..=2 {
+                if cal_hit_rect(x, y, cal_fmt_rem_pos_rect(i)) {
+                    return CalendarHit::RemPos(i);
+                }
+            }
+            for (i, mins) in [5u8, 10, 15].iter().enumerate() {
+                if cal_hit_rect(x, y, cal_fmt_rem_snooze_rect(i)) {
+                    return CalendarHit::RemSnooze(*mins);
                 }
             }
             if cal_hit_rect(x, y, cal_fmt_dt_settings_rect()) {
@@ -5834,7 +5881,7 @@ pub fn calendar_popup_hit_test(
     }
 }
 
-/// Crisp anti-aliased notification bell icon for opening native Windows Notifications (`Win+N`).
+/// Crisp anti-aliased notification bell icon for opening native Windows Notifications (`Win+N`) & Reminder Alerts.
 fn draw_bell_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
     // Dome arc + flared bell sides + base rim + clapper dot
     draw_arc(dst, cw, ch, cx, cy - 1.5, 4.2, 0.85, -PI, 0.0, col);
@@ -5857,10 +5904,16 @@ pub unsafe fn render_calendar_popup(
     sys: &SysSnapshot,
     clock_fmt: ClockFormat,
     notes: &CalendarNotes,
+    rem_scroll: usize,
+    quick_time_chip: u8,
     note_editing: bool,
     note_draft: &str,
     focus: &FocusTimer,
     focus_auto_dnd: bool,
+    rem_popups: bool,
+    rem_chime: bool,
+    rem_pos: u8,
+    rem_snooze: u8,
     hover: CalendarHit,
     text: &TextPainter,
 ) {
@@ -5876,7 +5929,7 @@ pub unsafe fn render_calendar_popup(
 
     match page {
         CalendarPage::Main => {
-            // 2. Hero Live Clock + Full Date + 3 Quick Action Buttons (DND, Notifications, Format)
+            // 2. Hero Live Clock + Full Date + 3 Quick Action Buttons (DND, Notifications, Settings)
             text.draw(
                 dst,
                 cw,
@@ -5962,7 +6015,7 @@ pub unsafe fn render_calendar_popup(
                 },
             );
 
-            // Top-right button 3: Clock & Date Format Gear
+            // Top-right button 3: Clock & Reminder Settings Gear
             let r_fmt = cal_fmt_rect();
             fill_rrect(
                 dst,
@@ -6196,8 +6249,8 @@ pub unsafe fn render_calendar_popup(
                 }
             }
 
-            // 6. Selected Date Countdown + Checkable Reminders Card (`y = 324..430`, height 106)
-            fill_rrect(dst, cw, ch, 24.0, 324.0, 308.0, 106.0, 14.0, [255, 255, 255, 15]);
+            // 6. Unlimited Scrollable Timed Reminders Card (`y = 324..456`, height 132)
+            fill_rrect(dst, cw, ch, 24.0, 324.0, 308.0, 132.0, 14.0, [255, 255, 255, 15]);
             fill_rrect(dst, cw, ch, 34.0, 324.0, 288.0, 1.0, 0.5, [255, 255, 255, 34]);
 
             let sel_hdr = format!(
@@ -6217,9 +6270,13 @@ pub unsafe fn render_calendar_popup(
                 [242, 245, 252, 245],
             );
 
+            let rems = notes.list(selected);
+            let max_scroll = rems.len().saturating_sub(3);
+            let scroll = rem_scroll.min(max_scroll);
+
             let diff_txt = date_diff_label(selected, today);
             let (dw, _) = text.measure(text.font_small_10, &diff_txt);
-            let pill_w = (dw as f32 + 14.0).clamp(44.0, 136.0);
+            let pill_w = (dw as f32 + 14.0).clamp(44.0, 124.0);
             let pill_x = 322.0 - pill_w;
             fill_rrect(
                 dst,
@@ -6251,137 +6308,236 @@ pub unsafe fn render_calendar_popup(
                 },
             );
 
-            // Checkable Reminder Rows (up to 3 per date)
-            let rems = notes.list(selected);
-            let shown_rems = rems.len().min(3);
-            for (idx, rem) in rems.iter().take(3).enumerate() {
-                let rr = cal_rem_row_rect(idx);
-                let is_hov = hover == CalendarHit::ReminderToggle(idx);
+            // Scroll indicator pill when more than 3 reminders exist for this date
+            if rems.len() > 3 {
+                let end_i = (scroll + 3).min(rems.len());
+                let sc_lbl = format!("{}-{}/{}", scroll + 1, end_i, rems.len());
+                let (sw, _) = text.measure(text.font_small_10, &sc_lbl);
+                let sx = pill_x - (sw as f32) - 10.0;
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &sc_lbl,
+                    sx as i32,
+                    331,
+                    [156, 174, 206, 200],
+                );
+            }
+
+            if rems.is_empty() {
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    "No reminders yet · type \"14:30 Standup\" below",
+                    cw as f32 * 0.5,
+                    379,
+                    [168, 178, 198, 145],
+                );
+            } else {
+                for (vi, rem) in rems.iter().skip(scroll).take(3).enumerate() {
+                    let real_idx = scroll + vi;
+                    let rr = cal_rem_row_rect(vi);
+                    let is_hov = hover == CalendarHit::ReminderToggle(real_idx);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        rr[0],
+                        rr[1],
+                        rr[2],
+                        rr[3],
+                        7.0,
+                        if is_hov {
+                            [255, 255, 255, 24]
+                        } else {
+                            [255, 255, 255, 11]
+                        },
+                    );
+                    // Crisp rounded checkbox
+                    let cbx = rr[0] + 6.0;
+                    let cby = rr[1] + 5.0;
+                    if rem.done {
+                        fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [52, 211, 108, 235]);
+                        draw_segment(dst, cw, ch, cbx + 3.0, cby + 6.2, cbx + 5.2, cby + 8.6, 0.85, [16, 24, 20, 255]);
+                        draw_segment(dst, cw, ch, cbx + 5.2, cby + 8.6, cbx + 9.2, cby + 3.6, 0.85, [16, 24, 20, 255]);
+                    } else {
+                        fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [255, 255, 255, 30]);
+                        fill_rrect(dst, cw, ch, cbx + 1.5, cby + 1.5, 9.0, 9.0, 3.0, [24, 28, 36, 220]);
+                    }
+
+                    // Optional timed alarm badge pill
+                    let mut text_x = rr[0] as i32 + 24;
+                    if let Some(hm) = rem.time_hm {
+                        let tm_lbl = format_hm(hm, clock_fmt.use_24h);
+                        let (tw, _) = text.measure(text.font_small_10, &tm_lbl);
+                        let bw = (tw as f32 + 10.0).clamp(36.0, 62.0);
+                        let bx = rr[0] + 22.0;
+                        let by = rr[1] + 3.0;
+                        fill_rrect(
+                            dst,
+                            cw,
+                            ch,
+                            bx,
+                            by,
+                            bw,
+                            16.0,
+                            6.0,
+                            if rem.done {
+                                [255, 255, 255, 16]
+                            } else {
+                                [10, 132, 255, 76]
+                            },
+                        );
+                        text.draw_centered(
+                            dst,
+                            cw,
+                            ch,
+                            text.font_small_10,
+                            &tm_lbl,
+                            bx + bw * 0.5,
+                            by as i32 + 1,
+                            if rem.done {
+                                [160, 170, 188, 165]
+                            } else {
+                                [154, 218, 255, 255]
+                            },
+                        );
+                        text_x = (bx + bw + 6.0) as i32;
+                    }
+
+                    let max_text_w = (296 - text_x).max(40);
+                    text.draw_clipped(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_reg_11,
+                        &rem.text,
+                        text_x,
+                        rr[1] as i32 + 3,
+                        max_text_w,
+                        if rem.done {
+                            [158, 168, 186, 155]
+                        } else {
+                            [238, 243, 252, 242]
+                        },
+                    );
+
+                    // Delete `x` button on right
+                    let rd = cal_rem_del_rect(vi);
+                    let d_hov = hover == CalendarHit::ReminderDelete(real_idx);
+                    if d_hov {
+                        fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 6.0, [255, 69, 58, 96]);
+                    }
+                    let dcx = rd[0] + rd[2] * 0.5;
+                    let dcy = rd[1] + rd[3] * 0.5;
+                    let xcol = if d_hov {
+                        [255, 220, 218, 255]
+                    } else {
+                        [186, 196, 214, 155]
+                    };
+                    draw_segment(dst, cw, ch, dcx - 3.0, dcy - 3.0, dcx + 3.0, dcy + 3.0, 0.8, xcol);
+                    draw_segment(dst, cw, ch, dcx + 3.0, dcy - 3.0, dcx - 3.0, dcy + 3.0, 0.8, xcol);
+                }
+            }
+
+            // Always-visible Add Reminder bar + Quick Time Offset Chip (`y = 424..448`)
+            let nb = cal_add_box_rect();
+            let nb_bg = if note_editing {
+                [10, 132, 255, 42]
+            } else if hover == CalendarHit::NoteBox {
+                [255, 255, 255, 24]
+            } else {
+                [255, 255, 255, 11]
+            };
+            fill_rrect(dst, cw, ch, nb[0], nb[1], nb[2], nb[3], 7.0, nb_bg);
+            if note_editing {
                 fill_rrect(
                     dst,
                     cw,
                     ch,
-                    rr[0],
-                    rr[1],
-                    rr[2],
-                    rr[3],
-                    7.0,
-                    if is_hov {
-                        [255, 255, 255, 24]
-                    } else {
-                        [255, 255, 255, 11]
-                    },
+                    nb[0] + 6.0,
+                    nb[1] + nb[3] - 1.5,
+                    nb[2] - 12.0,
+                    1.5,
+                    0.75,
+                    [48, 168, 255, 235],
                 );
-                // Crisp circular/rounded checkbox
-                let cbx = rr[0] + 6.0;
-                let cby = rr[1] + 5.0;
-                if rem.done {
-                    fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [52, 211, 108, 235]);
-                    draw_segment(dst, cw, ch, cbx + 3.0, cby + 6.2, cbx + 5.2, cby + 8.6, 0.85, [16, 24, 20, 255]);
-                    draw_segment(dst, cw, ch, cbx + 5.2, cby + 8.6, cbx + 9.2, cby + 3.6, 0.85, [16, 24, 20, 255]);
-                } else {
-                    fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [255, 255, 255, 30]);
-                    fill_rrect(dst, cw, ch, cbx + 1.5, cby + 1.5, 9.0, 9.0, 3.0, [24, 28, 36, 220]);
-                }
-
+                let display = format!("{note_draft}|");
                 text.draw_clipped(
                     dst,
                     cw,
                     ch,
                     text.font_reg_11,
-                    &rem.text,
-                    rr[0] as i32 + 24,
-                    rr[1] as i32 + 3,
-                    rr[2] as i32 - 48,
-                    if rem.done {
-                        [158, 168, 186, 155]
-                    } else {
-                        [238, 243, 252, 242]
-                    },
+                    &display,
+                    nb[0] as i32 + 8,
+                    nb[1] as i32 + 4,
+                    nb[2] as i32 - 16,
+                    [248, 250, 255, 255],
                 );
-
-                // Delete `x` button on right
-                let rd = cal_rem_del_rect(idx);
-                let d_hov = hover == CalendarHit::ReminderDelete(idx);
-                if d_hov {
-                    fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 6.0, [255, 69, 58, 96]);
-                }
-                let dcx = rd[0] + rd[2] * 0.5;
-                let dcy = rd[1] + rd[3] * 0.5;
-                let xcol = if d_hov {
-                    [255, 220, 218, 255]
-                } else {
-                    [186, 196, 214, 155]
-                };
-                draw_segment(dst, cw, ch, dcx - 3.0, dcy - 3.0, dcx + 3.0, dcy + 3.0, 0.8, xcol);
-                draw_segment(dst, cw, ch, dcx + 3.0, dcy - 3.0, dcx - 3.0, dcy + 3.0, 0.8, xcol);
+            } else {
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    "+ Add reminder (e.g. 2:30pm Call)...",
+                    nb[0] as i32 + 8,
+                    nb[1] as i32 + 4,
+                    nb[2] as i32 - 14,
+                    [168, 178, 198, 165],
+                );
             }
 
-            // Inline "+ Add reminder..." box when fewer than 3 reminders exist
-            if shown_rems < 3 {
-                let nb = cal_add_box_rect(shown_rems);
-                let nb_bg = if note_editing {
-                    [10, 132, 255, 42]
-                } else if hover == CalendarHit::NoteBox {
-                    [255, 255, 255, 24]
+            let tc = cal_time_chip_rect();
+            let tc_hov = hover == CalendarHit::ReminderTimeChip;
+            let tc_active = quick_time_chip > 0;
+            let tc_bg = if tc_active {
+                if tc_hov {
+                    [30, 148, 255, 235]
                 } else {
-                    [255, 255, 255, 11]
-                };
-                fill_rrect(dst, cw, ch, nb[0], nb[1], nb[2], nb[3], 7.0, nb_bg);
-                if note_editing {
-                    fill_rrect(
-                        dst,
-                        cw,
-                        ch,
-                        nb[0] + 6.0,
-                        nb[1] + nb[3] - 1.5,
-                        nb[2] - 12.0,
-                        1.5,
-                        0.75,
-                        [48, 168, 255, 235],
-                    );
-                    let display = format!("{note_draft}|");
-                    text.draw_clipped(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_reg_11,
-                        &display,
-                        nb[0] as i32 + 8,
-                        nb[1] as i32 + 3,
-                        nb[2] as i32 - 16,
-                        [248, 250, 255, 255],
-                    );
-                } else {
-                    let placeholder = format!(
-                        "+ Add reminder for {} {}...",
-                        month_short_name(selected.month),
-                        selected.day
-                    );
-                    text.draw_clipped(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_reg_11,
-                        &placeholder,
-                        nb[0] as i32 + 8,
-                        nb[1] as i32 + 3,
-                        nb[2] as i32 - 16,
-                        [168, 178, 198, 165],
-                    );
+                    [10, 132, 255, 185]
                 }
-            }
+            } else if tc_hov {
+                [255, 255, 255, 32]
+            } else {
+                [255, 255, 255, 15]
+            };
+            fill_rrect(dst, cw, ch, tc[0], tc[1], tc[2], tc[3], 7.0, tc_bg);
+            let tc_lbl = match quick_time_chip {
+                1 => "+15m",
+                2 => "+30m",
+                3 => "+1h",
+                _ => "Time",
+            };
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                tc_lbl,
+                tc[0] + tc[2] * 0.5,
+                tc[1] as i32 + 5,
+                if tc_active {
+                    [255, 255, 255, 255]
+                } else {
+                    [194, 206, 226, 210]
+                },
+            );
 
-            // 7. Built-in Focus / Pomodoro Session Card (`y = 438..540`)
-            fill_rrect(dst, cw, ch, 24.0, 438.0, 308.0, 102.0, 14.0, [255, 255, 255, 16]);
-            fill_rrect(dst, cw, ch, 34.0, 438.0, 288.0, 1.0, 0.5, [255, 255, 255, 38]);
+            // 7. Compact Custom-Time Focus Strip (`y = 464..524`, height 60 — down from 102!)
+            fill_rrect(dst, cw, ch, 24.0, 464.0, 308.0, 60.0, 14.0, [255, 255, 255, 16]);
+            fill_rrect(dst, cw, ch, 34.0, 464.0, 288.0, 1.0, 0.5, [255, 255, 255, 38]);
 
             let focus_hdr = if focus.finished_ticks > 0 {
                 "Focus Complete!"
             } else if focus.running {
                 "Focus Running"
             } else {
-                "Focus Session"
+                "Focus"
             };
             text.draw(
                 dst,
@@ -6390,7 +6546,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_semi_12,
                 focus_hdr,
                 35,
-                446,
+                470,
                 if focus.finished_ticks > 0 {
                     [72, 232, 128, 255]
                 } else if focus.running {
@@ -6413,7 +6569,7 @@ pub unsafe fn render_calendar_popup(
             } else {
                 [255, 255, 255, 14]
             };
-            fill_rrect(dst, cw, ch, r_ad[0], r_ad[1], r_ad[2], r_ad[3], 10.0, ad_bg);
+            fill_rrect(dst, cw, ch, r_ad[0], r_ad[1], r_ad[2], r_ad[3], 9.0, ad_bg);
             text.draw_centered(
                 dst,
                 cw,
@@ -6421,7 +6577,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_small_10,
                 if focus_auto_dnd { "Auto-DND" } else { "DND Off" },
                 r_ad[0] + r_ad[2] * 0.5,
-                r_ad[1] as i32 + 3,
+                r_ad[1] as i32 + 2,
                 if focus_auto_dnd {
                     [236, 224, 255, 255]
                 } else {
@@ -6429,57 +6585,63 @@ pub unsafe fn render_calendar_popup(
                 },
             );
 
-            // Duration Presets: 15m, 25m, 45m, 60m
-            for (i, mins) in [15u32, 25, 45, 60].iter().enumerate() {
-                let pr = cal_focus_preset_rect(i);
-                let active = focus.duration_mins == *mins;
-                let hov = hover == CalendarHit::FocusPreset(*mins);
-                let bg = if active {
-                    if hov {
-                        [10, 132, 255, 175]
-                    } else {
-                        [10, 132, 255, 118]
-                    }
-                } else if hov {
-                    [255, 255, 255, 32]
+            // Custom `-` / Countdown / `+` + Start/Pause + Reset on a single sleek control row
+            let r_minus = cal_focus_minus_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_minus[0],
+                r_minus[1],
+                r_minus[2],
+                r_minus[3],
+                7.0,
+                if hover == CalendarHit::FocusMinus {
+                    [255, 255, 255, 36]
                 } else {
-                    [255, 255, 255, 14]
-                };
-                fill_rrect(dst, cw, ch, pr[0], pr[1], pr[2], pr[3], 8.0, bg);
-                let mut lbl = String::with_capacity(5);
-                let _ = write!(&mut lbl, "{mins}m");
-                text.draw_centered(
-                    dst,
-                    cw,
-                    ch,
-                    text.font_small_10,
-                    &lbl,
-                    pr[0] + pr[2] * 0.5,
-                    pr[1] as i32 + 4,
-                    if active {
-                        [248, 252, 255, 255]
-                    } else {
-                        [204, 212, 228, 215]
-                    },
-                );
-            }
+                    [255, 255, 255, 16]
+                },
+            );
+            let mcx = r_minus[0] + r_minus[2] * 0.5;
+            let mcy = r_minus[1] + r_minus[3] * 0.5;
+            draw_segment(dst, cw, ch, mcx - 4.0, mcy, mcx + 4.0, mcy, 0.9, [236, 242, 252, 235]);
 
-            // Live Countdown + Start/Pause + Reset + Progress Bar
             let mmss = focus.format_mmss();
-            text.draw(
+            text.draw_centered(
                 dst,
                 cw,
                 ch,
                 text.font_stat_18,
                 &mmss,
-                36,
-                498,
+                92.0,
+                490,
                 if focus.finished_ticks > 0 {
                     [72, 232, 128, 255]
                 } else {
                     [248, 250, 255, 255]
                 },
             );
+
+            let r_plus = cal_focus_plus_rect();
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_plus[0],
+                r_plus[1],
+                r_plus[2],
+                r_plus[3],
+                7.0,
+                if hover == CalendarHit::FocusPlus {
+                    [255, 255, 255, 36]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            let plcx = r_plus[0] + r_plus[2] * 0.5;
+            let plcy = r_plus[1] + r_plus[3] * 0.5;
+            draw_segment(dst, cw, ch, plcx - 4.0, plcy, plcx + 4.0, plcy, 0.9, [236, 242, 252, 235]);
+            draw_segment(dst, cw, ch, plcx, plcy - 4.0, plcx, plcy + 4.0, 0.9, [236, 242, 252, 235]);
 
             let r_start = cal_focus_start_rect();
             let start_bg = if focus.running {
@@ -6493,7 +6655,7 @@ pub unsafe fn render_calendar_popup(
             } else {
                 [10, 132, 255, 220]
             };
-            fill_rrect(dst, cw, ch, r_start[0], r_start[1], r_start[2], r_start[3], 9.0, start_bg);
+            fill_rrect(dst, cw, ch, r_start[0], r_start[1], r_start[2], r_start[3], 8.0, start_bg);
             text.draw_centered(
                 dst,
                 cw,
@@ -6507,7 +6669,7 @@ pub unsafe fn render_calendar_popup(
                     "Start"
                 },
                 r_start[0] + r_start[2] * 0.5,
-                r_start[1] as i32 + 4,
+                r_start[1] as i32 + 3,
                 [255, 255, 255, 255],
             );
 
@@ -6520,7 +6682,7 @@ pub unsafe fn render_calendar_popup(
                 r_rst[1],
                 r_rst[2],
                 r_rst[3],
-                9.0,
+                8.0,
                 if hover == CalendarHit::FocusReset {
                     [255, 255, 255, 36]
                 } else {
@@ -6534,15 +6696,15 @@ pub unsafe fn render_calendar_popup(
                 text.font_reg_11,
                 "Reset",
                 r_rst[0] + r_rst[2] * 0.5,
-                r_rst[1] as i32 + 4,
+                r_rst[1] as i32 + 3,
                 [224, 230, 242, 235],
             );
 
-            // Sleek focus progress bar along the bottom of Focus card
+            // Slim progress bar along the bottom edge of Focus strip
             let bar_x = 34.0f32;
-            let bar_y = 528.0f32;
+            let bar_y = 518.0f32;
             let bar_w = 288.0f32;
-            fill_rrect(dst, cw, ch, bar_x, bar_y, bar_w, 4.0, 2.0, [255, 255, 255, 24]);
+            fill_rrect(dst, cw, ch, bar_x, bar_y, bar_w, 3.0, 1.5, [255, 255, 255, 22]);
             let prog = focus.progress_01();
             if prog > 0.002 {
                 let fill_col = if focus.finished_ticks > 0 {
@@ -6552,10 +6714,10 @@ pub unsafe fn render_calendar_popup(
                 } else {
                     [255, 179, 64, 235]
                 };
-                fill_rrect(dst, cw, ch, bar_x, bar_y, (bar_w * prog).max(4.0), 4.0, 2.0, fill_col);
+                fill_rrect(dst, cw, ch, bar_x, bar_y, (bar_w * prog).max(3.0), 3.0, 1.5, fill_col);
             }
 
-            // Helpful context hint in dedicated bottom breathing space inside the glass card
+            // Context hover hint in dedicated bottom breathing space
             let hint = match hover {
                 CalendarHit::DndToggle => {
                     if sys.dnd_on {
@@ -6567,7 +6729,13 @@ pub unsafe fn render_calendar_popup(
                 CalendarHit::NotificationsBtn => {
                     Some("Open Windows Notifications (Win+N) · Right-click: Settings")
                 }
-                CalendarHit::FormatBtn => Some("Customize Dock Clock & Date Format"),
+                CalendarHit::FormatBtn => Some("Clock Format & Reminder Alert Settings"),
+                CalendarHit::ReminderTimeChip => {
+                    Some("Quick alarm offset · or type \"14:30 Task\" / \"2:30pm Task\"")
+                }
+                CalendarHit::FocusMinus | CalendarHit::FocusPlus => {
+                    Some("Click ±5m · Scroll wheel over Focus for ±1m (1–180m)")
+                }
                 _ => None,
             };
             if let Some(h) = hint {
@@ -6578,14 +6746,14 @@ pub unsafe fn render_calendar_popup(
                     text.font_small_10,
                     h,
                     cw as f32 * 0.5,
-                    545,
+                    530,
                     [174, 192, 222, 220],
                 );
             }
         }
 
         CalendarPage::Format => {
-            // 1. Sub-page Header (`← Clock & Date Format`)
+            // 1. Sub-page Header (`← Clock & Reminders`)
             let rb = cal_fmt_back_rect();
             if hover == CalendarHit::FormatBack {
                 fill_rrect(dst, cw, ch, rb[0], rb[1], rb[2], rb[3], 9.0, [255, 255, 255, 32]);
@@ -6603,25 +6771,25 @@ pub unsafe fn render_calendar_popup(
                 cw,
                 ch,
                 text.font_bold_13,
-                "Clock & Date Format",
+                "Clock & Reminders",
                 60,
-                31,
+                28,
                 [248, 249, 252, 255],
             );
-            fill_rrect(dst, cw, ch, 24.0, 58.0, 308.0, 1.0, 0.5, [255, 255, 255, 24]);
+            fill_rrect(dst, cw, ch, 24.0, 55.0, 308.0, 1.0, 0.5, [255, 255, 255, 24]);
 
-            // 2. Live Dock Clock Preview Capsule
-            fill_rrect(dst, cw, ch, 24.0, 68.0, 308.0, 58.0, 14.0, [255, 255, 255, 14]);
-            fill_rrect(dst, cw, ch, 34.0, 68.0, 288.0, 1.0, 0.5, [255, 255, 255, 36]);
+            // 2. Compact Live Dock Clock Preview Capsule (`y = 63..109`)
+            fill_rrect(dst, cw, ch, 24.0, 63.0, 308.0, 46.0, 13.0, [255, 255, 255, 14]);
+            fill_rrect(dst, cw, ch, 34.0, 63.0, 288.0, 1.0, 0.5, [255, 255, 255, 36]);
             let prev_w = clock_w_for_format(clock_fmt) + 20.0;
             let prev_x = (cw as f32 - prev_w) * 0.5;
-            fill_rrect(dst, cw, ch, prev_x, 77.0, prev_w, 40.0, 13.0, [255, 255, 255, 22]);
+            fill_rrect(dst, cw, ch, prev_x, 68.0, prev_w, 36.0, 11.0, [255, 255, 255, 22]);
             fill_rrect(
                 dst,
                 cw,
                 ch,
                 prev_x + 10.0,
-                77.0,
+                68.0,
                 prev_w - 20.0,
                 1.0,
                 0.5,
@@ -6634,7 +6802,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_semi_12,
                 &sys.time_str,
                 cw as f32 * 0.5,
-                82,
+                71,
                 [248, 250, 255, 255],
             );
             text.draw_centered(
@@ -6644,19 +6812,19 @@ pub unsafe fn render_calendar_popup(
                 text.font_small_10,
                 &sys.date_str,
                 cw as f32 * 0.5,
-                98,
+                87,
                 [225, 232, 245, 190],
             );
 
-            // 3. Four Crisp Format Toggle Rows
+            // 3. Compact 2x2 Clock Format Toggles (`y = 117..187`)
             let toggles = [
-                ("24-Hour Clock", clock_fmt.use_24h, CalendarHit::Toggle24h),
-                ("Show Seconds", clock_fmt.show_seconds, CalendarHit::ToggleSeconds),
-                ("Show Weekday", clock_fmt.show_day, CalendarHit::ToggleDay),
-                ("Show Year", clock_fmt.show_year, CalendarHit::ToggleYear),
+                ("24-Hour", clock_fmt.use_24h, CalendarHit::Toggle24h),
+                ("Seconds", clock_fmt.show_seconds, CalendarHit::ToggleSeconds),
+                ("Weekday", clock_fmt.show_day, CalendarHit::ToggleDay),
+                ("Year", clock_fmt.show_year, CalendarHit::ToggleYear),
             ];
             for (i, (label, on, hit_id)) in toggles.iter().enumerate() {
-                let rr = cal_fmt_row_rect(i);
+                let rr = cal_fmt_toggle_rect(i);
                 let hov = hover == *hit_id;
                 fill_rrect(
                     dst,
@@ -6666,7 +6834,7 @@ pub unsafe fn render_calendar_popup(
                     rr[1],
                     rr[2],
                     rr[3],
-                    11.0,
+                    10.0,
                     if hov {
                         [255, 255, 255, 26]
                     } else {
@@ -6677,26 +6845,26 @@ pub unsafe fn render_calendar_popup(
                     dst,
                     cw,
                     ch,
-                    text.font_semi_12,
+                    text.font_reg_11,
                     label,
-                    rr[0] as i32 + 12,
-                    rr[1] as i32 + 11,
+                    rr[0] as i32 + 11,
+                    rr[1] as i32 + 8,
                     [240, 244, 252, 245],
                 );
-                let sw_r = [rr[0] + rr[2] - 48.0, rr[1] + 9.0, 36.0, 20.0];
+                let sw_r = [rr[0] + rr[2] - 42.0, rr[1] + 7.0, 32.0, 18.0];
                 draw_toggle_switch(dst, cw, ch, sw_r, *on, hov);
             }
 
-            // 4. Date Style Selector Pills
+            // 4. Date Style Selector Pills (`y = 195..267`)
             text.draw(
                 dst,
                 cw,
                 ch,
-                text.font_reg_11,
+                text.font_small_10,
                 "Date Style",
                 26,
-                329,
-                [188, 198, 218, 215],
+                196,
+                [184, 196, 218, 215],
             );
             let styles: [(u8, &str); 5] = [
                 (0, "Dec 14"),
@@ -6720,15 +6888,15 @@ pub unsafe fn render_calendar_popup(
                 } else {
                     [255, 255, 255, 15]
                 };
-                fill_rrect(dst, cw, ch, sr[0], sr[1], sr[2], sr[3], 10.0, bg);
+                fill_rrect(dst, cw, ch, sr[0], sr[1], sr[2], sr[3], 9.0, bg);
                 text.draw_centered(
                     dst,
                     cw,
                     ch,
-                    text.font_reg_11,
+                    text.font_small_10,
                     lbl,
                     sr[0] + sr[2] * 0.5,
-                    sr[1] as i32 + 6,
+                    sr[1] as i32 + 5,
                     if active {
                         [255, 255, 255, 255]
                     } else {
@@ -6737,8 +6905,129 @@ pub unsafe fn render_calendar_popup(
                 );
             }
 
-            // 5. Footer Windows Settings Shortcuts
-            fill_rrect(dst, cw, ch, 24.0, 444.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
+            // 5. Reminder Alerts Settings Section (`y = 277..480`)
+            fill_rrect(dst, cw, ch, 24.0, 277.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Reminder Alerts",
+                26,
+                285,
+                [242, 246, 254, 245],
+            );
+
+            let rem_toggles = [
+                ("Popup Alerts", rem_popups, CalendarHit::ToggleRemPopups, cal_fmt_rem_popups_rect()),
+                ("Alert Chime", rem_chime, CalendarHit::ToggleRemChime, cal_fmt_rem_chime_rect()),
+            ];
+            for (label, on, hit_id, rr) in rem_toggles {
+                let hov = hover == hit_id;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    rr[0],
+                    rr[1],
+                    rr[2],
+                    rr[3],
+                    10.0,
+                    if hov {
+                        [255, 255, 255, 26]
+                    } else {
+                        [255, 255, 255, 14]
+                    },
+                );
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    label,
+                    rr[0] as i32 + 12,
+                    rr[1] as i32 + 9,
+                    [240, 244, 252, 245],
+                );
+                let sw_r = [rr[0] + rr[2] - 46.0, rr[1] + 7.0, 36.0, 20.0];
+                draw_toggle_switch(dst, cw, ch, sw_r, on, hov);
+            }
+
+            // Popup Position Pills
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Popup Position",
+                26,
+                389,
+                [184, 196, 218, 215],
+            );
+            for (idx, lbl) in [(0u8, "Top Center"), (1, "Bottom Right"), (2, "Above Dock")] {
+                let pr = cal_fmt_rem_pos_rect(idx);
+                let active = rem_pos == idx;
+                let hov = hover == CalendarHit::RemPos(idx);
+                let bg = if active {
+                    if hov { [30, 148, 255, 245] } else { [10, 132, 255, 210] }
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 15]
+                };
+                fill_rrect(dst, cw, ch, pr[0], pr[1], pr[2], pr[3], 9.0, bg);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    pr[0] + pr[2] * 0.5,
+                    pr[1] as i32 + 5,
+                    if active { [255, 255, 255, 255] } else { [218, 224, 238, 225] },
+                );
+            }
+
+            // Snooze Duration Pills
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Snooze Duration",
+                26,
+                437,
+                [184, 196, 218, 215],
+            );
+            for (i, (mins, lbl)) in [(5u8, "5 min"), (10, "10 min"), (15, "15 min")]
+                .iter()
+                .enumerate()
+            {
+                let sr = cal_fmt_rem_snooze_rect(i);
+                let active = rem_snooze == *mins;
+                let hov = hover == CalendarHit::RemSnooze(*mins);
+                let bg = if active {
+                    if hov { [30, 148, 255, 245] } else { [10, 132, 255, 210] }
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 15]
+                };
+                fill_rrect(dst, cw, ch, sr[0], sr[1], sr[2], sr[3], 9.0, bg);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    sr[0] + sr[2] * 0.5,
+                    sr[1] as i32 + 5,
+                    if active { [255, 255, 255, 255] } else { [218, 224, 238, 225] },
+                );
+            }
+
+            // 6. Footer Windows Settings Shortcuts (`y = 489..531`)
+            fill_rrect(dst, cw, ch, 24.0, 489.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
             let r_dt = cal_fmt_dt_settings_rect();
             fill_rrect(
                 dst,
@@ -6762,7 +7051,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_reg_11,
                 "Date & Time Settings",
                 r_dt[0] + r_dt[2] * 0.5,
-                r_dt[1] as i32 + 9,
+                r_dt[1] as i32 + 8,
                 [232, 238, 248, 235],
             );
 
@@ -6789,7 +7078,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_reg_11,
                 "Notification Settings",
                 r_ns[0] + r_ns[2] * 0.5,
-                r_ns[1] as i32 + 9,
+                r_ns[1] as i32 + 8,
                 [232, 238, 248, 235],
             );
         }
@@ -7394,4 +7683,223 @@ pub unsafe fn render_usage_popup(
             fill_rrect(dst, cw, ch, bx, by, fw, 4.5, 2.25, BAR_COLORS[i % 6]);
         }
     }
+}
+
+// ============================================================================
+// Floating Liquid-Glass Reminder Alarm Popup (Non-Focus-Stealing, On-Demand DIB)
+// ============================================================================
+
+pub const REM_W: i32 = 356;
+pub const REM_H: i32 = 128;
+const REM_PAD: i32 = 10;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReminderPopupHit {
+    None,
+    Done,
+    Snooze,
+    Dismiss,
+}
+
+fn rem_close_rect() -> [f32; 4] {
+    [308.0, 20.0, 24.0, 24.0]
+}
+fn rem_done_rect() -> [f32; 4] {
+    [24.0, 83.0, 92.0, 24.0]
+}
+fn rem_snooze_rect() -> [f32; 4] {
+    [124.0, 83.0, 118.0, 24.0]
+}
+fn rem_dismiss_rect() -> [f32; 4] {
+    [250.0, 83.0, 82.0, 24.0]
+}
+
+pub fn reminder_popup_hit_test(x: i32, y: i32) -> ReminderPopupHit {
+    if cal_hit_rect(x, y, rem_close_rect()) || cal_hit_rect(x, y, rem_dismiss_rect()) {
+        return ReminderPopupHit::Dismiss;
+    }
+    if cal_hit_rect(x, y, rem_done_rect()) {
+        return ReminderPopupHit::Done;
+    }
+    if cal_hit_rect(x, y, rem_snooze_rect()) {
+        return ReminderPopupHit::Snooze;
+    }
+    ReminderPopupHit::None
+}
+
+pub unsafe fn render_reminder_popup(
+    dst: &mut [u8],
+    item: &ReminderItem,
+    use_24h: bool,
+    snooze_mins: u8,
+    hover: ReminderPopupHit,
+    text: &TextPainter,
+) {
+    let cw = REM_W;
+    let ch = REM_H;
+    let px = REM_PAD as f32;
+    let py = REM_PAD as f32;
+    let pw = (cw - REM_PAD * 2) as f32;
+    let ph = (ch - REM_PAD * 2) as f32;
+
+    // Fresh obsidian Liquid-Glass card (on-demand 356x128 DIB freed immediately on close -> 0 MB idle!)
+    let s = render_scale();
+    dst.fill(0);
+    draw_liquid_glass_panel(
+        dst,
+        scale_px(cw),
+        scale_px(ch),
+        px * s,
+        py * s,
+        pw * s,
+        ph * s,
+        18.0 * s,
+        0.94,
+        s,
+    );
+
+    // Subtle accent top glow strip
+    fill_rrect(dst, cw, ch, 48.0, py, pw - 76.0, 1.5, 0.75, [96, 194, 255, 160]);
+
+    // Glowing Bell Badge on left
+    fill_rrect(dst, cw, ch, 24.0, 24.0, 34.0, 34.0, 11.0, [10, 132, 255, 86]);
+    fill_rrect(dst, cw, ch, 30.0, 24.0, 22.0, 1.0, 0.5, [156, 224, 255, 160]);
+    draw_bell_icon(dst, cw, ch, 41.0, 41.0, [238, 248, 255, 255]);
+
+    // Header: "Reminder · 2:30 PM"
+    let hdr = match item.time_hm {
+        Some(hm) => format!("Reminder · {}", format_hm(hm, use_24h)),
+        None => "Reminder".to_string(),
+    };
+    text.draw(
+        dst,
+        cw,
+        ch,
+        text.font_small_10,
+        &hdr,
+        68,
+        24,
+        [142, 208, 255, 245],
+    );
+
+    // Reminder Title Body
+    text.draw_clipped(
+        dst,
+        cw,
+        ch,
+        text.font_bold_13,
+        &item.text,
+        68,
+        40,
+        234,
+        [248, 250, 255, 255],
+    );
+
+    // Top-right close `×`
+    let rc = rem_close_rect();
+    let close_hov = hover == ReminderPopupHit::Dismiss;
+    if close_hov {
+        fill_rrect(dst, cw, ch, rc[0], rc[1], rc[2], rc[3], 7.0, [255, 255, 255, 28]);
+    }
+    let ccx = rc[0] + rc[2] * 0.5;
+    let ccy = rc[1] + rc[3] * 0.5;
+    let xcol = if close_hov {
+        [255, 255, 255, 245]
+    } else {
+        [192, 202, 222, 185]
+    };
+    draw_segment(dst, cw, ch, ccx - 3.5, ccy - 3.5, ccx + 3.5, ccy + 3.5, 0.85, xcol);
+    draw_segment(dst, cw, ch, ccx + 3.5, ccy - 3.5, ccx - 3.5, ccy + 3.5, 0.85, xcol);
+
+    // Divider
+    fill_rrect(dst, cw, ch, 24.0, 73.0, 308.0, 1.0, 0.5, [255, 255, 255, 22]);
+
+    // Action 1: Done (Green)
+    let r_done = rem_done_rect();
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        r_done[0],
+        r_done[1],
+        r_done[2],
+        r_done[3],
+        8.0,
+        if hover == ReminderPopupHit::Done {
+            [56, 218, 118, 238]
+        } else {
+            [42, 192, 98, 200]
+        },
+    );
+    let dkx = r_done[0] + 19.0;
+    let dky = r_done[1] + 12.0;
+    draw_segment(dst, cw, ch, dkx - 3.2, dky + 0.2, dkx - 0.8, dky + 2.8, 0.95, [255, 255, 255, 255]);
+    draw_segment(dst, cw, ch, dkx - 0.8, dky + 2.8, dkx + 3.6, dky - 2.8, 0.95, [255, 255, 255, 255]);
+    text.draw(
+        dst,
+        cw,
+        ch,
+        text.font_reg_11,
+        "Done",
+        r_done[0] as i32 + 32,
+        r_done[1] as i32 + 4,
+        [255, 255, 255, 255],
+    );
+
+    // Action 2: Snooze +Xm (Blue)
+    let r_snz = rem_snooze_rect();
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        r_snz[0],
+        r_snz[1],
+        r_snz[2],
+        r_snz[3],
+        8.0,
+        if hover == ReminderPopupHit::Snooze {
+            [32, 152, 255, 240]
+        } else {
+            [10, 132, 255, 195]
+        },
+    );
+    let snz_lbl = format!("Snooze +{snooze_mins}m");
+    text.draw_centered(
+        dst,
+        cw,
+        ch,
+        text.font_reg_11,
+        &snz_lbl,
+        r_snz[0] + r_snz[2] * 0.5,
+        r_snz[1] as i32 + 4,
+        [255, 255, 255, 255],
+    );
+
+    // Action 3: Dismiss (Subtle Glass)
+    let r_dis = rem_dismiss_rect();
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        r_dis[0],
+        r_dis[1],
+        r_dis[2],
+        r_dis[3],
+        8.0,
+        if hover == ReminderPopupHit::Dismiss {
+            [255, 255, 255, 38]
+        } else {
+            [255, 255, 255, 18]
+        },
+    );
+    text.draw_centered(
+        dst,
+        cw,
+        ch,
+        text.font_reg_11,
+        "Dismiss",
+        r_dis[0] + r_dis[2] * 0.5,
+        r_dis[1] as i32 + 4,
+        [226, 232, 245, 235],
+    );
 }

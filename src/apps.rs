@@ -1821,6 +1821,10 @@ pub struct DockSettings {
     pub clock_show_year: bool,
     pub clock_date_fmt: u8, // 0=Dec 14, 1=14 Dec, 2=14/12, 3=12/14, 4=ISO (YYYY-MM-DD / MM-DD)
     pub focus_auto_dnd: bool, // Automatically enable Windows DND while Focus timer runs
+    pub reminder_popups: bool, // Show custom Liquid-Glass alarm popup when a timed reminder is due
+    pub reminder_chime: bool,  // Play gentle system chime when a timed reminder fires
+    pub reminder_pos: u8,      // 0=Top Center (Island), 1=Bottom Right, 2=Above Dock
+    pub reminder_snooze_mins: u8, // 5, 10, or 15 minutes
 }
 
 impl Default for DockSettings {
@@ -1836,6 +1840,10 @@ impl Default for DockSettings {
             clock_show_year: false,
             clock_date_fmt: 0,
             focus_auto_dnd: true,
+            reminder_popups: true,
+            reminder_chime: true,
+            reminder_pos: 0,
+            reminder_snooze_mins: 5,
         }
     }
 }
@@ -1878,6 +1886,22 @@ pub fn load_dock_settings() -> DockSettings {
                     }
                 } else if let Some(val) = line.strip_prefix("focus_auto_dnd=") {
                     s.focus_auto_dnd = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("reminder_popups=") {
+                    s.reminder_popups = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("reminder_chime=") {
+                    s.reminder_chime = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("reminder_pos=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if n <= 2 {
+                            s.reminder_pos = n;
+                        }
+                    }
+                } else if let Some(val) = line.strip_prefix("reminder_snooze_mins=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if matches!(n, 5 | 10 | 15) {
+                            s.reminder_snooze_mins = n;
+                        }
+                    }
                 }
             }
         }
@@ -1894,7 +1918,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -1905,6 +1929,10 @@ pub fn save_dock_settings(s: &DockSettings) {
                 b(s.clock_show_year),
                 s.clock_date_fmt.min(4),
                 b(s.focus_auto_dnd),
+                b(s.reminder_popups),
+                b(s.reminder_chime),
+                s.reminder_pos.min(2),
+                s.reminder_snooze_mins,
             ),
         );
     }

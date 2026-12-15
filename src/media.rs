@@ -4,9 +4,11 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
@@ -14,6 +16,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaSnapshot {
@@ -196,6 +199,65 @@ unsafe fn get_current_smtc_session(cb: &CombaseMediaProcs) -> Option<*mut c_void
     Some(session)
 }
 
+unsafe fn read_media_snapshot_inner(cb: &CombaseMediaProcs) -> MediaSnapshot {
+    let mut snap = MediaSnapshot::default();
+    if let Some(session) = get_current_smtc_session(cb) {
+        let svtbl = *(session as *const *const usize);
+
+        // 1. PlaybackInfo -> Playing vs Paused (slot 9)
+        let get_pb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*svtbl.add(9));
+        let mut pb: *mut c_void = null_mut();
+        if get_pb(session, &mut pb) >= 0 && !pb.is_null() {
+            let pvtbl = *(pb as *const *const usize);
+            let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(*pvtbl.add(7));
+            let mut status = 0i32;
+            if get_status(pb, &mut status) >= 0 {
+                // GlobalSystemMediaTransportControlsSessionPlaybackStatus: 4 = Playing
+                snap.playing = status == 4;
+            }
+            com_release(pb);
+        }
+
+        // 2. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
+        let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*svtbl.add(7));
+        let mut op: *mut c_void = null_mut();
+        if get_props_async(session, &mut op) >= 0 && !op.is_null() {
+            if winrt_wait_async(op, 220) {
+                let ovtbl = *(op as *const *const usize);
+                let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*ovtbl.add(8));
+                let mut props: *mut c_void = null_mut();
+                if get_res(op, &mut props) >= 0 && !props.is_null() {
+                    let prvtbl = *(props as *const *const usize);
+                    let get_title: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*prvtbl.add(6));
+                    let get_artist: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*prvtbl.add(9));
+                    let mut hs_t: *mut c_void = null_mut();
+                    let mut hs_a: *mut c_void = null_mut();
+                    if get_title(props, &mut hs_t) >= 0 {
+                        snap.title = hstr_to_string(cb, hs_t);
+                    }
+                    if get_artist(props, &mut hs_a) >= 0 {
+                        snap.artist = hstr_to_string(cb, hs_a);
+                    }
+                    com_release(props);
+                }
+            }
+            com_release(op);
+        }
+
+        if !snap.title.is_empty() || !snap.artist.is_empty() {
+            snap.has_session = true;
+        }
+        com_release(session);
+    }
+    snap
+}
+
 /// Reads the live active Windows media session (Spotify, Chrome, Edge, YouTube, VLC, etc.).
 pub fn read_media_snapshot() -> MediaSnapshot {
     let Some(cb) = combase_media_procs() else {
@@ -209,67 +271,77 @@ pub fn read_media_snapshot() -> MediaSnapshot {
             co_owned = hr_co >= 0;
         }
 
-        let mut snap = MediaSnapshot::default();
-        if let Some(session) = get_current_smtc_session(cb) {
-            let svtbl = *(session as *const *const usize);
-
-            // 1. PlaybackInfo -> Playing vs Paused (slot 9)
-            let get_pb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*svtbl.add(9));
-            let mut pb: *mut c_void = null_mut();
-            if get_pb(session, &mut pb) >= 0 && !pb.is_null() {
-                let pvtbl = *(pb as *const *const usize);
-                let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
-                    std::mem::transmute(*pvtbl.add(7));
-                let mut status = 0i32;
-                if get_status(pb, &mut status) >= 0 {
-                    // GlobalSystemMediaTransportControlsSessionPlaybackStatus: 4 = Playing
-                    snap.playing = status == 4;
-                }
-                com_release(pb);
-            }
-
-            // 2. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
-            let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*svtbl.add(7));
-            let mut op: *mut c_void = null_mut();
-            if get_props_async(session, &mut op) >= 0 && !op.is_null() {
-                if winrt_wait_async(op, 220) {
-                    let ovtbl = *(op as *const *const usize);
-                    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                        std::mem::transmute(*ovtbl.add(8));
-                    let mut props: *mut c_void = null_mut();
-                    if get_res(op, &mut props) >= 0 && !props.is_null() {
-                        let prvtbl = *(props as *const *const usize);
-                        let get_title: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                            std::mem::transmute(*prvtbl.add(6));
-                        let get_artist: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                            std::mem::transmute(*prvtbl.add(9));
-                        let mut hs_t: *mut c_void = null_mut();
-                        let mut hs_a: *mut c_void = null_mut();
-                        if get_title(props, &mut hs_t) >= 0 {
-                            snap.title = hstr_to_string(cb, hs_t);
-                        }
-                        if get_artist(props, &mut hs_a) >= 0 {
-                            snap.artist = hstr_to_string(cb, hs_a);
-                        }
-                        com_release(props);
-                    }
-                }
-                com_release(op);
-            }
-
-            if !snap.title.is_empty() || !snap.artist.is_empty() {
-                snap.has_session = true;
-            }
-            com_release(session);
-        }
+        let snap = read_media_snapshot_inner(cb);
 
         if co_owned {
             CoUninitialize();
         }
         snap
     }
+}
+
+static WATCHER_RUN: AtomicBool = AtomicBool::new(false);
+static WATCHER_ENABLED: AtomicBool = AtomicBool::new(true);
+static WATCHED_MEDIA: OnceLock<Mutex<Option<MediaSnapshot>>> = OnceLock::new();
+
+fn watched_slot() -> &'static Mutex<Option<MediaSnapshot>> {
+    WATCHED_MEDIA.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_media_watcher_enabled(enabled: bool) {
+    WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn take_watched_media() -> Option<MediaSnapshot> {
+    watched_slot().lock().ok().and_then(|mut g| g.take())
+}
+
+pub fn stop_media_watcher() {
+    WATCHER_RUN.store(false, Ordering::Relaxed);
+}
+
+/// Starts a single ultra-lightweight SMTC watcher thread (COM initialized once, zero thread churn,
+/// only notifies the UI thread when track or play/pause state actually changes!).
+pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
+    if WATCHER_RUN.swap(true, Ordering::SeqCst) {
+        WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
+        return;
+    }
+    WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
+    let hwnd_raw = notify_hwnd as isize;
+    let _ = std::thread::Builder::new()
+        .name("lucent-media-watch".into())
+        .spawn(move || unsafe {
+            let hr_co = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+            let co_owned = hr_co >= 0;
+            let mut last = MediaSnapshot::default();
+
+            while WATCHER_RUN.load(Ordering::Relaxed) {
+                if WATCHER_ENABLED.load(Ordering::Relaxed) {
+                    if let Some(cb) = combase_media_procs() {
+                        let snap = read_media_snapshot_inner(cb);
+                        if snap != last {
+                            last = snap.clone();
+                            if let Ok(mut g) = watched_slot().lock() {
+                                *g = Some(snap);
+                            }
+                            PostMessageW(hwnd_raw as HWND, msg, 0, 0);
+                        }
+                    }
+                }
+                // Gentle 1.2s cadence sliced into 150ms sleeps for instant clean shutdown
+                for _ in 0..8 {
+                    if !WATCHER_RUN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+
+            if co_owned {
+                CoUninitialize();
+            }
+        });
 }
 
 unsafe fn send_media_vk(vk: u16) {

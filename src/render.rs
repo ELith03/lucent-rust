@@ -929,6 +929,8 @@ thread_local! {
     static POPUP_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
     /// Tiny on-demand OSD pill glass cache (< 55 KB while visible; freed immediately when OSD hides -> 0 B idle!).
     static OSD_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
+    /// On-demand Floating Media Pill glass cache (0 B when nothing is playing; freed immediately on hide!).
+    static MEDIA_GLASS_CACHE: RefCell<Option<GlassPanelCache>> = const { RefCell::new(None) };
 }
 
 /// Releases the shared cached popup glass background when all popups are closed to keep idle RAM ~3 MB.
@@ -941,6 +943,13 @@ pub fn clear_popup_glass_cache() {
 /// Releases the cached OSD pill glass backdrop as soon as the OSD hides (0 bytes idle RAM).
 pub fn clear_osd_glass_cache() {
     OSD_GLASS_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+/// Releases the cached Floating Media Pill glass backdrop when hidden (0 bytes idle RAM).
+pub fn clear_media_glass_cache() {
+    MEDIA_GLASS_CACHE.with(|c| {
         *c.borrow_mut() = None;
     });
 }
@@ -8569,4 +8578,315 @@ pub unsafe fn render_reminder_popup(
         r_dis[1] as i32 + 4,
         [226, 232, 245, 235],
     );
+}
+
+// ============================================================================
+// Isle-Style Dynamic-Island Floating Top Media Pill (Compact <-> Expanded Morph)
+// ============================================================================
+
+pub const MEDIA_W: i32 = 324;
+pub const MEDIA_H: i32 = 104;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MediaPillHit {
+    None,
+    Body,
+    Prev,
+    PlayPause,
+    Next,
+    Dismiss,
+}
+
+fn media_dismiss_rect() -> [f32; 4] {
+    [282.0, 16.0, 22.0, 22.0]
+}
+fn media_prev_rect() -> [f32; 4] {
+    [76.0, 60.0, 44.0, 24.0]
+}
+fn media_play_rect() -> [f32; 4] {
+    [128.0, 60.0, 68.0, 24.0]
+}
+fn media_next_rect() -> [f32; 4] {
+    [204.0, 60.0, 44.0, 24.0]
+}
+
+/// Returns the active logical bounding rect `[x, y, w, h]` of the Dynamic-Island pill at morph `t` (0..=1).
+/// Used for `WM_NCHITTEST` pass-through so transparent corners NEVER block clicks on browser tabs!
+pub fn media_pill_active_rect(expand_t: f32) -> [f32; 4] {
+    let t = expand_t.clamp(0.0, 1.0);
+    let w = 216.0 + (304.0 - 216.0) * t;
+    let h = 36.0 + (84.0 - 36.0) * t;
+    let x = (MEDIA_W as f32 - w) * 0.5;
+    [x, 8.0, w, h]
+}
+
+pub fn media_pill_hit_test(x: i32, y: i32, expand_t: f32) -> MediaPillHit {
+    let active = media_pill_active_rect(expand_t);
+    if !cal_hit_rect(x, y, active) {
+        return MediaPillHit::None;
+    }
+    if expand_t >= 0.45 {
+        if cal_hit_rect(x, y, media_dismiss_rect()) {
+            return MediaPillHit::Dismiss;
+        }
+        if cal_hit_rect(x, y, media_prev_rect()) {
+            return MediaPillHit::Prev;
+        }
+        if cal_hit_rect(x, y, media_play_rect()) {
+            return MediaPillHit::PlayPause;
+        }
+        if cal_hit_rect(x, y, media_next_rect()) {
+            return MediaPillHit::Next;
+        }
+    }
+    MediaPillHit::Body
+}
+
+fn draw_live_eq_bars(
+    dst: &mut [u8],
+    cw: i32,
+    ch: i32,
+    cx: f32,
+    bottom_y: f32,
+    playing: bool,
+    phase: f32,
+    col: [u8; 4],
+) {
+    let heights = if playing {
+        [
+            4.5 + 4.8 * (0.5 + 0.5 * (phase).sin()),
+            5.5 + 5.5 * (0.5 + 0.5 * (phase * 1.35 + 1.4).sin()),
+            4.0 + 4.5 * (0.5 + 0.5 * (phase * 1.15 + 2.7).sin()),
+        ]
+    } else {
+        [4.5, 7.0, 4.5]
+    };
+    for (i, h) in heights.iter().enumerate() {
+        let bx = cx - 6.0 + (i as f32) * 4.5;
+        fill_rrect(dst, cw, ch, bx, bottom_y - *h, 2.5, *h, 1.25, col);
+    }
+}
+
+pub unsafe fn render_media_pill(
+    dst: &mut [u8],
+    media: &MediaSnapshot,
+    expand_t: f32,
+    eq_phase: f32,
+    hover: MediaPillHit,
+    text: &TextPainter,
+) {
+    let cw = MEDIA_W;
+    let ch = MEDIA_H;
+    let t = expand_t.clamp(0.0, 1.0);
+    let r_box = media_pill_active_rect(t);
+    let rad = 18.0 + 2.0 * t;
+
+    // Settled at compact (0.0) or expanded (1.0) -> ultra-fast cached memcpy (<0.08ms)!
+    // Mid-morph -> smooth live SDF liquid glass!
+    if t <= 0.005 || t >= 0.995 {
+        blit_cached_liquid_glass_panel(
+            &MEDIA_GLASS_CACHE,
+            dst,
+            cw,
+            ch,
+            r_box[0],
+            r_box[1],
+            r_box[2],
+            r_box[3],
+            rad,
+            0.94,
+        );
+    } else {
+        let s = render_scale();
+        dst.fill(0);
+        draw_liquid_glass_panel(
+            dst,
+            scale_px(cw),
+            scale_px(ch),
+            r_box[0] * s,
+            r_box[1] * s,
+            r_box[2] * s,
+            r_box[3] * s,
+            rad * s,
+            0.94,
+            s,
+        );
+    }
+
+    let title = if media.title.is_empty() {
+        "Now Playing"
+    } else {
+        &media.title
+    };
+
+    if t < 0.48 {
+        // Compact Dynamic-Island Pill
+        let eq_col = if media.playing {
+            [88, 198, 255, 255]
+        } else {
+            [180, 192, 214, 210]
+        };
+        draw_live_eq_bars(dst, cw, ch, r_box[0] + 19.0, r_box[1] + 24.0, media.playing, eq_phase, eq_col);
+
+        let max_tw = (r_box[2] - 58.0).max(40.0) as i32;
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_reg_11,
+            title,
+            r_box[0] as i32 + 34,
+            r_box[1] as i32 + 10,
+            max_tw,
+            [246, 249, 255, 250],
+        );
+
+        let dot_col = if media.playing {
+            [52, 224, 128, 245]
+        } else {
+            [180, 192, 212, 165]
+        };
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            r_box[0] + r_box[2] - 16.0,
+            r_box[1] + 15.5,
+            5.0,
+            5.0,
+            2.5,
+            dot_col,
+        );
+    } else {
+        // Expanded Isle-Style Now Playing Card with Interactive Controls
+        // Glowing album equalizer badge on left
+        fill_rrect(dst, cw, ch, 22.0, 18.0, 30.0, 30.0, 9.0, [10, 132, 255, 86]);
+        fill_rrect(dst, cw, ch, 27.0, 18.0, 20.0, 1.0, 0.5, [156, 224, 255, 160]);
+        draw_live_eq_bars(
+            dst,
+            cw,
+            ch,
+            37.0,
+            39.0,
+            media.playing,
+            eq_phase,
+            [236, 248, 255, 255],
+        );
+
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_semi_12,
+            title,
+            60,
+            18,
+            216,
+            [248, 250, 255, 255],
+        );
+        let sub = if media.artist.is_empty() {
+            if media.playing {
+                "Playing"
+            } else {
+                "Paused"
+            }
+        } else {
+            &media.artist
+        };
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            sub,
+            60,
+            35,
+            216,
+            [176, 192, 218, 220],
+        );
+
+        // Top-right `×` Dismiss button
+        let rd = media_dismiss_rect();
+        let d_hov = hover == MediaPillHit::Dismiss;
+        if d_hov {
+            fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 7.0, [255, 255, 255, 28]);
+        }
+        let dcx = rd[0] + rd[2] * 0.5;
+        let dcy = rd[1] + rd[3] * 0.5;
+        let xcol = if d_hov { [255, 255, 255, 245] } else { [186, 198, 218, 175] };
+        draw_segment(dst, cw, ch, dcx - 3.2, dcy - 3.2, dcx + 3.2, dcy + 3.2, 0.85, xcol);
+        draw_segment(dst, cw, ch, dcx + 3.2, dcy - 3.2, dcx - 3.2, dcy + 3.2, 0.85, xcol);
+
+        // Hairline divider
+        fill_rrect(dst, cw, ch, 22.0, 54.0, 280.0, 1.0, 0.5, [255, 255, 255, 20]);
+
+        // Prev (`⏮`)
+        let rprev = media_prev_rect();
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            rprev[0],
+            rprev[1],
+            rprev[2],
+            rprev[3],
+            8.0,
+            if hover == MediaPillHit::Prev { [255, 255, 255, 36] } else { [255, 255, 255, 14] },
+        );
+        let px_c = rprev[0] + rprev[2] * 0.5;
+        let py_c = rprev[1] + rprev[3] * 0.5;
+        let ic = [238, 244, 255, 245];
+        fill_rrect(dst, cw, ch, px_c - 5.2, py_c - 4.0, 1.6, 8.0, 0.8, ic);
+        draw_segment(dst, cw, ch, px_c - 2.6, py_c, px_c + 4.2, py_c - 4.0, 1.0, ic);
+        draw_segment(dst, cw, ch, px_c - 2.6, py_c, px_c + 4.2, py_c + 4.0, 1.0, ic);
+        draw_segment(dst, cw, ch, px_c + 4.2, py_c - 4.0, px_c + 4.2, py_c + 4.0, 1.0, ic);
+
+        // Play / Pause (`⏯`)
+        let rplay = media_play_rect();
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            rplay[0],
+            rplay[1],
+            rplay[2],
+            rplay[3],
+            9.0,
+            if hover == MediaPillHit::PlayPause {
+                [34, 154, 255, 245]
+            } else {
+                [10, 132, 255, 205]
+            },
+        );
+        let plx = rplay[0] + rplay[2] * 0.5;
+        let ply = rplay[1] + rplay[3] * 0.5;
+        if media.playing {
+            fill_rrect(dst, cw, ch, plx - 4.0, ply - 4.5, 2.6, 9.0, 1.1, [255, 255, 255, 255]);
+            fill_rrect(dst, cw, ch, plx + 1.4, ply - 4.5, 2.6, 9.0, 1.1, [255, 255, 255, 255]);
+        } else {
+            draw_segment(dst, cw, ch, plx - 3.2, ply - 4.4, plx + 4.4, ply, 1.1, [255, 255, 255, 255]);
+            draw_segment(dst, cw, ch, plx + 4.4, ply, plx - 3.2, ply + 4.4, 1.1, [255, 255, 255, 255]);
+            draw_segment(dst, cw, ch, plx - 3.2, ply - 4.4, plx - 3.2, ply + 4.4, 1.1, [255, 255, 255, 255]);
+        }
+
+        // Next (`⏭`)
+        let rnext = media_next_rect();
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            rnext[0],
+            rnext[1],
+            rnext[2],
+            rnext[3],
+            8.0,
+            if hover == MediaPillHit::Next { [255, 255, 255, 36] } else { [255, 255, 255, 14] },
+        );
+        let nx_c = rnext[0] + rnext[2] * 0.5;
+        let ny_c = rnext[1] + rnext[3] * 0.5;
+        fill_rrect(dst, cw, ch, nx_c + 3.6, ny_c - 4.0, 1.6, 8.0, 0.8, ic);
+        draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c - 4.0, 1.0, ic);
+        draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
+        draw_segment(dst, cw, ch, nx_c - 4.2, ny_c - 4.0, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
+    }
 }

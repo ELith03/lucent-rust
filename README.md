@@ -2,7 +2,7 @@
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 
-Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~875 KB** portable `.exe`.
+Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM**, **0% idle CPU**, and ships as a single **~900 KB** portable `.exe`.
 
 [![Build Windows Release](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml/badge.svg)](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
@@ -17,7 +17,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)
 
-**Windows 11 (64-bit) · Single portable binary (~875 KB) · ~4 MB RAM · Zero installer required**
+**Windows 11 (64-bit) · Single portable binary (~900 KB) · ~4 MB RAM · Zero installer required**
 
 [All releases & SHA-256 checksums](https://github.com/ELith03/lucent-rust/releases)
 
@@ -35,7 +35,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | --- | --- |
 | Private Working Set RAM | **~3.7 – 4.7 MB** *(auto-frees popup surfaces & blur cache on close)* |
 | Idle CPU usage | **0.0%** (event-driven WinEvent hooks + cached glass surfaces) |
-| Binary size | **~875 KB** standalone `.exe` |
+| Binary size | **~900 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |
 | Crate dependencies | **1** (`windows-sys`) |
 
@@ -56,7 +56,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 </p>
 
 <p align="center">
-  <img src="docs/previews/ai-monitor-usage-osd.png" alt="Lucent Rust v2.2.0 Dynamic AI Limit Monitor (ChatGPT/Codex, Antigravity, Claude, Grok), Provider Setup, Screen Time Today tracker, and Floating Num Lock OSD Pill" width="880">
+  <img src="docs/previews/ai-monitor-usage-osd.png" alt="Lucent Rust v2.3.0 Dynamic-Island Floating Top Media Pill, Dynamic AI Limit Monitor (ChatGPT/Codex, Antigravity, Claude, Grok), Provider Setup, Screen Time Today tracker, and Floating Num Lock OSD Pill" width="880">
 </p>
 
 ## What it does
@@ -65,8 +65,8 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | --- | --- |
 | **Liquid-Glass Floating Dock & Spring Physics** | Soft dark acrylic pill with 135° prismatic specular rim, true damped harmonic **spring physics** for icon magnification, dock auto-hide glide, and GPU-composited popup slide/fade transitions, native Per-Monitor HiDPI scaling (100%–200%+ displays) + right-click **Dock Size** (`85%`–`130%`), strict 1-pixel bottom-edge auto-hide, and zero-work idle sleep while hidden |
 | **Floating OSD Alert Pills** | Dynamic-Island-style frosted pill springs smoothly above the dock for ~1.4s on hardware **Volume / Mute**, **Brightness**, **Caps Lock**, **Num Lock**, **Charger plug/unplug**, **Do Not Disturb**, **Energy Saver**, and **Night Light** changes — with atomic rapid-press coalescing and an on-demand glass cache freed immediately on hide (`0 B` idle) |
-| **Now Playing Media Controls** | Native WinRT SMTC (`GlobalSystemMediaTransportControlsSessionManager`) Now Playing card inside Quick Control Center with live track title, artist, animated equalizer badge, and **Prev / Play-Pause / Next** controls (works with Spotify, Chrome, Edge, YouTube, VLC, etc.) |
-| **Dynamic AI Limit Monitor** | Pure-Rust, on-demand (`0%` idle network & RAM) quota monitor for **ChatGPT / Codex** (`~/.codex/auth.json` + OAuth auto-refresh), **Antigravity** (`agy usage --json`), **Claude** (`~/.claude/.credentials.json`), and **Grok / xAI API** (Management Key + Team ID). Starts clean with an interactive **Provider Setup** picker (`Detected` badges + 1-click Login/Configure) and dynamically renders whatever active rate-limit windows each provider returns (5h session, weekly, per-model Sonnet/Opus/Gemini pools, or prepaid credits) with color-coded bars and live reset countdowns |
+| **Dynamic-Island Floating Media Pill & Now Playing** | Isle-style frosted **Floating Media Pill** at top-center whenever Spotify, YouTube, Chrome, Edge, or VLC is playing — shows a compact pill with live animated equalizer & track title that **springs open on hover/click** to reveal Artist + **`⏮` `⏯` `⏭`** controls and `×` dismiss, passes clicks through transparent margins, auto-hides in fullscreen or after pausing (`0 B` idle), and toggles in Dock Menu via **Floating Media Pill (Top)**. Also integrates directly inside the Quick Control Center |
+| **Dynamic AI Limit Monitor** | Pure-Rust, on-demand (`0%` idle network & RAM) quota monitor for **ChatGPT / Codex** (`~/.codex/auth.json` + OAuth refresh-token persistence), **Antigravity** (`agy usage --json`), **Claude** (`~/.claude/.credentials.json`), and **Grok / xAI API** (Management Key + Team ID). Starts clean with an interactive **Provider Setup** picker (`Detected` badges + 1-click **`Install`** / **`Login`**), dynamically renders active rate-limit windows as unified **`% left`** fuel-gauge bars with live reset countdowns, and lets you **shrink/pause** individual provider cards so collapsed providers skip fetching completely |
 | **Screen Time Today** | AFK-aware (pauses after 60s idle via `GetLastInputInfo`) active desktop time tracker showing your Top 6 apps today with extracted icons, color-coded bars, exact duration, and `%` share |
 | **Multi-Profile Chrome / Edge / Brave** | Detects per-profile `AppUserModelID` and live window `HICON` so separate signed-in browser profiles appear as distinct icons with their real profile picture badges |
 | **Native UWP & Store App Support** | Resolves `shell:AppsFolder\<AUMID>` for Windows 11 apps (Settings, Calculator, Photos, Store, etc.) for crisp 48×48 icons, pinning, and relaunching |
@@ -145,7 +145,7 @@ The standalone executable is written to `target\release\lucent-rust.exe` (optimi
 | [`src/sysinfo.rs`](src/sysinfo.rs) | CPU/RAM/Battery telemetry, WASAPI master volume, `\\.\LCD` brightness, Energy Saver, Night Light, Windows 11 Do Not Disturb (WNF), WinRT radios, WLAN API, Bluetooth KS audio IOCTLs, and PnP Bluetooth battery % |
 | [`src/spring.rs`](src/spring.rs) | Clean-room damped harmonic spring physics solver for icon magnification, dock slide, GPU popup fade/glide, and OSD pills |
 | [`src/osd.rs`](src/osd.rs) | Dynamic-Island-style floating OSD alert state machine (Volume, Brightness, Charging, Caps Lock, Num Lock, DND, Energy Saver, Night Light) |
-| [`src/media.rs`](src/media.rs) | On-demand pure-Rust WinRT SMTC Now Playing reader and Prev / Play-Pause / Next transport controls |
+| [`src/media.rs`](src/media.rs) | Pure-Rust WinRT SMTC Now Playing engine, zero-churn background media watcher, and Prev / Play-Pause / Next transport controls |
 | [`src/aimonitor.rs`](src/aimonitor.rs) | Pure-Rust on-demand AI Limit Monitor (WinHTTP + minimal JSON parser) dynamically tracking ChatGPT/Codex, Antigravity, Claude, and Grok/xAI quotas |
 | [`src/screentime.rs`](src/screentime.rs) | AFK-aware active desktop app Screen Time tracker with automatic daily rollover |
 | [`src/calendar.rs`](src/calendar.rs) | Pure-Rust civil calendar math, relative day countdowns, unlimited timed & checkable reminders with snooze/alarm scheduling, and custom-time Focus timer |

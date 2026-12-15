@@ -7,13 +7,14 @@
 //!   3. Claude           (`%USERPROFILE%\.claude\.credentials.json` -> `api.anthropic.com/api/oauth/usage`)
 //!   4. Grok (xAI API)   (xAI Management Key + Team ID -> `management-api.x.ai/v1/billing/teams/{id}/prepaid/balance`)
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -228,7 +229,21 @@ fn claude_creds_path() -> Option<PathBuf> {
     user_profile_dir().map(|h| h.join(".claude").join(".credentials.json"))
 }
 
-fn find_exe_on_path(candidates: &[&str]) -> Option<PathBuf> {
+const CLI_CACHE_TTL: Duration = Duration::from_secs(8);
+
+fn cli_cache() -> &'static Mutex<HashMap<&'static str, (Option<PathBuf>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, (Option<PathBuf>, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_cli_cache() {
+    if let Ok(mut g) = cli_cache().lock() {
+        g.clear();
+    }
+}
+
+fn find_exe_on_path_uncached(candidates: &[&str]) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in candidates {
@@ -279,6 +294,26 @@ fn find_exe_on_path(candidates: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn find_exe_on_path(candidates: &[&'static str]) -> Option<PathBuf> {
+    let key = candidates.first().copied().unwrap_or("");
+    if let Ok(g) = cli_cache().lock() {
+        if let Some((path, at)) = g.get(key) {
+            if at.elapsed() < CLI_CACHE_TTL {
+                return path.clone();
+            }
+        }
+    }
+    let found = find_exe_on_path_uncached(candidates);
+    if let Ok(mut g) = cli_cache().lock() {
+        g.insert(key, (found.clone(), Instant::now()));
+    }
+    found
+}
+
+fn ps_single_quote_escape(p: &std::path::Path) -> String {
+    p.display().to_string().replace('\'', "''")
 }
 
 /// Returns true if the provider's official CLI binary is installed on this PC.
@@ -335,6 +370,7 @@ pub fn detect_auth(provider: AiProvider, cfg: &AiMonitorConfig) -> AuthStatus {
 
 /// Launches the official 1-click CLI installer + login flow in PowerShell (or direct login if installed).
 pub fn launch_provider_login(provider: AiProvider) {
+    invalidate_cli_cache();
     match provider {
         AiProvider::Codex => {
             if let Some(bin) = find_exe_on_path(&["codex.exe", "codex.cmd", "codex.bat"]) {
@@ -342,7 +378,7 @@ pub fn launch_provider_login(provider: AiProvider) {
                     "Write-Host 'Signing in to ChatGPT / Codex...' -ForegroundColor Cyan; \
                      & '{}' login; \
                      Write-Host ''; Write-Host 'Done! Click Refresh in Lucent Rust AI Monitor.' -ForegroundColor Green",
-                    bin.display()
+                    ps_single_quote_escape(&bin)
                 );
                 let _ = Command::new("powershell.exe")
                     .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
@@ -368,7 +404,7 @@ pub fn launch_provider_login(provider: AiProvider) {
             if let Some(agy) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) {
                 let cmd = format!(
                     "Write-Host 'Sign in to Antigravity CLI, then click Refresh in Lucent Rust.' -ForegroundColor Cyan; & '{}'",
-                    agy.display()
+                    ps_single_quote_escape(&agy)
                 );
                 let _ = Command::new("powershell.exe")
                     .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
@@ -390,7 +426,7 @@ pub fn launch_provider_login(provider: AiProvider) {
         }
         AiProvider::Claude => {
             if let Some(bin) = find_exe_on_path(&["claude.exe", "claude.cmd", "claude.bat"]) {
-                let cmd = format!("& '{}'", bin.display());
+                let cmd = format!("& '{}'", ps_single_quote_escape(&bin));
                 let _ = Command::new("powershell.exe")
                     .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
                     .spawn();
@@ -679,7 +715,25 @@ fn refresh_codex_token(refresh_token: &str) -> Option<(String, Option<String>)> 
     Some((new_access, new_refresh))
 }
 
-/// Safely updates `access_token` and rotated `refresh_token` in `~/.codex/auth.json` without losing any other fields.
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Safely and atomically updates `access_token` and rotated `refresh_token` in `~/.codex/auth.json`.
 fn persist_refreshed_codex_auth(
     path: &std::path::Path,
     raw_json: &str,
@@ -691,15 +745,30 @@ fn persist_refreshed_codex_auth(
     if old_access.is_empty() || new_access.is_empty() {
         return;
     }
-    let mut updated = raw_json.replacen(old_access, new_access, 1);
+    let old_acc_q = json_escape_str(old_access);
+    let new_acc_q = json_escape_str(new_access);
+    let mut updated = raw_json.replacen(&old_acc_q, &new_acc_q, 1);
     if let Some(nr) = new_refresh {
         if !old_refresh.is_empty() && !nr.is_empty() {
-            updated = updated.replacen(old_refresh, nr, 1);
+            let old_ref_q = json_escape_str(old_refresh);
+            let new_ref_q = json_escape_str(nr);
+            updated = updated.replacen(&old_ref_q, &new_ref_q, 1);
         }
     }
-    // Verify the result still parses as valid JSON before writing!
-    if parse_json(&updated).is_some() {
-        let _ = std::fs::write(path, updated);
+    if updated == raw_json {
+        return;
+    }
+    // Verify the full updated document parses as valid JSON with no trailing garbage before writing!
+    if parse_json_strict(&updated).is_some() {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &updated).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, &updated);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(path, &updated);
+        }
     }
 }
 
@@ -1085,7 +1154,8 @@ fn fetch_grok(cfg: &AiMonitorConfig) -> ProviderQuota {
         return out;
     }
 
-    let path = format!("/v1/billing/teams/{team_id}/prepaid/balance");
+    let encoded_team = url_encode(&team_id);
+    let path = format!("/v1/billing/teams/{encoded_team}/prepaid/balance");
     let headers = format!(
         "Authorization: Bearer {mgmt_key}\r\nAccept: application/json\r\n"
     );
@@ -1235,6 +1305,14 @@ fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let hh: i64 = s.get(11..13)?.parse().ok()?;
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
+        return None;
+    }
 
     // Howard Hinnant's civil-to-days formula
     let y_adj = y - if mo <= 2 { 1 } else { 0 };
@@ -1248,12 +1326,12 @@ fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let mut epoch = days * 86_400 + hh * 3600 + mm * 60 + ss;
 
     // Handle optional timezone offset (+HH:MM or -HH:MM) after fractional seconds
-    let rest = &s[19..];
+    let rest = s.get(19..).unwrap_or("");
     if let Some(pos) = rest.find(['+', '-']) {
         let sign = if rest.as_bytes()[pos] == b'+' { 1i64 } else { -1i64 };
-        let tz = &rest[pos + 1..];
-        if tz.len() >= 5 {
-            if let (Ok(oh), Ok(om)) = (tz[0..2].parse::<i64>(), tz[3..5].parse::<i64>()) {
+        let tz = rest.get(pos + 1..).unwrap_or("");
+        if let (Some(h_s), Some(m_s)) = (tz.get(0..2), tz.get(3..5)) {
+            if let (Ok(oh), Ok(om)) = (h_s.parse::<i64>(), m_s.parse::<i64>()) {
                 epoch -= sign * (oh * 3600 + om * 60);
             }
         }
@@ -1399,6 +1477,40 @@ struct HttpResp {
     body: String,
 }
 
+struct SharedSession(HInternet);
+unsafe impl Send for SharedSession {}
+unsafe impl Sync for SharedSession {}
+
+fn shared_winhttp_session(api: &WinHttpApi) -> Option<HInternet> {
+    static SESS: OnceLock<Option<SharedSession>> = OnceLock::new();
+    SESS.get_or_init(|| {
+        let ua_w = wide_z("lucent-rust/2.3");
+        let mut h = (api.open)(
+            ua_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if h.is_null() {
+            h = (api.open)(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            );
+        }
+        if h.is_null() {
+            return None;
+        }
+        (api.set_timeouts)(h, 5000, 6000, 8000, 10_000);
+        Some(SharedSession(h))
+    })
+    .as_ref()
+    .map(|s| s.0)
+}
+
 fn winhttp_request(
     method: &str,
     host: &str,
@@ -1408,28 +1520,7 @@ fn winhttp_request(
     user_agent: &str,
 ) -> Result<HttpResp, String> {
     let api = winhttp().ok_or_else(|| "winhttp.dll unavailable".to_string())?;
-    let ua_w = wide_z(user_agent);
-    let mut h_sess = (api.open)(
-        ua_w.as_ptr(),
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        null(),
-        null(),
-        0,
-    );
-    if h_sess.is_null() {
-        h_sess = (api.open)(
-            ua_w.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            null(),
-            null(),
-            0,
-        );
-    }
-    if h_sess.is_null() {
-        return Err("Network init failed".to_string());
-    }
-    let _g_sess = HttpGuard { api, h: h_sess };
-    (api.set_timeouts)(h_sess, 5000, 6000, 8000, 10_000);
+    let h_sess = shared_winhttp_session(api).ok_or_else(|| "Network init failed".to_string())?;
 
     let host_w = wide_z(host);
     let h_conn = (api.connect)(h_sess, host_w.as_ptr(), 443, 0);
@@ -1454,7 +1545,12 @@ fn winhttp_request(
     }
     let _g_req = HttpGuard { api, h: h_req };
 
-    let hdr_w = wide_z(headers);
+    let full_headers = if user_agent.is_empty() {
+        headers.to_string()
+    } else {
+        format!("User-Agent: {user_agent}\r\n{headers}")
+    };
+    let hdr_w = wide_z(&full_headers);
     let (body_ptr, body_len) = match body {
         Some(b) if !b.is_empty() => (b.as_ptr() as *const c_void, b.len() as u32),
         _ => (null(), 0),
@@ -1490,14 +1586,16 @@ fn winhttp_request(
     let mut chunk = [0u8; 4096];
     loop {
         let mut read_n: u32 = 0;
-        if (api.read_data)(
+        let ok = (api.read_data)(
             h_req,
             chunk.as_mut_ptr() as *mut c_void,
             chunk.len() as u32,
             &mut read_n,
-        ) == 0
-            || read_n == 0
-        {
+        );
+        if ok == 0 {
+            return Err(format!("Connection interrupted reading {host}"));
+        }
+        if read_n == 0 {
             break;
         }
         raw.extend_from_slice(&chunk[..read_n as usize]);
@@ -1574,11 +1672,27 @@ struct JsonParser<'a> {
 }
 
 fn parse_json(s: &str) -> Option<JsonVal> {
+    let clean = s.strip_prefix('\u{FEFF}').unwrap_or(s);
     let mut p = JsonParser {
-        b: s.as_bytes(),
+        b: clean.as_bytes(),
         i: 0,
     };
     p.parse_value(0)
+}
+
+fn parse_json_strict(s: &str) -> Option<JsonVal> {
+    let clean = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+    let mut p = JsonParser {
+        b: clean.as_bytes(),
+        i: 0,
+    };
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.i == p.b.len() {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 impl<'a> JsonParser<'a> {
@@ -1642,13 +1756,32 @@ impl<'a> JsonParser<'a> {
                     b'u' => {
                         let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
                         self.i += 4;
-                        if let Ok(code) = u32::from_str_radix(hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: pair with following \uXXXX low surrogate if present
+                            if self.b.get(self.i..self.i + 2) == Some(b"\\u") {
+                                if let Some(lo_bytes) = self.b.get(self.i + 2..self.i + 6) {
+                                    if let Ok(lo_hex) = std::str::from_utf8(lo_bytes) {
+                                        if let Ok(lo) = u32::from_str_radix(lo_hex, 16) {
+                                            if (0xDC00..=0xDFFF).contains(&lo) {
+                                                self.i += 6;
+                                                let cp = 0x10000
+                                                    + ((code - 0xD800) << 10)
+                                                    + (lo - 0xDC00);
+                                                if let Some(ch) = char::from_u32(cp) {
+                                                    out.push(ch);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                        } else if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
                         }
                     }
-                    other => out.push(other as char),
+                    other if other < 0x80 => out.push(other as char),
+                    _ => return None,
                 }
             } else if c < 0x80 {
                 out.push(c as char);

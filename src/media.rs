@@ -4,8 +4,8 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FILETIME, HWND};
@@ -201,7 +201,7 @@ unsafe fn winrt_wait_async(op: *mut c_void, max_ms: u32) -> bool {
     completed
 }
 
-unsafe fn get_current_smtc_session(cb: &CombaseMediaProcs) -> Option<*mut c_void> {
+unsafe fn acquire_smtc_manager(cb: &CombaseMediaProcs) -> Option<*mut c_void> {
     let cls_w = wide_z("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager");
     let mut hcls: *mut c_void = null_mut();
     if (cb.create_hstr)(cls_w.as_ptr(), (cls_w.len() - 1) as u32, &mut hcls) < 0 || hcls.is_null() {
@@ -233,117 +233,143 @@ unsafe fn get_current_smtc_session(cb: &CombaseMediaProcs) -> Option<*mut c_void
     }
     com_release(op);
     if mgr.is_null() {
-        return None;
+        None
+    } else {
+        Some(mgr)
     }
+}
 
+unsafe fn get_session_from_manager(mgr: *mut c_void) -> Result<Option<*mut c_void>, i32> {
     let mvtbl = *(mgr as *const *const usize);
     let get_cur: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
         std::mem::transmute(*mvtbl.add(6));
     let mut session: *mut c_void = null_mut();
-    let hr_cur = get_cur(mgr, &mut session);
-    com_release(mgr);
-    if hr_cur < 0 || session.is_null() {
-        return None;
+    let hr = get_cur(mgr, &mut session);
+    if hr < 0 {
+        Err(hr)
+    } else if session.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(session))
     }
-    Some(session)
+}
+
+unsafe fn get_current_smtc_session(cb: &CombaseMediaProcs) -> Option<*mut c_void> {
+    let mgr = acquire_smtc_manager(cb)?;
+    let res = get_session_from_manager(mgr);
+    com_release(mgr);
+    res.ok().flatten()
+}
+
+unsafe fn read_session_playback_and_timeline(session: *mut c_void, snap: &mut MediaSnapshot) {
+    let svtbl = *(session as *const *const usize);
+
+    // 1. PlaybackInfo -> Playing vs Paused (slot 9)
+    let get_pb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*svtbl.add(9));
+    let mut pb: *mut c_void = null_mut();
+    if get_pb(session, &mut pb) >= 0 && !pb.is_null() {
+        let pvtbl = *(pb as *const *const usize);
+        let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(*pvtbl.add(7));
+        let mut status = 0i32;
+        if get_status(pb, &mut status) >= 0 {
+            // GlobalSystemMediaTransportControlsSessionPlaybackStatus: 4 = Playing
+            snap.playing = status == 4;
+        }
+        com_release(pb);
+    }
+
+    // 2. GetTimelineProperties (slot 8) -> StartTime(6), EndTime(7), Position(10), LastUpdatedTime(11)
+    let get_tl: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*svtbl.add(8));
+    let mut tl: *mut c_void = null_mut();
+    if get_tl(session, &mut tl) >= 0 && !tl.is_null() {
+        let tvtbl = *(tl as *const *const usize);
+        let get_start: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+            std::mem::transmute(*tvtbl.add(6));
+        let get_end: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+            std::mem::transmute(*tvtbl.add(7));
+        let get_pos: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+            std::mem::transmute(*tvtbl.add(10));
+        let get_upd: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+            std::mem::transmute(*tvtbl.add(11));
+        let mut st = 0i64;
+        let mut en = 0i64;
+        let mut pos = 0i64;
+        let mut upd = 0i64;
+        let _ = get_start(tl, &mut st);
+        let _ = get_end(tl, &mut en);
+        let _ = get_pos(tl, &mut pos);
+        let _ = get_upd(tl, &mut upd);
+        if en > st {
+            snap.start_ticks = st;
+            snap.duration_ms = (en.saturating_sub(st) / 10_000) as u64;
+            snap.position_ms = (pos.saturating_sub(st).max(0) / 10_000) as u64;
+            snap.pos_updated_ft = if upd > 0 { upd } else { current_filetime_i64() };
+        }
+        com_release(tl);
+    }
+}
+
+unsafe fn read_session_snapshot(cb: &CombaseMediaProcs, session: *mut c_void) -> MediaSnapshot {
+    let mut snap = MediaSnapshot::default();
+    let svtbl = *(session as *const *const usize);
+
+    // 0. get_SourceAppUserModelId (slot 6) -> identifies Chrome / Edge / Spotify / VLC
+    let get_src: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*svtbl.add(6));
+    let mut hs_src: *mut c_void = null_mut();
+    if get_src(session, &mut hs_src) >= 0 {
+        snap.source_app = hstr_to_string(cb, hs_src);
+    }
+
+    read_session_playback_and_timeline(session, &mut snap);
+
+    // 3. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
+    let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*svtbl.add(7));
+    let mut op: *mut c_void = null_mut();
+    if get_props_async(session, &mut op) >= 0 && !op.is_null() {
+        if winrt_wait_async(op, 220) {
+            let ovtbl = *(op as *const *const usize);
+            let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*ovtbl.add(8));
+            let mut props: *mut c_void = null_mut();
+            if get_res(op, &mut props) >= 0 && !props.is_null() {
+                let prvtbl = *(props as *const *const usize);
+                let get_title: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*prvtbl.add(6));
+                let get_artist: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*prvtbl.add(9));
+                let mut hs_t: *mut c_void = null_mut();
+                let mut hs_a: *mut c_void = null_mut();
+                if get_title(props, &mut hs_t) >= 0 {
+                    snap.title = hstr_to_string(cb, hs_t);
+                }
+                if get_artist(props, &mut hs_a) >= 0 {
+                    snap.artist = hstr_to_string(cb, hs_a);
+                }
+                com_release(props);
+            }
+        }
+        com_release(op);
+    }
+
+    if !snap.title.is_empty() || !snap.artist.is_empty() {
+        snap.has_session = true;
+    }
+    snap
 }
 
 unsafe fn read_media_snapshot_inner(cb: &CombaseMediaProcs) -> MediaSnapshot {
-    let mut snap = MediaSnapshot::default();
     if let Some(session) = get_current_smtc_session(cb) {
-        let svtbl = *(session as *const *const usize);
-
-        // 0. get_SourceAppUserModelId (slot 6) -> identifies Chrome / Edge / Spotify / VLC
-        let get_src: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*svtbl.add(6));
-        let mut hs_src: *mut c_void = null_mut();
-        if get_src(session, &mut hs_src) >= 0 {
-            snap.source_app = hstr_to_string(cb, hs_src);
-        }
-
-        // 1. PlaybackInfo -> Playing vs Paused (slot 9)
-        let get_pb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*svtbl.add(9));
-        let mut pb: *mut c_void = null_mut();
-        if get_pb(session, &mut pb) >= 0 && !pb.is_null() {
-            let pvtbl = *(pb as *const *const usize);
-            let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
-                std::mem::transmute(*pvtbl.add(7));
-            let mut status = 0i32;
-            if get_status(pb, &mut status) >= 0 {
-                // GlobalSystemMediaTransportControlsSessionPlaybackStatus: 4 = Playing
-                snap.playing = status == 4;
-            }
-            com_release(pb);
-        }
-
-        // 2. GetTimelineProperties (slot 8) -> StartTime(6), EndTime(7), Position(10), LastUpdatedTime(11)
-        let get_tl: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*svtbl.add(8));
-        let mut tl: *mut c_void = null_mut();
-        if get_tl(session, &mut tl) >= 0 && !tl.is_null() {
-            let tvtbl = *(tl as *const *const usize);
-            let get_start: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
-                std::mem::transmute(*tvtbl.add(6));
-            let get_end: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
-                std::mem::transmute(*tvtbl.add(7));
-            let get_pos: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
-                std::mem::transmute(*tvtbl.add(10));
-            let get_upd: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
-                std::mem::transmute(*tvtbl.add(11));
-            let mut st = 0i64;
-            let mut en = 0i64;
-            let mut pos = 0i64;
-            let mut upd = 0i64;
-            let _ = get_start(tl, &mut st);
-            let _ = get_end(tl, &mut en);
-            let _ = get_pos(tl, &mut pos);
-            let _ = get_upd(tl, &mut upd);
-            if en > st {
-                snap.start_ticks = st;
-                snap.duration_ms = ((en - st) / 10_000) as u64;
-                snap.position_ms = ((pos - st).max(0) / 10_000) as u64;
-                snap.pos_updated_ft = if upd > 0 { upd } else { current_filetime_i64() };
-            }
-            com_release(tl);
-        }
-
-        // 3. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
-        let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*svtbl.add(7));
-        let mut op: *mut c_void = null_mut();
-        if get_props_async(session, &mut op) >= 0 && !op.is_null() {
-            if winrt_wait_async(op, 220) {
-                let ovtbl = *(op as *const *const usize);
-                let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                    std::mem::transmute(*ovtbl.add(8));
-                let mut props: *mut c_void = null_mut();
-                if get_res(op, &mut props) >= 0 && !props.is_null() {
-                    let prvtbl = *(props as *const *const usize);
-                    let get_title: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                        std::mem::transmute(*prvtbl.add(6));
-                    let get_artist: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                        std::mem::transmute(*prvtbl.add(9));
-                    let mut hs_t: *mut c_void = null_mut();
-                    let mut hs_a: *mut c_void = null_mut();
-                    if get_title(props, &mut hs_t) >= 0 {
-                        snap.title = hstr_to_string(cb, hs_t);
-                    }
-                    if get_artist(props, &mut hs_a) >= 0 {
-                        snap.artist = hstr_to_string(cb, hs_a);
-                    }
-                    com_release(props);
-                }
-            }
-            com_release(op);
-        }
-
-        if !snap.title.is_empty() || !snap.artist.is_empty() {
-            snap.has_session = true;
-        }
+        let snap = read_session_snapshot(cb, session);
         com_release(session);
+        snap
+    } else {
+        MediaSnapshot::default()
     }
-    snap
 }
 
 /// Reads the live active Windows media session (Spotify, Chrome, Edge, YouTube, VLC, etc.).
@@ -368,16 +394,52 @@ pub fn read_media_snapshot() -> MediaSnapshot {
     }
 }
 
-static WATCHER_RUN: AtomicBool = AtomicBool::new(false);
-static WATCHER_ENABLED: AtomicBool = AtomicBool::new(true);
+struct WatcherCtrl {
+    run: bool,
+    enabled: bool,
+}
+
+static WATCHER_CTRL: OnceLock<(Mutex<WatcherCtrl>, Condvar)> = OnceLock::new();
 static WATCHED_MEDIA: OnceLock<Mutex<Option<MediaSnapshot>>> = OnceLock::new();
+
+fn watcher_ctrl() -> &'static (Mutex<WatcherCtrl>, Condvar) {
+    WATCHER_CTRL.get_or_init(|| {
+        (
+            Mutex::new(WatcherCtrl {
+                run: false,
+                enabled: true,
+            }),
+            Condvar::new(),
+        )
+    })
+}
 
 fn watched_slot() -> &'static Mutex<Option<MediaSnapshot>> {
     WATCHED_MEDIA.get_or_init(|| Mutex::new(None))
 }
 
+fn media_changed_semantically(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
+    if a.has_session != b.has_session
+        || a.playing != b.playing
+        || a.title != b.title
+        || a.artist != b.artist
+        || a.source_app != b.source_app
+        || a.duration_ms != b.duration_ms
+    {
+        return true;
+    }
+    // Only wake UI for timeline updates when an external seek jumped >1.5s from local interpolation!
+    a.has_session
+        && a.duration_ms > 0
+        && a.live_position_ms().abs_diff(b.live_position_ms()) > 1_500
+}
+
 pub fn set_media_watcher_enabled(enabled: bool) {
-    WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
+    let (mu, cv) = watcher_ctrl();
+    if let Ok(mut g) = mu.lock() {
+        g.enabled = enabled;
+        cv.notify_all();
+    }
 }
 
 pub fn take_watched_media() -> Option<MediaSnapshot> {
@@ -385,30 +447,88 @@ pub fn take_watched_media() -> Option<MediaSnapshot> {
 }
 
 pub fn stop_media_watcher() {
-    WATCHER_RUN.store(false, Ordering::Relaxed);
+    let (mu, cv) = watcher_ctrl();
+    if let Ok(mut g) = mu.lock() {
+        g.run = false;
+        cv.notify_all();
+    }
 }
 
-/// Starts a single ultra-lightweight SMTC watcher thread (COM initialized once, zero thread churn,
-/// only notifies the UI thread when track or play/pause state actually changes!).
+/// Starts a single ultra-lightweight SMTC watcher thread (COM + SessionManager cached once,
+/// 0 wakeups/sec when disabled via Condvar, and only notifies UI on semantic changes or external seeks!).
 pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
-    if WATCHER_RUN.swap(true, Ordering::SeqCst) {
-        WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
-        return;
+    let (mu, cv) = watcher_ctrl();
+    {
+        let Ok(mut g) = mu.lock() else {
+            return;
+        };
+        g.enabled = enabled;
+        if g.run {
+            cv.notify_all();
+            return;
+        }
+        g.run = true;
     }
-    WATCHER_ENABLED.store(enabled, Ordering::Relaxed);
     let hwnd_raw = notify_hwnd as isize;
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("lucent-media-watch".into())
         .spawn(move || unsafe {
             let hr_co = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
             let co_owned = hr_co >= 0;
             let mut last = MediaSnapshot::default();
+            let mut cached_mgr: Option<*mut c_void> = None;
+            let mut was_enabled = false;
 
-            while WATCHER_RUN.load(Ordering::Relaxed) {
-                if WATCHER_ENABLED.load(Ordering::Relaxed) {
+            loop {
+                let (run, en) = {
+                    let (mu, cv) = watcher_ctrl();
+                    let Ok(mut g) = mu.lock() else {
+                        break;
+                    };
+                    while g.run && !g.enabled {
+                        was_enabled = false;
+                        // Release cached SMTC manager while disabled so idle RAM stays minimal
+                        if let Some(m) = cached_mgr.take() {
+                            com_release(m);
+                        }
+                        g = match cv.wait(g) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    (g.run, g.enabled)
+                };
+                if !run {
+                    break;
+                }
+                if en {
+                    if !was_enabled {
+                        // Force fresh UI sync when re-enabled
+                        last = MediaSnapshot::default();
+                        was_enabled = true;
+                    }
                     if let Some(cb) = combase_media_procs() {
-                        let snap = read_media_snapshot_inner(cb);
-                        if snap != last {
+                        if cached_mgr.is_none() {
+                            cached_mgr = acquire_smtc_manager(cb);
+                        }
+                        let snap = if let Some(mgr) = cached_mgr {
+                            match get_session_from_manager(mgr) {
+                                Ok(Some(session)) => {
+                                    let s = read_session_snapshot(cb, session);
+                                    com_release(session);
+                                    s
+                                }
+                                Ok(None) => MediaSnapshot::default(),
+                                Err(_) => {
+                                    com_release(mgr);
+                                    cached_mgr = None;
+                                    MediaSnapshot::default()
+                                }
+                            }
+                        } else {
+                            MediaSnapshot::default()
+                        };
+                        if media_changed_semantically(&snap, &last) {
                             last = snap.clone();
                             if let Ok(mut g) = watched_slot().lock() {
                                 *g = Some(snap);
@@ -417,19 +537,30 @@ pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
                         }
                     }
                 }
-                // Gentle 1.2s cadence sliced into 150ms sleeps for instant clean shutdown
-                for _ in 0..8 {
-                    if !WATCHER_RUN.load(Ordering::Relaxed) {
+
+                // Gentle 1.2s cadence with instant Condvar wake on toggle or exit
+                let (mu, cv) = watcher_ctrl();
+                if let Ok(g) = mu.lock() {
+                    if !g.run {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let _ = cv.wait_timeout(g, Duration::from_millis(1200));
                 }
             }
 
+            if let Some(m) = cached_mgr.take() {
+                com_release(m);
+            }
             if co_owned {
                 CoUninitialize();
             }
         });
+    if spawned.is_err() {
+        let (mu, _) = watcher_ctrl();
+        if let Ok(mut g) = mu.lock() {
+            g.run = false;
+        }
+    }
 }
 
 unsafe fn send_media_vk(vk: u16) {
@@ -520,7 +651,10 @@ pub fn send_media_action(action: MediaAction) {
                             let _ = get_start(tl, &mut st);
                             com_release(tl);
                         }
-                        handled = try_seek_session(session, st.saturating_add((pos_ms as i64) * 10_000));
+                        handled = try_seek_session(
+                            session,
+                            st.saturating_add((pos_ms as i64).saturating_mul(10_000)),
+                        );
                     }
                     MediaAction::Next | MediaAction::Prev | MediaAction::TogglePlayPause => {
                         let slot = match action {
@@ -538,19 +672,22 @@ pub fn send_media_action(action: MediaAction) {
                         }
 
                         // If Prev/Next returned false (e.g., standalone YouTube video with no playlist track),
-                        // seek -10s / +10s natively so the buttons always respond usefully!
+                        // seek -10s / +10s directly on the already-open session so both buttons ALWAYS respond!
                         if !handled && matches!(action, MediaAction::Prev | MediaAction::Next) {
-                            let snap = read_media_snapshot_inner(cb);
+                            let mut snap = MediaSnapshot::default();
+                            read_session_playback_and_timeline(session, &mut snap);
                             if snap.duration_ms > 0 {
                                 let cur_ms = snap.live_position_ms();
                                 let new_ms = if action == MediaAction::Prev {
                                     cur_ms.saturating_sub(10_000)
                                 } else {
-                                    (cur_ms + 10_000).min(snap.duration_ms.saturating_sub(1000))
+                                    let ceiling = snap.duration_ms.saturating_sub(1000).max(cur_ms).min(snap.duration_ms);
+                                    cur_ms.saturating_add(10_000).min(ceiling)
                                 };
                                 handled = try_seek_session(
                                     session,
-                                    snap.start_ticks.saturating_add((new_ms as i64) * 10_000),
+                                    snap.start_ticks
+                                        .saturating_add((new_ms as i64).saturating_mul(10_000)),
                                 );
                             }
                         }

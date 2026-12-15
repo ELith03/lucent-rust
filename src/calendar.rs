@@ -2,6 +2,7 @@
 //! Zero external crates and negligible RAM overhead (~0 KB idle).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// Civil calendar date `(year, month 1..=12, day 1..=31)`.
@@ -56,7 +57,7 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
 
 pub fn prev_month(year: i32, month: u32) -> (i32, u32) {
     if month <= 1 {
-        ((year - 1).max(1970), 12)
+        (year - 1, 12)
     } else {
         (year, month - 1)
     }
@@ -64,9 +65,26 @@ pub fn prev_month(year: i32, month: u32) -> (i32, u32) {
 
 pub fn next_month(year: i32, month: u32) -> (i32, u32) {
     if month >= 12 {
-        ((year + 1).min(2199), 1)
+        (year + 1, 1)
     } else {
         (year, month + 1)
+    }
+}
+
+pub fn prev_day(ymd: Ymd) -> Ymd {
+    if ymd.day > 1 {
+        Ymd {
+            year: ymd.year,
+            month: ymd.month,
+            day: ymd.day - 1,
+        }
+    } else {
+        let (py, pm) = prev_month(ymd.year, ymd.month);
+        Ymd {
+            year: py,
+            month: pm,
+            day: days_in_month(py, pm),
+        }
     }
 }
 
@@ -365,7 +383,7 @@ impl CalendarNotes {
             text: text.to_string(),
             done,
             time_hm,
-            fired: done,
+            fired: false,
         });
         sort_reminders(list);
     }
@@ -416,7 +434,7 @@ impl CalendarNotes {
                                 (false, None, false, rest)
                             }
                         } else if s0 == "0" || s0 == "1" {
-                            (s0 == "1", None, false, s1.unwrap_or(""))
+                            (s0 == "1", None, false, rest.get(2..).unwrap_or(""))
                         } else {
                             (false, None, false, rest)
                         };
@@ -431,7 +449,7 @@ impl CalendarNotes {
                             text: clean.chars().take(64).collect(),
                             done,
                             time_hm,
-                            fired: fired || done,
+                            fired,
                         });
                     }
                 }
@@ -451,19 +469,38 @@ impl CalendarNotes {
             let mut entries: Vec<((i32, u32, u32), &Vec<ReminderItem>)> =
                 self.map.iter().map(|(&k, v)| (k, v)).collect();
             entries.sort_by_key(|(k, _)| *k);
-            let mut out = String::new();
+            let mut out = String::with_capacity(entries.len().saturating_mul(64));
             for ((y, m, d), list) in entries {
                 for it in list {
                     let df = if it.done { 1 } else { 0 };
                     let ff = if it.fired { 1 } else { 0 };
-                    let tm = match it.time_hm {
-                        Some((h, mn)) => format!("{h:02}:{mn:02}"),
-                        None => "--:--".to_string(),
-                    };
-                    out.push_str(&format!("{y:04}-{m:02}-{d:02}|{df}|{tm}|{ff}|{}\n", it.text));
+                    match it.time_hm {
+                        Some((h, mn)) => {
+                            let _ = writeln!(
+                                out,
+                                "{y:04}-{m:02}-{d:02}|{df}|{h:02}:{mn:02}|{ff}|{}",
+                                it.text
+                            );
+                        }
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "{y:04}-{m:02}-{d:02}|{df}|--:--|{ff}|{}",
+                                it.text
+                            );
+                        }
+                    }
                 }
             }
-            let _ = std::fs::write(path, out);
+            let tmp = path.with_extension("txt.tmp");
+            if std::fs::write(&tmp, &out).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &out);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::write(&path, &out);
+            }
         }
     }
 
@@ -505,22 +542,19 @@ impl CalendarNotes {
         self.save();
     }
 
-    pub fn toggle_done(&mut self, ymd: Ymd, idx: usize) {
+    pub fn toggle_done_by_id(&mut self, ymd: Ymd, id: u64) {
         if let Some(list) = self.map.get_mut(&ymd.key()) {
-            if let Some(it) = list.get_mut(idx) {
+            if let Some(it) = list.iter_mut().find(|r| r.id == id) {
                 it.done = !it.done;
-                if it.done {
-                    it.fired = true;
-                }
                 self.save();
             }
         }
     }
 
-    pub fn remove_at(&mut self, ymd: Ymd, idx: usize) {
+    pub fn remove_by_id(&mut self, ymd: Ymd, id: u64) {
         if let Some(list) = self.map.get_mut(&ymd.key()) {
-            if idx < list.len() {
-                list.remove(idx);
+            if let Some(pos) = list.iter().position(|r| r.id == id) {
+                list.remove(pos);
                 if list.is_empty() {
                     self.map.remove(&ymd.key());
                 }
@@ -529,21 +563,46 @@ impl CalendarNotes {
         }
     }
 
-    /// Checks whether any unchecked, unfired timed reminder on `today` is due now (within 15-min grace window).
+    /// Checks whether any unchecked, unfired timed reminder on `today` (or yesterday's last 15 mins
+    /// across midnight!) is due now (within 15-min grace window).
     pub fn take_due_reminder(&mut self, today: Ymd, hh: u8, mm: u8) -> Option<ReminderItem> {
         let now_mins = (hh as i32) * 60 + (mm as i32);
         let mut fired_item: Option<ReminderItem> = None;
-        if let Some(list) = self.map.get_mut(&today.key()) {
-            for it in list.iter_mut() {
-                if it.done || it.fired {
-                    continue;
+
+        // Handle midnight grace window (e.g., 23:55 reminder when waking at 00:02)
+        if now_mins < 15 {
+            let yest = prev_day(today);
+            let min_rem = 1440 - (15 - now_mins);
+            if let Some(list) = self.map.get_mut(&yest.key()) {
+                for it in list.iter_mut() {
+                    if it.done || it.fired {
+                        continue;
+                    }
+                    if let Some((rh, rm)) = it.time_hm {
+                        let rem_mins = (rh as i32) * 60 + (rm as i32);
+                        if rem_mins >= min_rem {
+                            it.fired = true;
+                            fired_item = Some(it.clone());
+                            break;
+                        }
+                    }
                 }
-                if let Some((rh, rm)) = it.time_hm {
-                    let rem_mins = (rh as i32) * 60 + (rm as i32);
-                    if rem_mins <= now_mins && (now_mins - rem_mins) <= 15 {
-                        it.fired = true;
-                        fired_item = Some(it.clone());
-                        break;
+            }
+        }
+
+        if fired_item.is_none() {
+            if let Some(list) = self.map.get_mut(&today.key()) {
+                for it in list.iter_mut() {
+                    if it.done || it.fired {
+                        continue;
+                    }
+                    if let Some((rh, rm)) = it.time_hm {
+                        let rem_mins = (rh as i32) * 60 + (rm as i32);
+                        if rem_mins <= now_mins && (now_mins - rem_mins) <= 15 {
+                            it.fired = true;
+                            fired_item = Some(it.clone());
+                            break;
+                        }
                     }
                 }
             }

@@ -59,8 +59,9 @@ impl OsdState {
             self.spring.set_target(0.0);
         }
         let moved = self.spring.step(dt);
-        if self.spring.target < 0.5 && self.spring.pos <= 0.02 && self.spring.is_settled() {
+        if self.spring.target < 0.5 && (self.spring.pos <= 0.005 || self.spring.is_settled()) {
             self.active = false;
+            self.kind = None;
             self.spring.snap(0.0);
             return (false, false, true);
         }

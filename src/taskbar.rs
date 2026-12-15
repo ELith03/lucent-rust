@@ -17,9 +17,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetMessageW, IsWindowVisible,
-    KillTimer, PostThreadMessageW, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, MSG,
-    OBJID_WINDOW, SW_HIDE, SW_SHOWNA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    KillTimer, PeekMessageW, PostThreadMessageW, SetTimer, ShowWindow, ShowWindowAsync,
+    TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, PM_NOREMOVE, SW_HIDE, SW_SHOWNA,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -79,6 +80,7 @@ static RESTORED_FOR_EXIT: AtomicBool = AtomicBool::new(false);
 static NEEDS_AUTOHIDE_SYNC: AtomicBool = AtomicBool::new(false);
 static CACHED_PRIMARY_TRAY: AtomicIsize = AtomicIsize::new(0);
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
 static WATCHER_TID: AtomicU32 = AtomicU32::new(0);
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -110,7 +112,12 @@ fn persist_original(state: u32) {
 
 fn read_persisted() -> Option<u32> {
     let path = state_file()?;
-    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .map(|v| v & (ABS_AUTOHIDE | ABS_ALWAYSONTOP))
 }
 
 fn clear_persisted() {
@@ -380,6 +387,7 @@ pub fn start_watcher() {
     if QUITTING.load(Ordering::SeqCst) {
         return;
     }
+    WATCHER_STOP.store(false, Ordering::SeqCst);
     if WATCHER_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -390,9 +398,14 @@ pub fn start_watcher() {
     let spawned = std::thread::Builder::new()
         .name("lucent-tb-watch".into())
         .spawn(|| unsafe {
+            // Force Win32 message queue creation BEFORE publishing WATCHER_TID so
+            // PostThreadMessageW(WM_QUIT) from stop_watcher() never hits ERROR_INVALID_THREAD_ID.
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+
             let tid = GetCurrentThreadId();
             WATCHER_TID.store(tid, Ordering::SeqCst);
-            if QUITTING.load(Ordering::SeqCst) {
+            if QUITTING.load(Ordering::SeqCst) || WATCHER_STOP.load(Ordering::SeqCst) {
                 WATCHER_TID.store(0, Ordering::SeqCst);
                 WATCHER_STARTED.store(false, Ordering::SeqCst);
                 return;
@@ -439,12 +452,17 @@ pub fn start_watcher() {
             ];
 
             // Catch anything that appeared between apply() and hook installation.
-            if !QUITTING.load(Ordering::SeqCst) && CURRENT_MODE.load(Ordering::SeqCst) == 2 {
+            if !QUITTING.load(Ordering::SeqCst)
+                && !WATCHER_STOP.load(Ordering::SeqCst)
+                && CURRENT_MODE.load(Ordering::SeqCst) == 2
+            {
                 enforce_hidden();
             }
 
-            let mut msg: MSG = std::mem::zeroed();
-            while !QUITTING.load(Ordering::SeqCst) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            while !QUITTING.load(Ordering::SeqCst)
+                && !WATCHER_STOP.load(Ordering::SeqCst)
+                && GetMessageW(&mut msg, null_mut(), 0, 0) > 0
+            {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -466,6 +484,7 @@ pub fn start_watcher() {
 
 /// Signals the WinEvent watcher thread to unhook and exit cleanly without blocking.
 pub fn stop_watcher() {
+    WATCHER_STOP.store(true, Ordering::SeqCst);
     let tid = WATCHER_TID.load(Ordering::SeqCst);
     if tid != 0 {
         unsafe {
@@ -494,9 +513,10 @@ pub fn apply(mode: TaskbarMode) {
     }
     match mode {
         TaskbarMode::Native => {
-            // Update mode BEFORE showing taskbars so the watcher never re-hides them.
+            // Update mode and unhook global WinEvents BEFORE showing taskbars.
             CURRENT_MODE.store(0, Ordering::SeqCst);
             NEEDS_AUTOHIDE_SYNC.store(false, Ordering::SeqCst);
+            stop_watcher();
             let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             show_all();
             let primary = find_primary_taskbar();
@@ -515,6 +535,7 @@ pub fn apply(mode: TaskbarMode) {
         TaskbarMode::AutoHide => {
             CURRENT_MODE.store(1, Ordering::SeqCst);
             NEEDS_AUTOHIDE_SYNC.store(false, Ordering::SeqCst);
+            stop_watcher();
             let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let primary = find_primary_taskbar();
             if !primary.is_null() {
@@ -571,9 +592,14 @@ pub fn on_taskbar_created() {
             }
         }
         TaskbarMode::AutoHide => {
+            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if QUITTING.load(Ordering::SeqCst) || current_mode() != TaskbarMode::AutoHide {
+                return;
+            }
             let primary = find_primary_taskbar();
             if !primary.is_null() {
                 let orig = capture_original_for(primary);
+                persist_original(orig);
                 let target = ABS_AUTOHIDE | (orig & ABS_ALWAYSONTOP);
                 if (get_state_for(primary) & ABS_AUTOHIDE) != (target & ABS_AUTOHIDE) {
                     set_state_for(primary, target);
@@ -611,7 +637,7 @@ pub fn restore() {
     NEEDS_AUTOHIDE_SYNC.store(false, Ordering::SeqCst);
     let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     show_all();
-    let mut orig = ORIGINAL_STATE.swap(u32::MAX, Ordering::SeqCst);
+    let mut orig = ORIGINAL_STATE.load(Ordering::SeqCst);
     if orig == u32::MAX {
         if let Some(prev) = read_persisted() {
             orig = prev;
@@ -619,11 +645,18 @@ pub fn restore() {
     }
     if orig != u32::MAX {
         let primary = find_primary_taskbar();
-        if !primary.is_null() && (get_state_for(primary) & ABS_AUTOHIDE) != (orig & ABS_AUTOHIDE) {
-            set_state_for(primary, orig);
+        if !primary.is_null() {
+            if (get_state_for(primary) & ABS_AUTOHIDE) != (orig & ABS_AUTOHIDE) {
+                set_state_for(primary, orig);
+            }
+            ORIGINAL_STATE.store(u32::MAX, Ordering::SeqCst);
+            clear_persisted();
         }
+        // If Shell_TrayWnd is temporarily null (e.g. Explorer restarting), keep taskbar_state.txt intact
+        // so the next run or recovery still knows the true pre-Lucent state!
+    } else {
+        clear_persisted();
     }
-    clear_persisted();
 }
 
 /// Latched restore on app exit / shutdown / panic.

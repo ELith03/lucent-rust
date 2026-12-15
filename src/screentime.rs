@@ -3,61 +3,43 @@
 //! via `GetLastInputInfo`, and persists cleanly per calendar day in `%APPDATA%\lucent-rust\screentime.txt`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::apps::wide;
 use crate::sysinfo::read_local_datetime;
 
 const IDLE_PAUSE_MS: u32 = 60_000;
 
-#[repr(C)]
-struct LastInputInfo {
-    cb_size: u32,
-    dw_time: u32,
-}
-
-type FnGetLastInputInfo = unsafe extern "system" fn(*mut LastInputInfo) -> i32;
-
-fn get_last_input_fn() -> Option<FnGetLastInputInfo> {
-    static CACHE: OnceLock<Option<FnGetLastInputInfo>> = OnceLock::new();
-    *CACHE.get_or_init(|| unsafe {
-        let h = LoadLibraryW(wide("user32.dll").as_ptr());
-        if h.is_null() {
-            return None;
-        }
-        let p = GetProcAddress(h, b"GetLastInputInfo\0".as_ptr())?;
-        Some(std::mem::transmute::<_, FnGetLastInputInfo>(p))
-    })
-}
-
 fn is_user_active_recently() -> bool {
-    let Some(f) = get_last_input_fn() else {
-        return true;
-    };
     unsafe {
-        let mut lii = LastInputInfo {
-            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
-            dw_time: 0,
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
         };
-        if f(&mut lii) == 0 {
+        if GetLastInputInfo(&mut lii) == 0 {
             return true;
         }
         let now = GetTickCount();
-        now.wrapping_sub(lii.dw_time) < IDLE_PAUSE_MS
+        let elapsed = now.wrapping_sub(lii.dwTime);
+        // Guard against 1-16ms multi-core tick drift where dwTime slightly exceeds GetTickCount()
+        elapsed < IDLE_PAUSE_MS || elapsed > u32::MAX - 5_000
     }
 }
 
-fn today_key() -> String {
+fn today_ymd() -> (i32, u32, u32) {
     let (y, m, d, _, _, _, _) = read_local_datetime();
+    (y, m, d)
+}
+
+fn format_day_key((y, m, d): (i32, u32, u32)) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -107,20 +89,23 @@ pub struct AppUsageRow {
 }
 
 pub struct ScreenTimeTracker {
-    day: String,
+    day: (i32, u32, u32),
     entries: HashMap<String, (String, String, u32)>, // key -> (label, path, secs)
     ticks_since_save: u32,
+    last_fg: (HWND, u32),
+    last_key: Option<String>, // None = ignored overlay/unknown for last_fg
 }
 
 impl ScreenTimeTracker {
     pub fn load() -> Self {
-        let day = today_key();
+        let day = today_ymd();
+        let day_str = format_day_key(day);
         let mut entries = HashMap::new();
         if let Some(path) = screentime_file() {
             if let Ok(content) = std::fs::read_to_string(path) {
                 let mut lines = content.lines();
                 if let Some(first) = lines.next() {
-                    if first.trim() == day {
+                    if first.trim() == day_str {
                         for line in lines {
                             let mut parts = line.splitn(3, '|');
                             if let (Some(secs_s), Some(label), Some(exe_path)) =
@@ -149,6 +134,8 @@ impl ScreenTimeTracker {
             day,
             entries,
             ticks_since_save: 0,
+            last_fg: (std::ptr::null_mut(), 0),
+            last_key: None,
         }
     }
 
@@ -158,13 +145,12 @@ impl ScreenTimeTracker {
                 let _ = std::fs::create_dir_all(dir);
             }
             let mut out = String::with_capacity(512);
-            out.push_str(&self.day);
-            out.push('\n');
+            let _ = writeln!(out, "{:04}-{:02}-{:02}", self.day.0, self.day.1, self.day.2);
             for (label, exe_path, secs) in self.entries.values() {
                 if *secs > 0 {
                     let clean_lbl = label.replace(['\r', '\n', '|'], " ");
                     let clean_path = exe_path.replace(['\r', '\n', '|'], "");
-                    out.push_str(&format!("{secs}|{clean_lbl}|{clean_path}\n"));
+                    let _ = writeln!(out, "{secs}|{clean_lbl}|{clean_path}");
                 }
             }
             let _ = std::fs::write(path, out);
@@ -172,19 +158,23 @@ impl ScreenTimeTracker {
     }
 
     pub fn reset_today(&mut self) {
-        self.day = today_key();
+        self.day = today_ymd();
         self.entries.clear();
         self.ticks_since_save = 0;
+        self.last_fg = (std::ptr::null_mut(), 0);
+        self.last_key = None;
         self.save();
     }
 
     /// Ticks once per second (call inside existing `TIMER_POLL`).
     pub fn tick_1s(&mut self, own_hwnds: &[HWND]) {
-        let cur_day = today_key();
+        let cur_day = today_ymd();
         if cur_day != self.day {
             self.day = cur_day;
             self.entries.clear();
             self.ticks_since_save = 0;
+            self.last_fg = (std::ptr::null_mut(), 0);
+            self.last_key = None;
         }
         if !is_user_active_recently() {
             return;
@@ -199,33 +189,52 @@ impl ScreenTimeTracker {
             if pid == 0 {
                 return;
             }
-            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if hproc.is_null() {
-                return;
-            }
-            let mut buf = [0u16; MAX_PATH as usize * 2];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) != 0;
-            CloseHandle(hproc);
-            if !ok || len == 0 {
-                return;
-            }
-            let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-            let lower = exe_path.to_ascii_lowercase();
-            // Skip lock screen / shell overlays / Lucent itself
-            if lower.ends_with("lucent-rust.exe")
-                || lower.ends_with("shellexperiencehost.exe")
-                || lower.ends_with("searchhost.exe")
-                || lower.ends_with("lockapp.exe")
-                || lower.ends_with("startmenuexperiencehost.exe")
-            {
-                return;
-            }
-            if let Some(entry) = self.entries.get_mut(&lower) {
-                entry.2 = entry.2.saturating_add(1);
+            // Fast path (~95%+ of ticks): same foreground window + PID -> 0 syscalls, 0 allocations
+            if self.last_fg == (fg, pid) {
+                let Some(ref key) = self.last_key else {
+                    return;
+                };
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.2 = entry.2.saturating_add(1);
+                }
             } else {
-                let lbl = friendly_exe_label(&exe_path);
-                self.entries.insert(lower, (lbl, exe_path, 1));
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if hproc.is_null() {
+                    return;
+                }
+                let mut buf = [0u16; MAX_PATH as usize * 2];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) != 0;
+                CloseHandle(hproc);
+                if !ok || len == 0 {
+                    return;
+                }
+                let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+                let lower = exe_path.to_ascii_lowercase();
+                let leaf = Path::new(&lower).file_name().and_then(|s| s.to_str());
+                // Skip lock screen / shell overlays / Lucent itself (exact filename match)
+                if matches!(
+                    leaf,
+                    Some(
+                        "lucent-rust.exe"
+                            | "shellexperiencehost.exe"
+                            | "searchhost.exe"
+                            | "lockapp.exe"
+                            | "startmenuexperiencehost.exe"
+                    )
+                ) {
+                    self.last_fg = (fg, pid);
+                    self.last_key = None;
+                    return;
+                }
+                self.last_fg = (fg, pid);
+                self.last_key = Some(lower.clone());
+                if let Some(entry) = self.entries.get_mut(&lower) {
+                    entry.2 = entry.2.saturating_add(1);
+                } else {
+                    let lbl = friendly_exe_label(&exe_path);
+                    self.entries.insert(lower, (lbl, exe_path, 1));
+                }
             }
         }
         self.ticks_since_save += 1;

@@ -1,8 +1,19 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const TASK_NAME: &str = "LucentRustInstantStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+static ENABLED_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
+fn set_cached_enabled(val: bool) {
+    if let Ok(mut g) = ENABLED_CACHE.lock() {
+        *g = Some((val, Instant::now()));
+    }
+}
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -19,26 +30,40 @@ fn decode_schtasks_xml(raw: &[u8]) -> String {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
+    } else if raw.len() >= 4 && raw[0] == b'<' && raw[1] == 0 {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(raw).into_owned()
     }
 }
 
 pub fn is_enabled() -> bool {
-    let Ok(output) = Command::new("schtasks.exe")
+    if let Ok(g) = ENABLED_CACHE.lock() {
+        if let Some((cached, at)) = *g {
+            if at.elapsed() < STATUS_CACHE_TTL {
+                return cached;
+            }
+        }
+    }
+    let enabled = match Command::new("schtasks.exe")
         .args(["/Query", "/TN", TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-    else {
-        return false;
+    {
+        Ok(output) if output.status.success() => {
+            let xml = decode_schtasks_xml(&output.stdout);
+            // Task Scheduler omits <Enabled>true</Enabled> (default) and explicitly emits
+            // <Enabled>false</Enabled> whenever the task or its logon trigger is disabled.
+            !xml.contains("<Enabled>false</Enabled>")
+        }
+        _ => false,
     };
-    if !output.status.success() {
-        return false;
-    }
-    let xml = decode_schtasks_xml(&output.stdout);
-    // Task Scheduler omits <Enabled>true</Enabled> (default) and explicitly emits
-    // <Enabled>false</Enabled> whenever the task or its logon trigger is disabled.
-    !xml.contains("<Enabled>false</Enabled>")
+    set_cached_enabled(enabled);
+    enabled
 }
 
 pub fn enable() -> Result<(), String> {
@@ -125,7 +150,7 @@ pub fn enable_with_elevation(elevated: bool) -> Result<(), String> {
     }
     std::fs::write(&tmp_xml, &bytes).map_err(|e| format!("write xml: {e}"))?;
 
-    let output = Command::new("schtasks.exe")
+    let res = Command::new("schtasks.exe")
         .args([
             "/Create",
             "/TN",
@@ -135,11 +160,12 @@ pub fn enable_with_elevation(elevated: bool) -> Result<(), String> {
             "/F",
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("schtasks: {e}"))?;
+        .output();
     let _ = std::fs::remove_file(&tmp_xml);
+    let output = res.map_err(|e| format!("schtasks: {e}"))?;
 
     if output.status.success() {
+        set_cached_enabled(true);
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
@@ -153,6 +179,7 @@ pub fn disable() -> Result<(), String> {
         .output()
         .map_err(|e| format!("schtasks: {e}"))?;
     if output.status.success() {
+        set_cached_enabled(false);
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())

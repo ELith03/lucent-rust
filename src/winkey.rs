@@ -11,12 +11,13 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT,
+    WM_SYSKEYDOWN,
 };
 
 // Default FALSE so pressing the Windows key opens the original Windows 11 Start Menu natively!
@@ -27,6 +28,8 @@ static NOTIFY_TOGGLE_MSG: AtomicU32 = AtomicU32::new(0);
 static NOTIFY_RESTORE_MSG: AtomicU32 = AtomicU32::new(0);
 static NOTIFY_OSD_MSG: AtomicU32 = AtomicU32::new(0);
 static OSD_PENDING: AtomicU32 = AtomicU32::new(0);
+static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
@@ -73,28 +76,52 @@ pub fn start(
     NOTIFY_RESTORE_MSG.store(emergency_restore_msg, Ordering::SeqCst);
     NOTIFY_OSD_MSG.store(osd_hotkey_msg, Ordering::SeqCst);
 
-    let _ = std::thread::Builder::new()
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    if HOOK_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
         .name("lucent-winkey".into())
         .spawn(|| unsafe {
+            // Force Win32 message queue creation BEFORE publishing HOOK_THREAD_ID
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                HOOK_STARTED.store(false, Ordering::SeqCst);
+                return;
+            }
             let hinst = GetModuleHandleW(null());
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0);
             if hook.is_null() {
                 HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+                HOOK_STARTED.store(false, Ordering::SeqCst);
                 return;
             }
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            while !STOP_REQUESTED.load(Ordering::SeqCst)
+                && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+            {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             UnhookWindowsHookEx(hook);
             HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            HOOK_STARTED.store(false, Ordering::SeqCst);
         });
+    if spawned.is_err() {
+        HOOK_STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Cleanly stops the keyboard hook thread and unhooks `WH_KEYBOARD_LL`.
 pub fn stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
     if tid != 0 {
         unsafe {
@@ -189,9 +216,28 @@ fn make_key_input(vk: u16, key_up: bool) -> INPUT {
     }
 }
 
-unsafe fn inject_key(vk: u16, key_up: bool) {
-    let input = make_key_input(vk, key_up);
-    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+unsafe fn inject_win_chord_start(win_vk: u16, key_vk: u16, scan: u16, extended: bool) {
+    let key_flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    let inputs = [
+        make_key_input(win_vk, false),
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: key_vk,
+                    wScan: scan,
+                    dwFlags: key_flags,
+                    time: 0,
+                    dwExtraInfo: 0x4C55_4352,
+                },
+            },
+        },
+    ];
+    SendInput(
+        inputs.len() as u32,
+        inputs.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
 }
 
 unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -255,7 +301,8 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let mut chord = WIN_CHORD.load(Ordering::Relaxed);
 
         // Recover cleanly if Win key-up was lost on a secure desktop (e.g., Win+L lock or UAC).
-        if down != 0 && (!is_win || (pressed && down != vk)) {
+        // Only check GetAsyncKeyState when `chord` is true (once Win was actually injected into Windows).
+        if down != 0 && chord && (!is_win || (pressed && down != vk)) {
             if (GetAsyncKeyState(down as i32) as u16 & 0x8000) == 0 {
                 WIN_DOWN.store(0, Ordering::Relaxed);
                 WIN_CHORD.store(false, Ordering::Relaxed);
@@ -296,10 +343,17 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             }
         }
 
-        // Another key pressed while Win is held -> replay held Win press immediately so Win+E, Win+V, Win+Shift+S work!
+        // Another key pressed while Win is held -> atomically inject [Win down, key down]
+        // in strict order and swallow the original second key so Win+E, Win+V, Win+Shift+S work reliably!
         if pressed && down != 0 && !chord {
             WIN_CHORD.store(true, Ordering::Relaxed);
-            inject_key(down as u16, false);
+            inject_win_chord_start(
+                down as u16,
+                vk as u16,
+                info.scanCode as u16,
+                (info.flags & LLKHF_EXTENDED) != 0,
+            );
+            return 1;
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)

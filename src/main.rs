@@ -31,7 +31,8 @@ use calendar::{
 use media::{MediaAction, MediaSnapshot};
 use osd::{OsdKind, OsdState};
 use render::{
-    ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test, clock_w_for_format,
+    ai_max_scroll, ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test,
+    clock_w_for_format,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
     magnify_scale, media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x,
     power_popup_hit_test,
@@ -89,7 +90,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     UpdateLayeredWindow, GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE,
     WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ENDSESSION,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
@@ -121,7 +122,7 @@ static LATEST_AI: OnceLock<Mutex<Vec<(usize, ProviderQuota)>>> = OnceLock::new()
 fn latest_ai_slot() -> &'static Mutex<Vec<(usize, ProviderQuota)>> {
     LATEST_AI.get_or_init(|| Mutex::new(Vec::new()))
 }
-const WM_CTRL_REFRESH: u32 = WM_USER + 12;
+const WM_CTRL_REFRESH: u32 = WM_USER + 14;
 const WM_SPEED_UPDATE: u32 = WM_USER + 13;
 const CTRL_OP_BT_MASK: usize = 0x4000_0000;
 const CTRL_OP_WIFI_MASK: usize = 0x8000_0000;
@@ -173,6 +174,7 @@ const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
 const TIMER_STATS_CLICK: usize = 10;
 const TIMER_MEDIA_EQ: usize = 12;
+const TIMER_OSD_HIDE: usize = 13;
 
 const CMD_TB_HIDDEN: usize = 2001;
 const CMD_TB_AUTOHIDE: usize = 2002;
@@ -519,14 +521,16 @@ struct DockApp {
     ai_page: AiPage,
     ai_hover: AiHit,
     ai_scroll: usize,
-    ai_gen: usize,
+    ai_gen: [usize; 4],
     tracking_ai_mouse: bool,
     ai_cfg: AiMonitorConfig,
     ai_auth: [AuthStatus; 4],
+    ai_cli_installed: [bool; 4],
     ai_quotas: [ProviderQuota; 4],
     grok_field: GrokField,
     grok_team_draft: String,
     grok_key_draft: String,
+    peek_timer_ms: u32,
 
     // Screen Time Today popup state (1 Hz AFK-aware active app tracker)
     usage_open: bool,
@@ -857,8 +861,7 @@ impl DockApp {
             if in_preview_or_bridge {
                 self.preview_last_hover = Instant::now();
             } else if self.preview_last_hover.elapsed().as_millis() > 260 {
-                self.stop_speed_test();
-        self.close_preview();
+                self.close_preview();
             }
         }
         if !self.auto_hide_dock {
@@ -961,6 +964,10 @@ impl DockApp {
             self.scales.insert(target, sc);
             let tsc = self.target_scales.remove(from_idx);
             self.target_scales.insert(target, tsc);
+            if self.scale_springs.len() == self.items.len() {
+                let sp = self.scale_springs.remove(from_idx);
+                self.scale_springs.insert(target, sp);
+            }
             if let Some(d) = self.drag.as_mut() {
                 d.cur_idx = target;
             }
@@ -978,6 +985,10 @@ impl DockApp {
                 self.scales.insert(to_idx, sc);
                 let tsc = self.target_scales.remove(from_idx);
                 self.target_scales.insert(to_idx, tsc);
+                if self.scale_springs.len() == self.items.len() {
+                    let sp = self.scale_springs.remove(from_idx);
+                    self.scale_springs.insert(to_idx, sp);
+                }
                 if let Some(d) = self.drag.as_mut() {
                     d.cur_idx = to_idx;
                 }
@@ -996,6 +1007,10 @@ impl DockApp {
             self.scales.insert(to_idx, sc);
             let tsc = self.target_scales.remove(from_idx);
             self.target_scales.insert(to_idx, tsc);
+            if self.scale_springs.len() == self.items.len() {
+                let sp = self.scale_springs.remove(from_idx);
+                self.scale_springs.insert(to_idx, sp);
+            }
             if let Some(d) = self.drag.as_mut() {
                 d.cur_idx = to_idx;
             }
@@ -1199,6 +1214,8 @@ impl DockApp {
                 self.close_usage();
                 self.close_winlist();
                 self.hide_media_pill_now();
+                self.hide_osd_now();
+                self.close_reminder_alert();
                 self.cancel_vol_click();
                 self.cancel_bat_click();
                 self.cancel_term_click();
@@ -1220,6 +1237,7 @@ impl DockApp {
         }
         // Re-evaluate floating media pill visibility (minimized/background-only + 4s pause grace)
         self.sync_media_pill_visibility();
+        self.sync_peek_timer();
 
         // Check timed reminders on 1 Hz poll (even while auto-hidden so alarms never miss!)
         if self.reminder_popups && !self.rem_open {
@@ -1302,6 +1320,49 @@ impl DockApp {
         }
     }
 
+    unsafe fn sync_peek_timer(&mut self) {
+        let want_ms = if self.auto_hide_dock
+            || (self.winlist_open && self.winlist_by_hover)
+            || (self.preview_open && self.preview_from_dock)
+        {
+            65
+        } else if self.floating_media_pill && (self.media.playing || self.media_pill_shown) {
+            280
+        } else {
+            0
+        };
+        if want_ms != self.peek_timer_ms {
+            self.peek_timer_ms = want_ms;
+            if want_ms == 0 {
+                KillTimer(self.dock_hwnd, TIMER_PEEK);
+            } else {
+                SetTimer(self.dock_hwnd, TIMER_PEEK, want_ms, None);
+            }
+        }
+    }
+
+    unsafe fn on_power_broadcast(&mut self) {
+        // Always check AC charger state even when the dock is auto-hidden so Charging OSD still triggers!
+        let snap = self.telemetry.read_with_format(self.clock_fmt, false);
+        if self.osd.initialized
+            && snap.battery_pct.is_some()
+            && snap.charging != self.osd.last_charging
+        {
+            let pct = snap.battery_pct.unwrap_or(100);
+            self.osd.last_charging = snap.charging;
+            self.sys.charging = snap.charging;
+            self.sys.battery_pct = snap.battery_pct;
+            self.show_osd(
+                OsdKind::Charging {
+                    plugged: snap.charging,
+                    pct,
+                },
+                1800,
+            );
+        }
+        self.refresh_data();
+    }
+
     unsafe fn handle_display_change(&mut self) {
         self.close_launcher();
         self.close_tray();
@@ -1318,6 +1379,52 @@ impl DockApp {
         if !self.is_fully_hidden() {
             self.redraw_dock();
             self.sync_dock_window(true);
+        }
+        if self.media_pill_shown {
+            self.redraw_media_pill();
+            SetWindowPos(
+                self.media_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if self.rem_open {
+            self.redraw_reminder();
+            SetWindowPos(
+                self.rem_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if self.osd_shown {
+            if let Some(kind) = self.osd.kind.clone() {
+                let ow = scale_px(OSD_W);
+                let oh = scale_px(OSD_H);
+                self.osd_dib.ensure(ow, oh);
+                if !self.osd_dib.bits.is_null() {
+                    let out =
+                        std::slice::from_raw_parts_mut(self.osd_dib.bits, (ow * oh * 4) as usize);
+                    render_osd_popup(out, &kind, &self.text);
+                }
+                self.sync_osd_window();
+                SetWindowPos(
+                    self.osd_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -1431,21 +1538,27 @@ impl DockApp {
             }
         }
 
-        // Dynamic-Island Floating OSD pill spring animation + auto-hide & DIB/cache free!
+        // Dynamic-Island Floating OSD pill spring animation + zero-CPU stationary hold + DIB/cache free!
         if self.osd.active {
             let (still_active, moved, just_finished) = self.osd.step(dt);
             if just_finished {
-                if self.osd_shown {
-                    self.osd_shown = false;
-                    ShowWindow(self.osd_hwnd, SW_HIDE);
-                }
-                self.osd_dib.destroy();
-                render::clear_osd_glass_cache();
+                self.hide_osd_now();
             } else if still_active {
                 if moved {
                     self.sync_osd_window();
                 }
-                settled = false;
+                if !self.osd.spring.is_settled() {
+                    settled = false;
+                } else if self.osd.spring.target > 0.5 {
+                    // Spring settled on screen: arm one-shot hide timer instead of spinning 60 Hz TIMER_ANIM!
+                    let rem_ms = self
+                        .osd
+                        .expires_at
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(16, 10_000) as u32;
+                    SetTimer(self.dock_hwnd, TIMER_OSD_HIDE, rem_ms, None);
+                }
             }
         }
 
@@ -1505,13 +1618,43 @@ impl DockApp {
         self.popup_anim_pos = target_pos;
         self.popup_spring = Spring::popup(0.18);
         self.popup_spring.set_target(1.0);
+        // Push initial translucent/offset frame BEFORE ShowWindow to eliminate the 1-frame opaque flash!
+        let t = self.popup_spring.pos;
+        let offset_y = ((1.0 - t) * scale_px(14) as f32).round() as i32;
+        let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let pos = Some((target_pos.0, target_pos.1 + offset_y));
+        match kind {
+            PopupAnimKind::Launcher => push_dib_alpha(self.launcher_hwnd, &self.launcher_dib, pos, alpha),
+            PopupAnimKind::Tray => push_dib_alpha(self.tray_hwnd, &self.tray_dib, pos, alpha),
+            PopupAnimKind::Power => push_dib_alpha(self.power_hwnd, &self.power_dib, pos, alpha),
+            PopupAnimKind::Control => push_dib_alpha(self.control_hwnd, &self.control_dib, pos, alpha),
+            PopupAnimKind::Calendar => push_dib_alpha(self.calendar_hwnd, &self.calendar_dib, pos, alpha),
+            PopupAnimKind::Ai => push_dib_alpha(self.ai_hwnd, &self.ai_dib, pos, alpha),
+            PopupAnimKind::Usage => push_dib_alpha(self.usage_hwnd, &self.usage_dib, pos, alpha),
+            PopupAnimKind::WinList => push_dib_alpha(self.winlist_hwnd, &self.winlist_dib, pos, alpha),
+            PopupAnimKind::None => {}
+        }
         self.start_anim();
+    }
+
+    unsafe fn hide_osd_now(&mut self) {
+        KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
+        self.osd.active = false;
+        self.osd.kind = None;
+        self.osd.spring.snap(0.0);
+        if self.osd_shown {
+            self.osd_shown = false;
+            ShowWindow(self.osd_hwnd, SW_HIDE);
+        }
+        self.osd_dib.destroy();
+        render::clear_osd_glass_cache();
     }
 
     unsafe fn show_osd(&mut self, kind: OsdKind, duration_ms: u64) {
         if self.dock_hidden_for_fullscreen {
             return;
         }
+        KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
         let same_content = self.osd_shown && self.osd.kind.as_ref() == Some(&kind);
         if !same_content {
             let ow = scale_px(OSD_W);
@@ -1529,6 +1672,15 @@ impl DockApp {
         }
         if !self.osd_shown {
             self.osd_shown = true;
+            SetWindowPos(
+                self.osd_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             ShowWindow(self.osd_hwnd, SW_SHOWNOACTIVATE);
         }
         self.start_anim();
@@ -1549,15 +1701,6 @@ impl DockApp {
         let slide = ((1.0 - t) * scale_px(18) as f32).round() as i32;
         let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
         push_dib_alpha(self.osd_hwnd, &self.osd_dib, Some((ox, base_y + slide)), alpha);
-        SetWindowPos(
-            self.osd_hwnd,
-            HWND_TOPMOST,
-            ox,
-            base_y + slide,
-            ow,
-            oh,
-            SWP_NOACTIVATE,
-        );
     }
 
     unsafe fn open_reminder_alert(&mut self, item: ReminderItem) {
@@ -1571,6 +1714,15 @@ impl DockApp {
         self.rem_spring = Spring::osd(0.0);
         self.rem_spring.set_target(1.0);
         self.redraw_reminder();
+        SetWindowPos(
+            self.rem_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         ShowWindow(self.rem_hwnd, SW_SHOWNOACTIVATE);
         if self.reminder_chime {
             play_system_chime();
@@ -1638,7 +1790,6 @@ impl DockApp {
         };
         let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
         push_dib_alpha(self.rem_hwnd, &self.rem_dib, Some((rx, ry)), alpha);
-        SetWindowPos(self.rem_hwnd, HWND_TOPMOST, rx, ry, rw, rh, SWP_NOACTIVATE);
     }
 
     unsafe fn close_reminder_alert(&mut self) {
@@ -1671,6 +1822,15 @@ impl DockApp {
         }
         self.redraw_media_pill();
         if !was_shown {
+            SetWindowPos(
+                self.media_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             ShowWindow(self.media_hwnd, SW_SHOWNOACTIVATE);
         }
         if self.media.playing {
@@ -1678,10 +1838,14 @@ impl DockApp {
         } else {
             KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         }
+        self.sync_peek_timer();
         self.start_anim();
     }
 
     unsafe fn hide_media_pill_now(&mut self) {
+        if self.media_seek_drag_ms.take().is_some() {
+            ReleaseCapture();
+        }
         if self.media_pill_shown {
             self.media_pill_shown = false;
             ShowWindow(self.media_hwnd, SW_HIDE);
@@ -1689,12 +1853,12 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         self.media_pill_hovered = false;
         self.media_pill_hover = MediaPillHit::None;
-        self.media_seek_drag_ms = None;
         self.tracking_media_mouse = false;
         self.media_reveal_spring.snap(0.0);
         self.media_expand_spring.snap(0.0);
         self.media_dib.destroy();
         render::clear_media_glass_cache();
+        self.sync_peek_timer();
     }
 
     unsafe fn redraw_media_pill(&mut self) {
@@ -1725,7 +1889,6 @@ impl DockApp {
             return;
         }
         let mw = scale_px(MEDIA_W);
-        let mh = scale_px(MEDIA_H);
         let sw = self.screen_rect.right - self.screen_rect.left;
         let mx = self.screen_rect.left + (sw - mw) / 2;
         let t = self.media_reveal_spring.pos;
@@ -1733,7 +1896,6 @@ impl DockApp {
         let my = self.screen_rect.top + scale_px(4) - slide;
         let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
         push_dib_alpha(self.media_hwnd, &self.media_dib, Some((mx, my)), alpha);
-        SetWindowPos(self.media_hwnd, HWND_TOPMOST, mx, my, mw, mh, SWP_NOACTIVATE);
     }
 
     /// Returns `true` when the user is actively looking at the media player or the exact playing browser tab
@@ -1854,18 +2016,26 @@ impl DockApp {
 
     unsafe fn on_media_snapshot_updated(&mut self, snap: MediaSnapshot) {
         let title_changed = snap.title != self.media.title;
+        let size_changed = snap.has_session != self.media.has_session;
+        let was_shown = self.media_pill_shown;
         self.media = snap;
         if title_changed && self.media.playing {
             self.media_dismissed_title = None;
         }
         if self.control_open && self.control_page == ControlPage::Main {
-            self.redraw_control(None);
+            if size_changed {
+                let _ = self.reposition_and_redraw_control();
+            } else {
+                self.redraw_control(None);
+            }
         }
         if !self.media.playing && self.media_pill_shown {
             self.media_paused_since.get_or_insert_with(Instant::now);
         }
         self.sync_media_pill_visibility();
-        if self.media_pill_shown {
+        self.sync_peek_timer();
+        // Avoid double redraw when sync_media_pill_visibility() just called show_media_pill()
+        if was_shown && self.media_pill_shown {
             self.redraw_media_pill();
         }
     }
@@ -1873,7 +2043,7 @@ impl DockApp {
     unsafe fn refresh_media_async(&mut self) {
         self.media_gen = self.media_gen.wrapping_add(1).max(1);
         let gen = self.media_gen;
-        let hwnd_raw = self.control_hwnd as isize;
+        let dock_raw = self.dock_hwnd as isize;
         let _ = std::thread::Builder::new()
             .name("lucent-media".into())
             .spawn(move || {
@@ -1881,14 +2051,13 @@ impl DockApp {
                 if let Ok(mut g) = latest_media_slot().lock() {
                     *g = snap;
                 }
-                PostMessageW(hwnd_raw as HWND, WM_MEDIA_READY, gen, 0);
+                PostMessageW(dock_raw as HWND, WM_MEDIA_READY, gen, 0);
             });
     }
 
     unsafe fn trigger_media_action(&mut self, action: MediaAction) {
         self.media_gen = self.media_gen.wrapping_add(1).max(1);
         let gen = self.media_gen;
-        let ctrl_raw = self.control_hwnd as isize;
         let dock_raw = self.dock_hwnd as isize;
         let _ = std::thread::Builder::new()
             .name("lucent-media-act".into())
@@ -1899,7 +2068,6 @@ impl DockApp {
                 if let Ok(mut g) = latest_media_slot().lock() {
                     *g = snap;
                 }
-                PostMessageW(ctrl_raw as HWND, WM_MEDIA_READY, gen, 0);
                 PostMessageW(dock_raw as HWND, WM_MEDIA_READY, gen, 0);
             });
     }
@@ -1954,9 +2122,9 @@ impl DockApp {
             SWP_NOACTIVATE,
         );
         self.redraw_launcher(Some((lx, ly)));
+        self.start_popup_spring(PopupAnimKind::Launcher, (lx, ly));
         ShowWindow(self.launcher_hwnd, SW_SHOW);
         SetForegroundWindow(self.launcher_hwnd);
-        self.start_popup_spring(PopupAnimKind::Launcher, (lx, ly));
         self.redraw_dock();
     }
 
@@ -2015,9 +2183,9 @@ impl DockApp {
 
         SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
         self.redraw_tray(Some((tx, ty)));
+        self.start_popup_spring(PopupAnimKind::Tray, (tx, ty));
         ShowWindow(self.tray_hwnd, SW_SHOW);
         SetForegroundWindow(self.tray_hwnd);
-        self.start_popup_spring(PopupAnimKind::Tray, (tx, ty));
         self.redraw_dock();
     }
 
@@ -2111,9 +2279,9 @@ impl DockApp {
             SWP_NOACTIVATE,
         );
         self.redraw_power(Some((px, py)));
+        self.start_popup_spring(PopupAnimKind::Power, (px, py));
         ShowWindow(self.power_hwnd, SW_SHOW);
         SetForegroundWindow(self.power_hwnd);
-        self.start_popup_spring(PopupAnimKind::Power, (px, py));
         self.redraw_dock();
     }
 
@@ -2288,9 +2456,9 @@ impl DockApp {
         self.dock_slide_spring.snap(0.0);
 
         let pos = self.reposition_and_redraw_control();
+        self.start_popup_spring(PopupAnimKind::Control, pos);
         ShowWindow(self.control_hwnd, SW_SHOW);
         SetForegroundWindow(self.control_hwnd);
-        self.start_popup_spring(PopupAnimKind::Control, pos);
         self.redraw_dock();
     }
 
@@ -2585,9 +2753,9 @@ impl DockApp {
             SWP_NOACTIVATE,
         );
         self.redraw_calendar(Some((cx, cy)));
+        self.start_popup_spring(PopupAnimKind::Calendar, (cx, cy));
         ShowWindow(self.calendar_hwnd, SW_SHOW);
         SetForegroundWindow(self.calendar_hwnd);
-        self.start_popup_spring(PopupAnimKind::Calendar, (cx, cy));
         self.redraw_dock();
     }
 
@@ -2718,17 +2886,19 @@ impl DockApp {
     fn refresh_ai_auth_badges(&mut self) {
         for p in AiProvider::ALL {
             self.ai_auth[p.idx()] = aimonitor::detect_auth(p, &self.ai_cfg);
+            self.ai_cli_installed[p.idx()] = aimonitor::cli_installed(p);
         }
     }
 
-    unsafe fn refresh_ai_providers(&mut self, force: bool) {
+    unsafe fn refresh_ai_providers(&mut self, force: bool) -> bool {
+        if force {
+            aimonitor::invalidate_cli_cache();
+        }
         self.refresh_ai_auth_badges();
         let enabled = self.ai_cfg.enabled_providers();
         if enabled.is_empty() {
-            return;
+            return false;
         }
-        self.ai_gen = self.ai_gen.wrapping_add(1).max(1);
-        let gen = self.ai_gen;
         let hwnd_raw = self.ai_hwnd as isize;
         let mut any_started = false;
 
@@ -2737,6 +2907,10 @@ impl DockApp {
             // Skip collapsed (shrunk) providers completely — zero CLI spawns & zero network calls!
             if self.ai_cfg.collapsed[idx] {
                 self.ai_quotas[idx].loading = false;
+                continue;
+            }
+            // Don't double-spawn an already in-flight fetch unless explicitly forced!
+            if self.ai_quotas[idx].loading && !force {
                 continue;
             }
             let min_age_secs = if p == AiProvider::Claude {
@@ -2750,9 +2924,11 @@ impl DockApp {
                 .fetched_at
                 .map(|t| t.elapsed().as_secs() < min_age_secs)
                 .unwrap_or(false);
-            if fresh && !self.ai_quotas[idx].loading {
+            if fresh {
                 continue;
             }
+            self.ai_gen[idx] = self.ai_gen[idx].wrapping_add(1).max(1);
+            let gen = self.ai_gen[idx];
             self.ai_quotas[idx].loading = true;
             self.ai_quotas[idx].error = None;
             any_started = true;
@@ -2772,6 +2948,7 @@ impl DockApp {
         if any_started && self.ai_open {
             self.redraw_ai(None);
         }
+        any_started
     }
 
     unsafe fn open_ai(&mut self) {
@@ -2814,13 +2991,13 @@ impl DockApp {
 
         SetWindowPos(self.ai_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_ai(Some((cx, cy)));
+        self.start_popup_spring(PopupAnimKind::Ai, (cx, cy));
         ShowWindow(self.ai_hwnd, SW_SHOW);
         SetForegroundWindow(self.ai_hwnd);
-        self.start_popup_spring(PopupAnimKind::Ai, (cx, cy));
         self.redraw_dock();
 
         if self.ai_page == AiPage::Monitor {
-            self.refresh_ai_providers(false);
+            let _ = self.refresh_ai_providers(false);
         }
     }
 
@@ -2852,6 +3029,7 @@ impl DockApp {
             self.ai_page,
             &self.ai_cfg,
             self.ai_auth,
+            self.ai_cli_installed,
             &self.ai_quotas,
             self.ai_scroll,
             self.grok_field,
@@ -2905,9 +3083,9 @@ impl DockApp {
 
         SetWindowPos(self.usage_hwnd, HWND_TOPMOST, ux, uy, uw, uh, SWP_NOACTIVATE);
         self.redraw_usage(Some((ux, uy)));
+        self.start_popup_spring(PopupAnimKind::Usage, (ux, uy));
         ShowWindow(self.usage_hwnd, SW_SHOW);
         SetForegroundWindow(self.usage_hwnd);
-        self.start_popup_spring(PopupAnimKind::Usage, (ux, uy));
         self.redraw_dock();
     }
 
@@ -2974,13 +3152,14 @@ impl DockApp {
 
         self.reposition_and_redraw_winlist(app_idx);
         let pos = (self.winlist_rect.0, self.winlist_rect.1);
+        self.start_popup_spring(PopupAnimKind::WinList, pos);
         if by_hover {
             ShowWindow(self.winlist_hwnd, SW_SHOWNOACTIVATE);
         } else {
             ShowWindow(self.winlist_hwnd, SW_SHOW);
             SetForegroundWindow(self.winlist_hwnd);
         }
-        self.start_popup_spring(PopupAnimKind::WinList, pos);
+        self.sync_peek_timer();
         self.redraw_dock();
     }
 
@@ -3013,6 +3192,7 @@ impl DockApp {
         ShowWindow(self.winlist_hwnd, SW_HIDE);
         self.winlist_dib.destroy();
         self.maybe_clear_popup_cache();
+        self.sync_peek_timer();
         self.redraw_dock();
     }
 
@@ -3144,6 +3324,7 @@ impl DockApp {
         SetWindowPos(self.preview_hwnd, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE);
         ShowWindow(self.preview_hwnd, SW_SHOWNOACTIVATE);
         InvalidateRect(self.preview_hwnd, null(), 0);
+        self.sync_peek_timer();
         if from_dock != was_dock_prev {
             self.redraw_dock();
         }
@@ -3222,6 +3403,7 @@ impl DockApp {
                 ShowWindow(self.preview_hwnd, SW_HIDE);
             }
             self.preview_hdr_dib.destroy();
+            self.sync_peek_timer();
             if was_from_dock && self.dock_shown {
                 self.redraw_dock();
             }
@@ -3426,6 +3608,7 @@ impl DockApp {
                 self.auto_hide_dock = !self.auto_hide_dock;
                 self.save_settings();
                 self.last_dock_active = Instant::now();
+                self.sync_peek_timer();
                 if !self.auto_hide_dock {
                     self.dock_slide_target = 0.0;
                     self.start_anim();
@@ -3493,6 +3676,7 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
         KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
+        KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
         media::stop_media_watcher();
         self.screentime.save();
         self.stop_speed_test();
@@ -4001,12 +4185,15 @@ unsafe extern "system" fn calendar_wnd_proc(
                         .list(app.calendar_selected)
                         .len()
                         .saturating_sub(3);
-                    if delta > 0 {
-                        app.calendar_rem_scroll = app.calendar_rem_scroll.saturating_sub(1);
-                    } else if app.calendar_rem_scroll < max_scroll {
-                        app.calendar_rem_scroll += 1;
+                    let next = if delta > 0 {
+                        app.calendar_rem_scroll.saturating_sub(1)
+                    } else {
+                        (app.calendar_rem_scroll + 1).min(max_scroll)
+                    };
+                    if next != app.calendar_rem_scroll {
+                        app.calendar_rem_scroll = next;
+                        app.redraw_calendar(None);
                     }
-                    app.redraw_calendar(None);
                 } else if (464..=526).contains(&local_y) {
                     // Fine ±1 min Focus duration adjustment via mouse wheel!
                     app.focus_timer.adjust_mins(if delta > 0 { 1 } else { -1 });
@@ -4120,6 +4307,15 @@ unsafe extern "system" fn calendar_wnd_proc(
                     rem_count,
                     app.calendar_rem_scroll,
                 );
+                // Resolve clicked reminder's stable ID BEFORE committing any draft (which re-sorts the list!)
+                let clicked_rem_id = match hit {
+                    CalendarHit::ReminderToggle(idx) | CalendarHit::ReminderDelete(idx) => app
+                        .calendar_notes
+                        .list(app.calendar_selected)
+                        .get(idx)
+                        .map(|r| r.id),
+                    _ => None,
+                };
 
                 // Clicking anywhere outside the reminder box & quick time chip commits an in-progress draft cleanly
                 if app.calendar_note_editing
@@ -4196,13 +4392,17 @@ unsafe extern "system" fn calendar_wnd_proc(
                         }
                         CalPostAction::None
                     }
-                    CalendarHit::ReminderToggle(idx) => {
-                        app.calendar_notes.toggle_done(app.calendar_selected, idx);
+                    CalendarHit::ReminderToggle(_) => {
+                        if let Some(id) = clicked_rem_id {
+                            app.calendar_notes.toggle_done_by_id(app.calendar_selected, id);
+                        }
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
-                    CalendarHit::ReminderDelete(idx) => {
-                        app.calendar_notes.remove_at(app.calendar_selected, idx);
+                    CalendarHit::ReminderDelete(_) => {
+                        if let Some(id) = clicked_rem_id {
+                            app.calendar_notes.remove_by_id(app.calendar_selected, id);
+                        }
                         app.calendar_hover = CalendarHit::None;
                         app.redraw_calendar(None);
                         CalPostAction::None
@@ -4391,14 +4591,18 @@ unsafe extern "system" fn ai_wnd_proc(
             with_app(|app| {
                 let mut changed = false;
                 for (gen, q) in drained {
-                    if gen == app.ai_gen {
-                        let idx = q.provider.idx();
+                    let idx = q.provider.idx();
+                    if gen == app.ai_gen[idx] {
                         app.ai_quotas[idx] = q;
                         changed = true;
                     }
                 }
-                if changed && app.ai_open {
-                    app.redraw_ai(None);
+                if changed {
+                    let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
+                    app.ai_scroll = app.ai_scroll.min(max_sc);
+                    if app.ai_open {
+                        app.redraw_ai(None);
+                    }
                 }
             });
             return 0;
@@ -4428,19 +4632,21 @@ unsafe extern "system" fn ai_wnd_proc(
                                 app.grok_field = GrokField::MgmtKey;
                                 app.redraw_ai(None);
                             } else {
-                                app.ai_cfg.xai_team_id = app.grok_team_draft.trim().to_string();
-                                app.ai_cfg.xai_mgmt_key = app.grok_key_draft.trim().to_string();
-                                if !app.ai_cfg.xai_team_id.is_empty()
-                                    && !app.ai_cfg.xai_mgmt_key.is_empty()
-                                {
+                                let t = app.grok_team_draft.trim().to_string();
+                                let k = app.grok_key_draft.trim().to_string();
+                                if !t.is_empty() && !k.is_empty() {
+                                    app.ai_cfg.xai_team_id = t;
+                                    app.ai_cfg.xai_mgmt_key = k;
                                     app.ai_cfg.enabled[AiProvider::Grok.idx()] = true;
                                     aimonitor::save_config(&app.ai_cfg);
                                     app.refresh_ai_auth_badges();
                                     app.grok_field = GrokField::None;
                                     app.ai_page = AiPage::Monitor;
+                                    app.ai_scroll = 0;
                                     app.ai_hover = AiHit::None;
-                                    app.redraw_ai(None);
-                                    app.refresh_ai_providers(true);
+                                    if !app.refresh_ai_providers(true) {
+                                        app.redraw_ai(None);
+                                    }
                                 }
                             }
                         }
@@ -4474,8 +4680,11 @@ unsafe extern "system" fn ai_wnd_proc(
                         }
                         AiPage::Setup if app.ai_cfg.any_enabled() => {
                             app.ai_page = AiPage::Monitor;
+                            app.ai_scroll = 0;
                             app.ai_hover = AiHit::None;
-                            app.redraw_ai(None);
+                            if !app.refresh_ai_providers(false) {
+                                app.redraw_ai(None);
+                            }
                         }
                         _ => app.close_ai(),
                     }
@@ -4510,8 +4719,7 @@ unsafe extern "system" fn ai_wnd_proc(
             let delta = ((wparam >> 16) as u16 as i16) as i32;
             with_app(|app| {
                 if app.ai_page == AiPage::Monitor {
-                    let count = app.ai_cfg.enabled_providers().len();
-                    let max_sc = count.saturating_sub(1);
+                    let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
                     let next = if delta > 0 {
                         app.ai_scroll.saturating_sub(1)
                     } else {
@@ -4592,7 +4800,7 @@ unsafe extern "system" fn ai_wnd_proc(
                 );
                 match hit {
                     AiHit::RefreshBtn => {
-                        app.refresh_ai_providers(true);
+                        let _ = app.refresh_ai_providers(true);
                     }
                     AiHit::SetupBtn => {
                         app.refresh_ai_auth_badges();
@@ -4601,6 +4809,7 @@ unsafe extern "system" fn ai_wnd_proc(
                         app.redraw_ai(None);
                     }
                     AiHit::BackBtn => {
+                        let mut redrawn = false;
                         match app.ai_page {
                             AiPage::GrokConfig => {
                                 app.ai_page = AiPage::Setup;
@@ -4609,20 +4818,23 @@ unsafe extern "system" fn ai_wnd_proc(
                             AiPage::Setup if app.ai_cfg.any_enabled() => {
                                 app.ai_page = AiPage::Monitor;
                                 app.ai_scroll = 0;
-                                app.refresh_ai_providers(false);
+                                redrawn = app.refresh_ai_providers(false);
                             }
                             _ => {}
                         }
                         app.ai_hover = AiHit::None;
-                        app.redraw_ai(None);
+                        if !redrawn {
+                            app.redraw_ai(None);
+                        }
                     }
                     AiHit::DoneSetupBtn => {
                         if app.ai_cfg.any_enabled() {
                             app.ai_page = AiPage::Monitor;
                             app.ai_scroll = 0;
                             app.ai_hover = AiHit::None;
-                            app.redraw_ai(None);
-                            app.refresh_ai_providers(false);
+                            if !app.refresh_ai_providers(false) {
+                                app.redraw_ai(None);
+                            }
                         }
                     }
                     AiHit::ToggleCollapse(p) => {
@@ -4632,10 +4844,11 @@ unsafe extern "system" fn ai_wnd_proc(
                         aimonitor::save_config(&app.ai_cfg);
                         if now_collapsed {
                             app.ai_quotas[idx].loading = false;
+                            let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
+                            app.ai_scroll = app.ai_scroll.min(max_sc);
                             app.redraw_ai(None);
-                        } else {
+                        } else if !app.refresh_ai_providers(false) {
                             app.redraw_ai(None);
-                            app.refresh_ai_providers(false);
                         }
                     }
                     AiHit::SetupToggle(p) => {
@@ -4700,8 +4913,9 @@ unsafe extern "system" fn ai_wnd_proc(
                             app.ai_page = AiPage::Monitor;
                             app.ai_scroll = 0;
                             app.ai_hover = AiHit::None;
-                            app.redraw_ai(None);
-                            app.refresh_ai_providers(true);
+                            if !app.refresh_ai_providers(true) {
+                                app.redraw_ai(None);
+                            }
                         }
                     }
                     AiHit::None => {}
@@ -4888,7 +5102,7 @@ unsafe extern "system" fn rem_wnd_proc(
                             app.redraw_calendar(None);
                         }
                     }
-                    ReminderPopupHit::Dismiss => {
+                    ReminderPopupHit::Close | ReminderPopupHit::Dismiss => {
                         app.close_reminder_alert();
                     }
                     ReminderPopupHit::None => {}
@@ -4965,6 +5179,23 @@ unsafe extern "system" fn media_wnd_proc(
         WM_CAPTURECHANGED => {
             with_app(|app| {
                 if app.media_seek_drag_ms.take().is_some() && app.media_pill_shown {
+                    // Check if pointer left the pill during seek drag so it doesn't stay stuck expanded!
+                    let mut pt: POINT = std::mem::zeroed();
+                    let mut wr: RECT = std::mem::zeroed();
+                    let still_inside = if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 {
+                        let lx = to_logical_f32(pt.x - wr.left);
+                        let ly = to_logical_f32(pt.y - wr.top);
+                        let r = media_pill_active_rect(app.media_expand_spring.pos);
+                        lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
+                    } else {
+                        false
+                    };
+                    if !still_inside {
+                        app.media_pill_hovered = false;
+                        app.media_pill_hover = MediaPillHit::None;
+                        app.media_expand_spring.set_target(0.0);
+                        app.start_anim();
+                    }
                     app.redraw_media_pill();
                 }
             });
@@ -5065,6 +5296,27 @@ unsafe extern "system" fn media_wnd_proc(
             .unwrap_or(false);
             if finished_seek {
                 ReleaseCapture();
+                with_app(|app| {
+                    let mut pt: POINT = std::mem::zeroed();
+                    let mut wr: RECT = std::mem::zeroed();
+                    let still_inside = if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 {
+                        let lx = to_logical_f32(pt.x - wr.left);
+                        let ly = to_logical_f32(pt.y - wr.top);
+                        let r = media_pill_active_rect(app.media_expand_spring.pos);
+                        lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
+                    } else {
+                        false
+                    };
+                    if !still_inside {
+                        app.media_pill_hovered = false;
+                        app.media_pill_hover = MediaPillHit::None;
+                        app.media_expand_spring.set_target(0.0);
+                        app.start_anim();
+                        if app.media_pill_shown {
+                            app.redraw_media_pill();
+                        }
+                    }
+                });
                 return 0;
             }
 
@@ -5439,28 +5691,6 @@ unsafe extern "system" fn control_wnd_proc(
                     }
                 });
             }
-            return 0;
-        }
-
-        WM_MEDIA_READY => {
-            with_app(|app| {
-                if wparam == app.media_gen {
-                    let next = latest_media_slot()
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let size_changed = next.has_session != app.media.has_session;
-                    let content_changed = next != app.media;
-                    app.media = next;
-                    if app.control_open && app.control_page == ControlPage::Main {
-                        if size_changed {
-                            let _ = app.reposition_and_redraw_control();
-                        } else if content_changed {
-                            app.redraw_control(None);
-                        }
-                    }
-                }
-            });
             return 0;
         }
 
@@ -6273,7 +6503,7 @@ unsafe extern "system" fn dock_wnd_proc(
 
         WM_POWERBROADCAST => {
             taskbar::enforce_hidden();
-            with_app(|app| app.refresh_data());
+            with_app(|app| app.on_power_broadcast());
             return 1;
         }
 
@@ -6738,6 +6968,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.auto_hide_dock = !app.auto_hide_dock;
                         app.save_settings();
                         app.last_dock_active = Instant::now();
+                        app.sync_peek_timer();
                         if !app.auto_hide_dock {
                             app.dock_slide_target = 0.0;
                             app.start_anim();
@@ -6937,10 +7168,25 @@ unsafe extern "system" fn dock_wnd_proc(
                 with_app(|app| app.refresh_data());
             } else if wparam == TIMER_PEEK {
                 with_app(|app| {
-                    app.check_auto_hide();
-                    app.media_fg_ticks = app.media_fg_ticks.wrapping_add(1);
-                    if app.media_fg_ticks % 4 == 0 && app.floating_media_pill && app.media.has_session {
+                    if app.peek_timer_ms <= 100 {
+                        app.check_auto_hide();
+                        app.media_fg_ticks = app.media_fg_ticks.wrapping_add(1);
+                        if app.media_fg_ticks % 4 == 0
+                            && app.floating_media_pill
+                            && (app.media.playing || app.media_pill_shown)
+                        {
+                            app.sync_media_pill_visibility();
+                        }
+                    } else if app.floating_media_pill && (app.media.playing || app.media_pill_shown)
+                    {
                         app.sync_media_pill_visibility();
+                    }
+                });
+            } else if wparam == TIMER_OSD_HIDE {
+                KillTimer(hwnd, TIMER_OSD_HIDE);
+                with_app(|app| {
+                    if app.osd.active {
+                        app.start_anim();
                     }
                 });
             } else if wparam == TIMER_VOL_CLICK {
@@ -7043,7 +7289,8 @@ unsafe extern "system" fn dock_wnd_proc(
             } else if wparam == TIMER_MEDIA_EQ {
                 with_app(|app| {
                     if app.media_pill_shown && app.media.playing {
-                        app.media_eq_phase += 0.72;
+                        app.media_eq_phase =
+                            (app.media_eq_phase + 0.72) % (std::f32::consts::TAU * 20.0);
                         app.redraw_media_pill();
                     } else {
                         KillTimer(hwnd, TIMER_MEDIA_EQ);
@@ -7952,10 +8199,11 @@ fn main() {
                 ai_page: AiPage::Monitor,
                 ai_hover: AiHit::None,
                 ai_scroll: 0,
-                ai_gen: 0,
+                ai_gen: [0; 4],
                 tracking_ai_mouse: false,
                 ai_cfg: aimonitor::load_config(),
                 ai_auth: [AuthStatus::Missing; 4],
+                ai_cli_installed: [true; 4],
                 ai_quotas: [
                     ProviderQuota::empty(AiProvider::Codex),
                     ProviderQuota::empty(AiProvider::Antigravity),
@@ -7965,6 +8213,7 @@ fn main() {
                 grok_field: GrokField::None,
                 grok_team_draft: String::new(),
                 grok_key_draft: String::new(),
+                peek_timer_ms: 0,
                 usage_open: false,
                 last_usage_close: Instant::now() - std::time::Duration::from_secs(5),
                 usage_hover: UsageHit::None,
@@ -8016,9 +8265,9 @@ fn main() {
 
         with_app(|app| app.redraw_dock());
 
-        // Gentle 1 Hz poll for live clock/stats/apps + crisp 65 ms edge-peek watcher for instant auto-hide
+        // Gentle 1 Hz poll for live clock/stats/apps + adaptive edge-peek timer (0 Hz when pinned & idle!)
         SetTimer(dock_hwnd, TIMER_POLL, 1000, None);
-        SetTimer(dock_hwnd, TIMER_PEEK, 65, None);
+        with_app(|app| app.sync_peek_timer());
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -8669,6 +8918,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             AiPage::Monitor,
             &demo_ai_cfg,
             demo_ai_auth,
+            [true, true, true, true],
             &demo_ai_quotas,
             0,
             GrokField::None,
@@ -8682,6 +8932,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             AiPage::Setup,
             &demo_ai_cfg,
             demo_ai_auth,
+            [true, true, false, true],
             &demo_ai_quotas,
             0,
             GrokField::None,

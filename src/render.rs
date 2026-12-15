@@ -349,7 +349,10 @@ impl std::fmt::Write for StackStr {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let avail = self.buf.len().saturating_sub(self.len);
         let bytes = s.as_bytes();
-        let n = bytes.len().min(avail);
+        let mut n = bytes.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
         self.len += n;
         Ok(())
@@ -2159,7 +2162,15 @@ pub unsafe fn render_dock(
     }
 
     // 7. Floating Tooltip Label Pill right above the hovered item (never clips, overflows, or panics!)
-    if !launcher_open && !tray_open && !power_open && !control_open && !winlist_open {
+    if !launcher_open
+        && !tray_open
+        && !power_open
+        && !control_open
+        && !calendar_open
+        && !ai_open
+        && !usage_open
+        && !winlist_open
+    {
         if let Some((tip_cx, label)) = tooltip {
             let (lw, lh) = text.measure(text.font_small_10, label);
             let max_tip_w = (cw as f32 - 12.0).max(24.0);
@@ -7439,6 +7450,31 @@ fn ai_remaining_bar_color(rem_pct: f32, accent: [u8; 4]) -> [u8; 4] {
     }
 }
 
+pub fn ai_max_scroll(cfg: &AiMonitorConfig, quotas: &[ProviderQuota; 4]) -> usize {
+    let enabled = cfg.enabled_providers();
+    if enabled.len() <= 1 {
+        return 0;
+    }
+    let mut s = 0usize;
+    while s + 1 < enabled.len() {
+        let mut cy = 66.0f32;
+        let mut fits_all = true;
+        for (k, p) in enabled.iter().copied().skip(s).enumerate() {
+            let h = ai_card_height(&quotas[p.idx()], cfg.collapsed[p.idx()]);
+            if cy + h > 408.0 && k > 0 {
+                fits_all = false;
+                break;
+            }
+            cy += h + 8.0;
+        }
+        if fits_all {
+            break;
+        }
+        s += 1;
+    }
+    s
+}
+
 pub fn ai_popup_hit_test(
     x: i32,
     y: i32,
@@ -7455,6 +7491,7 @@ pub fn ai_popup_hit_test(
             if cal_hit_rect(x, y, ai_setup_btn_rect()) {
                 return AiHit::SetupBtn;
             }
+            let scroll = scroll.min(ai_max_scroll(cfg, quotas));
             let enabled = cfg.enabled_providers();
             let mut cy = 66.0f32;
             let mut drawn = 0usize;
@@ -7527,6 +7564,7 @@ pub unsafe fn render_ai_popup(
     page: AiPage,
     cfg: &AiMonitorConfig,
     auth_states: [AuthStatus; 4],
+    cli_installed: [bool; 4],
     quotas: &[ProviderQuota; 4],
     scroll: usize,
     grok_field: GrokField,
@@ -7593,6 +7631,7 @@ pub unsafe fn render_ai_popup(
 
             fill_rrect(dst, cw, ch, 24.0, 56.0, 312.0, 1.0, 0.5, [255, 255, 255, 24]);
 
+            let scroll = scroll.min(ai_max_scroll(cfg, quotas));
             let enabled = cfg.enabled_providers();
             let mut cy = 66.0f32;
             let mut drawn = 0usize;
@@ -7741,7 +7780,7 @@ pub unsafe fn render_ai_popup(
                             text.font_small_10,
                             if p == AiProvider::Grok {
                                 "Configure"
-                            } else if !crate::aimonitor::cli_installed(p) {
+                            } else if !cli_installed[p.idx()] {
                                 "Install"
                             } else {
                                 "Login"
@@ -7947,7 +7986,7 @@ pub unsafe fn render_ai_popup(
                     "API Key"
                 } else if det {
                     "Relogin"
-                } else if !crate::aimonitor::cli_installed(p) {
+                } else if !cli_installed[p.idx()] {
                     "Install"
                 } else {
                     "Login"
@@ -8372,6 +8411,7 @@ const REM_PAD: i32 = 10;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ReminderPopupHit {
     None,
+    Close,
     Done,
     Snooze,
     Dismiss,
@@ -8391,7 +8431,10 @@ fn rem_dismiss_rect() -> [f32; 4] {
 }
 
 pub fn reminder_popup_hit_test(x: i32, y: i32) -> ReminderPopupHit {
-    if cal_hit_rect(x, y, rem_close_rect()) || cal_hit_rect(x, y, rem_dismiss_rect()) {
+    if cal_hit_rect(x, y, rem_close_rect()) {
+        return ReminderPopupHit::Close;
+    }
+    if cal_hit_rect(x, y, rem_dismiss_rect()) {
         return ReminderPopupHit::Dismiss;
     }
     if cal_hit_rect(x, y, rem_done_rect()) {
@@ -8473,7 +8516,7 @@ pub unsafe fn render_reminder_popup(
 
     // Top-right close `×`
     let rc = rem_close_rect();
-    let close_hov = hover == ReminderPopupHit::Dismiss;
+    let close_hov = hover == ReminderPopupHit::Close;
     if close_hov {
         fill_rrect(dst, cw, ch, rc[0], rc[1], rc[2], rc[3], 7.0, [255, 255, 255, 28]);
     }

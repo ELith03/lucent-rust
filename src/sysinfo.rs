@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -385,7 +385,10 @@ impl Telemetry {
                 &mut device,
             );
             if hr_dev < 0 || device.is_null() {
-                cache.clear_endpoint();
+                cache.release_all();
+                if attempt == 0 {
+                    continue;
+                }
                 return None;
             }
 
@@ -748,7 +751,17 @@ pub fn read_brightness(ac_power: bool) -> Option<u32> {
         );
         CloseHandle(h);
         if ok != 0 && ret >= 3 {
-            let val = if ac_power { db.ac_pct } else { db.dc_pct };
+            let val = match db.policy {
+                1 => db.ac_pct,
+                2 => db.dc_pct,
+                _ => {
+                    if ac_power {
+                        db.ac_pct
+                    } else {
+                        db.dc_pct
+                    }
+                }
+            };
             Some((val as u32).min(100))
         } else {
             None
@@ -965,7 +978,7 @@ fn read_night_light_blob() -> Option<Vec<u8>> {
 }
 
 fn is_night_light_blob_on(data: &[u8]) -> bool {
-    data.len() >= 25 && (data[18] == 0x15 || (data[23] == 0x10 && data[24] == 0x00))
+    data.len() >= 25 && data[23] == 0x10 && data[24] == 0x00
 }
 
 /// Reads live Windows 11 Night Light state directly from HKCU (~0.02 ms).
@@ -1320,6 +1333,28 @@ unsafe fn read_bt_batteries() -> Vec<(String, u8)> {
     found
 }
 
+unsafe fn wlan_interface_slice<'a>(
+    list: *const WlanInterfaceInfoList,
+) -> &'a [WlanInterfaceInfo] {
+    let count = (*list).num_items as usize;
+    if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*list).info) as *const WlanInterfaceInfo,
+            count,
+        )
+    }
+}
+
+fn select_primary_wlan_interface(infos: &[WlanInterfaceInfo]) -> Option<&WlanInterfaceInfo> {
+    infos
+        .iter()
+        .find(|i| i.state == 1) // connected
+        .or_else(|| infos.iter().find(|i| i.state != 0)) // ready/disconnected
+        .or_else(|| infos.first())
+}
+
 /// Reads live Wi-Fi connection state & SSID directly via `wlanapi.dll` (called on popup open only).
 pub fn read_wifi_state() -> (bool, String) {
     let Some(wp) = wlan_procs() else {
@@ -1335,8 +1370,7 @@ pub fn read_wifi_state() -> (bool, String) {
         let mut list: *mut WlanInterfaceInfoList = null_mut();
         let mut result = (false, String::new());
         if (wp.enum_ifs)(handle, null_mut(), &mut list) == 0 && !list.is_null() {
-            let count = (*list).num_items as usize;
-            let infos = std::slice::from_raw_parts((*list).info.as_ptr(), count);
+            let infos = wlan_interface_slice(list);
             for info in infos {
                 if info.state == 1 {
                     let mut data_sz: u32 = 0;
@@ -1354,13 +1388,17 @@ pub fn read_wifi_state() -> (bool, String) {
                     ) == 0
                         && !data_ptr.is_null()
                     {
-                        let attr = &*(data_ptr as *const WlanConnectionAttributes);
-                        let slen = (attr.assoc.dot11_ssid.len as usize).min(32);
-                        let ssid = String::from_utf8_lossy(&attr.assoc.dot11_ssid.ssid[..slen])
-                            .trim()
-                            .to_string();
+                        if (data_sz as usize) >= std::mem::size_of::<WlanConnectionAttributes>() {
+                            let attr = &*(data_ptr as *const WlanConnectionAttributes);
+                            let slen = (attr.assoc.dot11_ssid.len as usize).min(32);
+                            let ssid = String::from_utf8_lossy(&attr.assoc.dot11_ssid.ssid[..slen])
+                                .trim()
+                                .to_string();
+                            result = (true, ssid);
+                        } else {
+                            result = (true, String::new());
+                        }
                         (wp.free)(data_ptr);
-                        result = (true, ssid);
                         break;
                     } else {
                         result = (true, String::new());
@@ -1463,19 +1501,35 @@ unsafe fn winrt_wait_async(op: *mut c_void, max_ms: u32) -> bool {
 
 unsafe fn with_radio_statics<R>(f: impl FnOnce(*mut c_void) -> R) -> Option<R> {
     let cb = combase_procs()?;
+    // Worker threads (e.g., `lucent-radio`) may not have COM/WinRT initialized yet!
+    let hr_co = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+    let co_owned = hr_co >= 0;
+    if hr_co < 0 && hr_co != RPC_E_CHANGED_MODE {
+        return None;
+    }
+
     let cls = wide_z("Windows.Devices.Radios.Radio");
     let mut hstr: *mut c_void = null_mut();
     if (cb.create_hstr)(cls.as_ptr(), (cls.len() - 1) as u32, &mut hstr) < 0 || hstr.is_null() {
+        if co_owned {
+            CoUninitialize();
+        }
         return None;
     }
     let mut statics: *mut c_void = null_mut();
     let hr = (cb.get_factory)(hstr, &IID_IRADIO_STATICS, &mut statics);
     (cb.delete_hstr)(hstr);
     if hr < 0 || statics.is_null() {
+        if co_owned {
+            CoUninitialize();
+        }
         return None;
     }
     let res = f(statics);
     com_release(statics);
+    if co_owned {
+        CoUninitialize();
+    }
     Some(res)
 }
 
@@ -1598,7 +1652,18 @@ pub fn set_radio_state(kind_target: i32, on: bool) -> bool {
                         if set_state(radio, if on { 1 } else { 2 }, &mut op_set) >= 0
                             && !op_set.is_null()
                         {
-                            changed = winrt_wait_async(op_set, 2000);
+                            if winrt_wait_async(op_set, 2000) {
+                                let opv = *(op_set as *const *const usize);
+                                let get_access: extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                                    std::mem::transmute(*opv.add(8));
+                                let mut access_status = 0i32;
+                                // RadioAccessStatus::Allowed = 1
+                                if get_access(op_set, &mut access_status) >= 0
+                                    && access_status == 1
+                                {
+                                    changed = true;
+                                }
+                            }
                             com_release(op_set);
                         }
                     }
@@ -1680,9 +1745,8 @@ pub fn list_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
         let mut if_list: *mut WlanInterfaceInfoList = null_mut();
         let mut out: Vec<WifiNetwork> = Vec::new();
         if (wp.enum_ifs)(handle, null_mut(), &mut if_list) == 0 && !if_list.is_null() {
-            let count = (*if_list).num_items as usize;
-            let infos = std::slice::from_raw_parts((*if_list).info.as_ptr(), count);
-            if let Some(info) = infos.first() {
+            let infos = wlan_interface_slice(if_list);
+            if let Some(info) = select_primary_wlan_interface(infos) {
                 if trigger_scan {
                     let _ = (wp.scan)(handle, &info.guid, null(), null(), null_mut());
                 }
@@ -1691,16 +1755,21 @@ pub fn list_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
                     && !net_list.is_null()
                 {
                     let n = (*net_list).num_items as usize;
-                    let nets = std::slice::from_raw_parts((*net_list).networks.as_ptr(), n);
+                    let nets = if n == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(
+                            std::ptr::addr_of!((*net_list).networks) as *const WlanAvailableNetwork,
+                            n,
+                        )
+                    };
                     for net in nets {
                         let slen = (net.dot11_ssid.len as usize).min(32);
                         if slen == 0 {
                             continue; // skip hidden empty-SSID broadcasts
                         }
-                        let ssid = String::from_utf8_lossy(&net.dot11_ssid.ssid[..slen])
-                            .trim()
-                            .to_string();
-                        if ssid.is_empty() {
+                        let ssid = String::from_utf8_lossy(&net.dot11_ssid.ssid[..slen]).into_owned();
+                        if ssid.trim().is_empty() {
                             continue;
                         }
                         let plen = net
@@ -1769,9 +1838,9 @@ pub fn connect_wifi_network(ssid: &str, profile_name: &str, password: Option<&st
         let mut if_list: *mut WlanInterfaceInfoList = null_mut();
         let mut ok = false;
         if (wp.enum_ifs)(handle, null_mut(), &mut if_list) == 0 && !if_list.is_null() {
-            let count = (*if_list).num_items as usize;
-            let infos = std::slice::from_raw_parts((*if_list).info.as_ptr(), count);
-            if let Some(info) = infos.first() {
+            let infos = wlan_interface_slice(if_list);
+            if let Some(info) = select_primary_wlan_interface(infos) {
+                let mut profile_ok = true;
                 let target_prof = if !profile_name.is_empty() && password.is_none() {
                     profile_name.to_string()
                 } else {
@@ -1792,21 +1861,32 @@ pub fn connect_wifi_network(ssid: &str, profile_name: &str, password: Option<&st
                     if !xml.is_empty() {
                         let wxml = wide_z(&xml);
                         let mut reason: u32 = 0;
-                        let _ = (wp.set_prof)(handle, &info.guid, 0, wxml.as_ptr(), null(), 1, null_mut(), &mut reason);
+                        profile_ok = (wp.set_prof)(
+                            handle,
+                            &info.guid,
+                            0,
+                            wxml.as_ptr(),
+                            null(),
+                            1,
+                            null_mut(),
+                            &mut reason,
+                        ) == 0;
                     }
                     ssid.to_string()
                 };
 
-                let wprof = wide_z(&target_prof);
-                let params = WlanConnectionParameters {
-                    mode: 0, // wlan_connection_mode_profile
-                    profile: wprof.as_ptr(),
-                    ssid: null(),
-                    bssid_list: null(),
-                    bss_type: 1,
-                    flags: 0,
-                };
-                ok = (wp.conn)(handle, &info.guid, &params, null_mut()) == 0;
+                if profile_ok {
+                    let wprof = wide_z(&target_prof);
+                    let params = WlanConnectionParameters {
+                        mode: 0, // wlan_connection_mode_profile
+                        profile: wprof.as_ptr(),
+                        ssid: null(),
+                        bssid_list: null(),
+                        bss_type: 1,
+                        flags: 0,
+                    };
+                    ok = (wp.conn)(handle, &info.guid, &params, null_mut()) == 0;
+                }
             }
             (wp.free)(if_list as *mut c_void);
         }
@@ -1832,9 +1912,8 @@ pub fn forget_wifi_profile(profile_name: &str) -> bool {
         let mut if_list: *mut WlanInterfaceInfoList = null_mut();
         let mut ok = false;
         if (wp.enum_ifs)(handle, null_mut(), &mut if_list) == 0 && !if_list.is_null() {
-            let count = (*if_list).num_items as usize;
-            let infos = std::slice::from_raw_parts((*if_list).info.as_ptr(), count);
-            if let Some(info) = infos.first() {
+            let infos = wlan_interface_slice(if_list);
+            if let Some(info) = select_primary_wlan_interface(infos) {
                 let wprof = wide_z(profile_name);
                 ok = (wp.del_prof)(handle, &info.guid, wprof.as_ptr(), null_mut()) == 0;
             }
@@ -1859,9 +1938,8 @@ pub fn disconnect_wifi() -> bool {
         let mut if_list: *mut WlanInterfaceInfoList = null_mut();
         let mut ok = false;
         if (wp.enum_ifs)(handle, null_mut(), &mut if_list) == 0 && !if_list.is_null() {
-            let count = (*if_list).num_items as usize;
-            let infos = std::slice::from_raw_parts((*if_list).info.as_ptr(), count);
-            if let Some(info) = infos.first() {
+            let infos = wlan_interface_slice(if_list);
+            if let Some(info) = select_primary_wlan_interface(infos) {
                 ok = (wp.disc)(handle, &info.guid, null_mut()) == 0;
             }
             (wp.free)(if_list as *mut c_void);
@@ -2030,11 +2108,41 @@ unsafe fn bth_acl_disconnect(mut address: u64) -> bool {
     ok
 }
 
-/// Checks whether a specific paired Bluetooth device (`address`) is currently connected.
+/// Fast zero-SetupAPI check whether a specific paired Bluetooth device (`address`) is connected.
 pub fn is_bluetooth_device_connected(address: u64) -> bool {
-    list_bluetooth_devices()
-        .into_iter()
-        .any(|d| d.address == address && d.connected)
+    let Some(bp) = bt_procs() else {
+        return false;
+    };
+    unsafe {
+        let sp = BtDeviceSearchParams {
+            dw_size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
+            return_authenticated: 1,
+            return_remembered: 1,
+            return_unknown: 0,
+            return_connected: 1,
+            issue_inquiry: 0,
+            timeout_multiplier: 0,
+            h_radio: null_mut(),
+        };
+        let mut info: BtDeviceInfo = std::mem::zeroed();
+        info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+        let hfind = (bp.find_first_dev)(&sp, &mut info);
+        if hfind.is_null() {
+            return false;
+        }
+        let mut connected = false;
+        loop {
+            if info.address == address {
+                connected = info.connected != 0;
+                break;
+            }
+            if (bp.find_next_dev)(hfind, &mut info) == 0 {
+                break;
+            }
+        }
+        (bp.find_close_dev)(hfind);
+        connected
+    }
 }
 
 /// Sends `KSPROPERTY_ONESHOT_RECONNECT` (`0`) or `KSPROPERTY_ONESHOT_DISCONNECT` (`1`)
@@ -2062,24 +2170,29 @@ unsafe fn send_bt_ks_oneshot(mac: &str, connect: bool) -> bool {
             if req_sz < 8 || req_sz > 4096 {
                 continue;
             }
-            let mut buf = vec![0u8; req_sz as usize];
+            // 4-byte aligned buffer (plus trailing NUL slot) so DevicePath `*const u16` is strictly aligned!
+            let words = (req_sz as usize).div_ceil(4) + 1;
+            let mut buf = vec![0u32; words];
+            let buf_bytes = (words * 4) as u32;
             let cb_detail: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
-            buf[0..4].copy_from_slice(&cb_detail.to_ne_bytes());
+            buf[0] = cb_detail;
 
+            let mut out_sz = 0u32;
             if (sp.get_detail)(
                 dev_set,
                 &mut if_data,
                 buf.as_mut_ptr() as *mut c_void,
                 req_sz,
-                &mut req_sz,
+                &mut out_sz,
                 null_mut(),
             ) == 0
             {
                 continue;
             }
 
-            let path_ptr = buf.as_ptr().add(4) as *const u16;
-            let max_u16 = (req_sz as usize).saturating_sub(4) / 2;
+            let path_ptr = buf.as_ptr().add(1) as *const u16;
+            let valid_bytes = (out_sz as usize).min(buf_bytes as usize - 2);
+            let max_u16 = valid_bytes.saturating_sub(4) / 2;
             let mut plen = 0usize;
             while plen < max_u16 && *path_ptr.add(plen) != 0 {
                 plen += 1;
@@ -2088,9 +2201,10 @@ unsafe fn send_bt_ks_oneshot(mac: &str, connect: bool) -> bool {
             if !path_str.to_ascii_lowercase().contains(mac) {
                 continue;
             }
+            let path_w = wide_z(&path_str);
 
             let h = CreateFileW(
-                path_ptr,
+                path_w.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
@@ -2214,7 +2328,7 @@ pub fn set_dnd_state(on: bool) -> bool {
     };
     unsafe {
         let val: u32 = if on { 1 } else { 0 };
-        let st = (wnf.update)(
+        let _ = (wnf.update)(
             &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
             &val as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
@@ -2223,11 +2337,7 @@ pub fn set_dnd_state(on: bool) -> bool {
             0,
             0,
         );
-        if st >= 0 {
-            read_dnd_state()
-        } else {
-            on
-        }
+        read_dnd_state()
     }
 }
 

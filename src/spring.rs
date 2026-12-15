@@ -59,6 +59,18 @@ impl Spring {
     /// (guaranteed unconditionally stable even if Windows stalls a frame).
     /// Returns `true` if the position changed.
     pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() {
+            return false;
+        }
+        if !self.pos.is_finite() || !self.vel.is_finite() || !self.target.is_finite() {
+            let safe = if self.target.is_finite() {
+                self.target
+            } else {
+                0.0
+            };
+            self.snap(safe);
+            return true;
+        }
         if self.is_settled() {
             let changed = (self.pos - self.target).abs() > 0.0;
             self.pos = self.target;
@@ -76,6 +88,10 @@ impl Spring {
             self.pos += self.vel * h;
         }
 
+        if !self.pos.is_finite() || !self.vel.is_finite() {
+            self.snap(self.target);
+            return true;
+        }
         if self.is_settled() {
             self.pos = self.target;
             self.vel = 0.0;

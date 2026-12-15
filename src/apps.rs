@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -85,21 +85,27 @@ pub struct SearchEntry {
 }
 
 pub struct IconCache {
-    // Stores `(icon, tried_with_hwnd, live_hicon)` so failed extractions are negative-cached
-    // AND live profile-badged icons (e.g., Chrome PFP) refresh immediately when WM_GETICON changes!
-    map: HashMap<String, (Option<IconRgba>, bool, usize)>,
+    // Stores `(icon, tried_with_hwnd, live_hicon, last_used_tick)` with bounded LRU eviction
+    // so live profile-badged icons refresh immediately without ever thrashing the whole cache!
+    map: HashMap<String, (Option<IconRgba>, bool, usize, u64)>,
+    clock: u64,
 }
 
 impl IconCache {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
+            clock: 0,
         }
     }
 
     pub fn get_or_extract(&mut self, key: &str, path: &str, hwnd: HWND) -> Option<&IconRgba> {
-        if let Some((Some(_), _, _)) = self.map.get(key) {
-            return self.map.get(key).and_then(|(opt, _, _)| opt.as_ref());
+        if let Some(entry) = self.map.get_mut(key) {
+            if entry.0.is_some() {
+                self.clock = self.clock.wrapping_add(1);
+                entry.3 = self.clock;
+                return self.map.get(key).and_then(|(opt, _, _, _)| opt.as_ref());
+            }
         }
         self.get_or_extract_live(key, path, hwnd, 0)
     }
@@ -112,15 +118,29 @@ impl IconCache {
         live_hicon: usize,
     ) -> Option<&IconRgba> {
         let has_hwnd = !hwnd.is_null();
-        let needs_extract = match self.map.get(key) {
+        self.clock = self.clock.wrapping_add(1);
+        let now_tick = self.clock;
+        let needs_extract = match self.map.get_mut(key) {
             None => true,
-            Some((_, _, cached_hi)) if *cached_hi != live_hicon => true,
-            Some((None, false, _)) if has_hwnd => true,
-            _ => false,
+            Some((_, _, cached_hi, _)) if *cached_hi != live_hicon => true,
+            Some((None, false, _, _)) if has_hwnd => true,
+            Some(entry) => {
+                entry.3 = now_tick;
+                false
+            }
         };
         if needs_extract {
-            if self.map.len() > 64 {
-                self.map.clear();
+            if self.map.len() >= 128 {
+                // Evict only the 32 least-recently-used entries instead of clearing all dock icons
+                let mut ages: Vec<(u64, String)> = self
+                    .map
+                    .iter()
+                    .map(|(k, v)| (v.3, k.clone()))
+                    .collect();
+                ages.sort_unstable_by_key(|(t, _)| *t);
+                for (_, old_k) in ages.into_iter().take(32) {
+                    self.map.remove(&old_k);
+                }
             }
             let icon = if live_hicon != 0 {
                 unsafe { hicon_to_rgba(live_hicon as HICON, 64) }
@@ -128,9 +148,10 @@ impl IconCache {
             } else {
                 extract_best_icon(path, hwnd)
             };
-            self.map.insert(key.to_string(), (icon, has_hwnd, live_hicon));
+            self.map
+                .insert(key.to_string(), (icon, has_hwnd, live_hicon, now_tick));
         }
-        self.map.get(key).and_then(|(opt, _, _)| opt.as_ref())
+        self.map.get(key).and_then(|(opt, _, _, _)| opt.as_ref())
     }
 }
 
@@ -191,6 +212,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size: i32) -> Option<IconRgba> {
     SelectObject(dc, bmp_w as _);
     DrawIconEx(dc, 0, 0, hicon, size, size, 0, null_mut(), DI_NORMAL);
     SelectObject(dc, old);
+    GdiFlush();
 
     // Recover exact premultiplied BGRA:
     // On black: C_b = src * a. On white: C_w = src * a + 255 * (1 - a) => a = 255 - (C_w - C_b).
@@ -333,18 +355,36 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
         std::mem::transmute(*fv.add(3));
     let f_rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*fv.add(2));
 
-    let size: i32 = 64;
-    let sz_packed: u64 = (size as u32 as u64) | ((size as u32 as u64) << 32);
+    let req_size: i32 = 64;
+    let sz_packed: u64 = (req_size as u32 as u64) | ((req_size as u32 as u64) << 32);
     let mut hbmp: HBITMAP = null_mut();
-    // SIIGBF_ICONONLY (0x04); fallback to 0x00 if needed
-    let mut hr_img = get_image(factory, sz_packed, 0x04, &mut hbmp);
+    // SIIGBF_ICONONLY (0x04) | SIIGBF_RESIZETOFIT (0x01); fallback to SIIGBF_RESIZETOFIT (0x01)
+    let mut hr_img = get_image(factory, sz_packed, 0x05, &mut hbmp);
     if hr_img < 0 || hbmp.is_null() {
-        hr_img = get_image(factory, sz_packed, 0x00, &mut hbmp);
+        hr_img = get_image(factory, sz_packed, 0x01, &mut hbmp);
     }
     f_rel(factory);
     if hr_img < 0 || hbmp.is_null() {
         return None;
     }
+
+    // Query actual returned bitmap dimensions instead of assuming 64x64
+    let mut bm: BITMAP = std::mem::zeroed();
+    let got_bm = GetObjectW(
+        hbmp as _,
+        std::mem::size_of::<BITMAP>() as i32,
+        &mut bm as *mut BITMAP as *mut c_void,
+    );
+    let bw = if got_bm > 0 && bm.bmWidth > 0 && bm.bmWidth <= 512 {
+        bm.bmWidth
+    } else {
+        req_size
+    };
+    let bh = if got_bm > 0 && bm.bmHeight > 0 && bm.bmHeight <= 512 {
+        bm.bmHeight
+    } else {
+        req_size
+    };
 
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
@@ -354,8 +394,8 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size, // top-down
+            biWidth: bw,
+            biHeight: -bh, // top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -367,12 +407,12 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
         },
         bmiColors: [std::mem::zeroed(); 1],
     };
-    let mut bgra = vec![0u8; (size * size * 4) as usize];
+    let mut bgra = vec![0u8; (bw as usize) * (bh as usize) * 4];
     let lines = GetDIBits(
         dc,
         hbmp,
         0,
-        size as u32,
+        bh as u32,
         bgra.as_mut_ptr() as *mut c_void,
         &mut bmi,
         DIB_RGB_COLORS,
@@ -398,8 +438,8 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
         }
     }
     Some(IconRgba {
-        w: size,
-        h: size,
+        w: bw,
+        h: bh,
         bgra,
     })
 }
@@ -560,18 +600,18 @@ fn friendly_name_from_path(path: &str, fallback_title: &str) -> String {
     }
 }
 
-unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
+unsafe fn taskbar_window_title(hwnd: HWND) -> Option<String> {
     if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
-        return false;
+        return None;
     }
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     if (style & WS_CHILD) != 0 || (ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0 {
-        return false;
+        return None;
     }
     let owner = GetWindow(hwnd, GW_OWNER);
     if !owner.is_null() && (ex & WS_EX_APPWINDOW) == 0 {
-        return false;
+        return None;
     }
 
     let mut cloaked: u32 = 0;
@@ -582,7 +622,7 @@ unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
         std::mem::size_of::<u32>() as u32,
     );
     if hr == 0 && cloaked != 0 {
-        return false;
+        return None;
     }
 
     let mut cls_buf = [0u16; 128];
@@ -606,12 +646,16 @@ unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
             "LucentPreviewClass",
         ];
         if SKIP.iter().any(|&s| s == cls) {
-            return false;
+            return None;
         }
     }
 
     let title = get_window_title(hwnd);
-    !title.trim().is_empty()
+    if title.trim().is_empty() {
+        None
+    } else {
+        Some(title)
+    }
 }
 
 fn pinned_file() -> Option<PathBuf> {
@@ -796,16 +840,19 @@ unsafe fn get_browser_profile_info(hwnd: HWND) -> Option<BrowserProfileInfo> {
 
 /// Builds the combined ordered dock strip: Pinned apps (matched with their live windows) + unpinned running apps.
 pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
-    let mut live_windows: Vec<HWND> = Vec::new();
+    let mut live_windows: Vec<(HWND, String)> = Vec::new();
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if is_taskbar_window(hwnd) {
-            let vec = &mut *(lparam as *mut Vec<HWND>);
-            vec.push(hwnd);
+        if let Some(title) = taskbar_window_title(hwnd) {
+            let vec = &mut *(lparam as *mut Vec<(HWND, String)>);
+            vec.push((hwnd, title));
         }
         1
     }
     unsafe {
-        EnumWindows(Some(enum_cb), &mut live_windows as *mut Vec<HWND> as LPARAM);
+        EnumWindows(
+            Some(enum_cb),
+            &mut live_windows as *mut Vec<(HWND, String)> as LPARAM,
+        );
     }
 
     let fg = unsafe { GetForegroundWindow() };
@@ -836,10 +883,9 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
 
     let mut infos: Vec<WinInfo> = live_windows
         .into_iter()
-        .map(|hwnd| {
+        .map(|(hwnd, title)| {
             let exe = get_exe_path(hwnd).unwrap_or_default();
             let lower_exe = exe.to_ascii_lowercase();
-            let title = get_window_title(hwnd);
             let profile = if is_multiprofile_browser(&lower_exe) {
                 unsafe { get_browser_profile_info(hwnd) }
             } else {
@@ -916,11 +962,11 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
                 if prof.live_hicon != 0 && existing.live_hicon == 0 {
                     existing.live_hicon = prof.live_hicon;
                 }
-                if !prof.display_name.is_empty() {
+                if !prof.display_name.is_empty() && !prof.display_name.starts_with('@') {
                     existing.label = prof.display_name;
                 }
             } else {
-                let label = if !prof.display_name.is_empty() {
+                let label = if !prof.display_name.is_empty() && !prof.display_name.starts_with('@') {
                     prof.display_name
                 } else {
                     friendly_name_from_path(&exe, &title)
@@ -1155,10 +1201,16 @@ fn patch_taskmgr_start_page(json: &str, page_id: u8) -> String {
         out.push_str(&json[end..]);
         out
     } else if let Some(brace) = json.find('{') {
+        let rest = &json[brace + 1..];
+        let is_empty_obj = rest.trim_start().starts_with('}');
         let mut out = String::with_capacity(json.len() + 24);
         out.push_str(&json[..=brace]);
-        out.push_str(&format!("\"DefaultStartPage\":{page_id},"));
-        out.push_str(&json[brace + 1..]);
+        if is_empty_obj {
+            out.push_str(&format!("\"DefaultStartPage\":{page_id}"));
+        } else {
+            out.push_str(&format!("\"DefaultStartPage\":{page_id},"));
+        }
+        out.push_str(rest);
         out
     } else {
         json.to_string()
@@ -1524,8 +1576,8 @@ fn reg_read_sz(hkey: HKEY, subkey: *const u16, value_name: &str) -> Option<Strin
 
 /// Enumerates currently running background tray apps registered in Windows 11 NotifyIconSettings.
 pub fn collect_tray_entries() -> Vec<TrayEntry> {
-    // 1. Snapshot running processes: leaf_lower -> (full_exe_path, pids)
-    let mut running: HashMap<String, (String, Vec<u32>)> = HashMap::new();
+    // 1. Snapshot running processes: leaf_lower -> pids (lazy OpenProcess only for matching tray apps!)
+    let mut running: HashMap<String, Vec<u32>> = HashMap::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if !snap.is_null() && snap != (-1isize as _) {
@@ -1538,29 +1590,11 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(pe.szExeFile.len());
-                    let leaf = String::from_utf16_lossy(&pe.szExeFile[..len]);
-                    let leaf_lower = leaf.to_ascii_lowercase();
-                    let entry = running
+                    let leaf_lower = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                    running
                         .entry(leaf_lower)
-                        .or_insert_with(|| (String::new(), Vec::new()));
-                    entry.1.push(pe.th32ProcessID);
-                    if entry.0.is_empty() {
-                        let proc = OpenProcess(
-                            PROCESS_QUERY_LIMITED_INFORMATION,
-                            0,
-                            pe.th32ProcessID,
-                        );
-                        if !proc.is_null() {
-                            let mut buf = [0u16; MAX_PATH as usize * 2];
-                            let mut n = buf.len() as u32;
-                            if QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut n) != 0
-                                && n > 0
-                            {
-                                entry.0 = String::from_utf16_lossy(&buf[..n as usize]);
-                            }
-                            CloseHandle(proc);
-                        }
-                    }
+                        .or_default()
+                        .push(pe.th32ProcessID);
                     if Process32NextW(snap, &mut pe) == 0 {
                         break;
                     }
@@ -1614,10 +1648,28 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                     {
                         continue;
                     }
-                    if let Some((resolved, pids)) = running.get(&leaf) {
+                    if let Some(pids) = running.get(&leaf) {
                         if seen_leaf.insert(leaf.clone()) {
+                            let mut resolved = String::new();
+                            for &pid in pids {
+                                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                                if !proc.is_null() {
+                                    let mut buf = [0u16; MAX_PATH as usize * 2];
+                                    let mut n = buf.len() as u32;
+                                    if QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut n)
+                                        != 0
+                                        && n > 0
+                                    {
+                                        resolved = String::from_utf16_lossy(&buf[..n as usize]);
+                                    }
+                                    CloseHandle(proc);
+                                    if !resolved.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
                             let exe_path = if !resolved.is_empty() {
-                                resolved.clone()
+                                resolved
                             } else {
                                 raw_path.clone()
                             };
@@ -1734,6 +1786,9 @@ pub fn resolve_lnk_target(lnk_path: &str) -> Option<String> {
             *mut std::ffi::c_void,
             u32,
         ) -> i32 = std::mem::transmute(*sl_vtbl.add(3));
+        // IShellLinkW::GetArguments (vtable slot 10)
+        let get_args: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u16, i32) -> i32 =
+            std::mem::transmute(*sl_vtbl.add(10));
 
         let mut pf_ptr: *mut std::ffi::c_void = null_mut();
         let mut resolved: Option<String> = None;
@@ -1751,7 +1806,20 @@ pub fn resolve_lnk_target(lnk_path: &str) -> Option<String> {
                     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     let target = String::from_utf16_lossy(&buf[..len]).trim().to_string();
                     if !target.is_empty() && Path::new(&target).exists() {
-                        resolved = Some(target);
+                        let mut arg_buf = [0u16; 1024];
+                        let args = if get_args(sl_ptr, arg_buf.as_mut_ptr(), arg_buf.len() as i32)
+                            >= 0
+                        {
+                            let alen = arg_buf.iter().position(|&c| c == 0).unwrap_or(arg_buf.len());
+                            String::from_utf16_lossy(&arg_buf[..alen]).trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        resolved = Some(if args.is_empty() {
+                            target
+                        } else {
+                            format!("\"{target}\" {args}")
+                        });
                     }
                 }
             }

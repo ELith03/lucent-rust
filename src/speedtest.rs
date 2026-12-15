@@ -90,6 +90,8 @@ type FnWinHttpSendRequest =
     extern "system" fn(HInternet, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
 type FnWinHttpWriteData = extern "system" fn(HInternet, *const c_void, u32, *mut u32) -> i32;
 type FnWinHttpReceiveResponse = extern "system" fn(HInternet, *mut c_void) -> i32;
+type FnWinHttpQueryHeaders =
+    extern "system" fn(HInternet, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32;
 type FnWinHttpReadData = extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> i32;
 type FnWinHttpCloseHandle = extern "system" fn(HInternet) -> i32;
 
@@ -101,6 +103,7 @@ struct WinHttpProcs {
     send_request: FnWinHttpSendRequest,
     write_data: FnWinHttpWriteData,
     receive_response: FnWinHttpReceiveResponse,
+    query_headers: FnWinHttpQueryHeaders,
     read_data: FnWinHttpReadData,
     close_handle: FnWinHttpCloseHandle,
 }
@@ -108,6 +111,8 @@ struct WinHttpProcs {
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -146,6 +151,10 @@ fn winhttp_procs() -> Option<&'static WinHttpProcs> {
                     hmod,
                     b"WinHttpReceiveResponse\0".as_ptr(),
                 )?),
+                query_headers: std::mem::transmute(GetProcAddress(
+                    hmod,
+                    b"WinHttpQueryHeaders\0".as_ptr(),
+                )?),
                 read_data: std::mem::transmute(GetProcAddress(
                     hmod,
                     b"WinHttpReadData\0".as_ptr(),
@@ -164,6 +173,10 @@ struct HandleGuard {
     close: FnWinHttpCloseHandle,
 }
 
+// WinHTTP session HINTERNET handles are documented thread-safe for concurrent WinHttpConnect calls.
+unsafe impl Send for HandleGuard {}
+unsafe impl Sync for HandleGuard {}
+
 impl HandleGuard {
     fn new(h: HInternet, close: FnWinHttpCloseHandle) -> Option<Self> {
         if h.is_null() {
@@ -179,6 +192,39 @@ impl Drop for HandleGuard {
         if !self.h.is_null() {
             (self.close)(self.h);
         }
+    }
+}
+
+fn is_http_2xx(wh: &WinHttpProcs, req: &HandleGuard) -> bool {
+    let mut status: u32 = 0;
+    let mut sz = std::mem::size_of::<u32>() as u32;
+    (wh.query_headers)(
+        req.h,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        null(),
+        &mut status as *mut u32 as *mut c_void,
+        &mut sz,
+        null_mut(),
+    ) != 0
+        && (200..300).contains(&status)
+}
+
+fn drain_response_eof(wh: &WinHttpProcs, req: &HandleGuard) {
+    let mut tmp = [0u8; 512];
+    let mut total = 0usize;
+    while total < 65_536 {
+        let mut got: u32 = 0;
+        if (wh.read_data)(
+            req.h,
+            tmp.as_mut_ptr() as *mut c_void,
+            tmp.len() as u32,
+            &mut got,
+        ) == 0
+            || got == 0
+        {
+            break;
+        }
+        total += got as usize;
     }
 }
 
@@ -220,11 +266,12 @@ fn ping_once(wh: &WinHttpProcs, conn: &HandleGuard, seq: u32) -> Option<f64> {
     if (wh.receive_response)(req.h, null_mut()) == 0 {
         return None;
     }
+    if !is_http_2xx(wh, &req) {
+        return None;
+    }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    // Drain any tiny body (0 bytes here) cleanly so keep-alive connection stays reusable
-    let mut tmp = [0u8; 256];
-    let mut got: u32 = 0;
-    let _ = (wh.read_data)(req.h, tmp.as_mut_ptr() as *mut c_void, tmp.len() as u32, &mut got);
+    // Drain response to EOF cleanly so keep-alive connection stays reusable
+    drain_response_eof(wh, &req);
     Some(elapsed_ms)
 }
 
@@ -275,11 +322,18 @@ pub fn start_speed_test(notify_hwnd: HWND, notify_msg: u32, gen: usize) -> Speed
     let s_clone = Arc::clone(&state);
     let hwnd_raw = notify_hwnd as isize;
 
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("lucent-speed".into())
         .spawn(move || {
             run_speed_test(c_clone, s_clone, hwnd_raw, notify_msg, gen);
+        })
+        .is_err()
+    {
+        publish(&state, hwnd_raw, notify_msg, gen, |s| {
+            s.phase = SpeedPhase::Error;
+            s.error_msg = "Failed to start speed test thread".to_string();
         });
+    }
 
     SpeedTestHandle { cancel, state }
 }
@@ -299,7 +353,7 @@ fn run_speed_test(
         return;
     };
 
-    let Some(sess) = open_session(wh) else {
+    let Some(sess) = open_session(wh).map(Arc::new) else {
         publish(&state, hwnd_raw, notify_msg, gen, |s| {
             s.phase = SpeedPhase::Error;
             s.error_msg = "Could not open network session".to_string();
@@ -359,18 +413,18 @@ fn run_speed_test(
         s.progress = 0.16;
     });
 
-    // Spawn 4 parallel HTTPS download workers streaming 10 MB chunks
+    // Spawn 4 parallel HTTPS download workers streaming 10 MB chunks (reusing 1 shared WinHTTP session!)
     let mut dl_workers = Vec::new();
     for worker_id in 0..4u32 {
         let stop_w = Arc::clone(&dl_stop);
         let cancel_w = Arc::clone(&cancel);
         let bytes_w = Arc::clone(&dl_bytes);
+        let sess_w = Arc::clone(&sess);
         if let Ok(jh) = std::thread::Builder::new()
             .name(format!("lucent-dl-{worker_id}"))
             .spawn(move || {
                 let Some(wh) = winhttp_procs() else { return };
-                let Some(sess) = open_session(wh) else { return };
-                let Some(conn) = open_connect(wh, &sess) else { return };
+                let Some(conn) = open_connect(wh, &sess_w) else { return };
                 let verb = wide_z("GET");
                 let mut buf = vec![0u8; 65536];
                 let mut seq = 0u32;
@@ -393,6 +447,9 @@ fn run_speed_test(
                         break;
                     }
                     if (wh.receive_response)(req.h, null_mut()) == 0 {
+                        break;
+                    }
+                    if !is_http_2xx(wh, &req) {
                         break;
                     }
                     loop {
@@ -418,7 +475,7 @@ fn run_speed_test(
         }
     }
 
-    // Spawn 1 dedicated Loaded Latency ping worker running concurrently under download load
+    // Reuse the warmed ping_conn for Loaded Latency under download load (0 extra TLS handshake!)
     let loaded_worker = {
         let stop_p = Arc::clone(&dl_stop);
         let cancel_p = Arc::clone(&cancel);
@@ -427,12 +484,9 @@ fn run_speed_test(
             .name("lucent-lping".into())
             .spawn(move || {
                 let Some(wh) = winhttp_procs() else { return };
-                let Some(sess) = open_session(wh) else { return };
-                let Some(conn) = open_connect(wh, &sess) else { return };
-                let _ = ping_once(wh, &conn, 900); // warm up TLS once
                 let mut seq = 901u32;
                 while !stop_p.load(Ordering::Relaxed) && !cancel_p.load(Ordering::Relaxed) {
-                    if let Some(ms) = ping_once(wh, &conn, seq) {
+                    if let Some(ms) = ping_once(wh, &ping_conn, seq) {
                         if let Ok(mut g) = samples_p.lock() {
                             g.push(ms);
                         }
@@ -541,6 +595,14 @@ fn run_speed_test(
         return;
     }
 
+    if final_dl_bytes == 0 {
+        publish(&state, hwnd_raw, notify_msg, gen, |s| {
+            s.phase = SpeedPhase::Error;
+            s.error_msg = "Download failed or blocked by network".to_string();
+        });
+        return;
+    }
+
     // -------------------------------------------------------- Phase 3: Upload Speed (Mbps)
     let ul_stop = Arc::new(AtomicBool::new(false));
     let ul_acked_bytes = Arc::new(AtomicU64::new(0));
@@ -553,23 +615,23 @@ fn run_speed_test(
     });
 
     // Spawn 3 parallel HTTPS upload workers using adaptive server-acknowledged POST payloads
-    // (counting bytes only on WinHttpReceiveResponse guarantees honest wire upload speed!)
+    // Starts at 64 KB so slower links get accurate acks, scaling up to 1 MB on fast links!
     let mut ul_workers = Vec::new();
     for worker_id in 0..3u32 {
         let stop_w = Arc::clone(&ul_stop);
         let cancel_w = Arc::clone(&cancel);
         let bytes_w = Arc::clone(&ul_acked_bytes);
+        let sess_w = Arc::clone(&sess);
         if let Ok(jh) = std::thread::Builder::new()
             .name(format!("lucent-ul-{worker_id}"))
             .spawn(move || {
                 let Some(wh) = winhttp_procs() else { return };
-                let Some(sess) = open_session(wh) else { return };
-                let Some(conn) = open_connect(wh, &sess) else { return };
+                let Some(conn) = open_connect(wh, &sess_w) else { return };
                 let verb = wide_z("POST");
                 let path = wide_z("/__up");
                 let hdrs = wide_z("Content-Type: application/octet-stream\r\n");
-                let chunk = vec![0x5Au8; 65536];
-                let mut payload_bytes: u32 = 262_144; // Start at 256 KB; scales up to 2 MB on fast links
+                let chunk = vec![0x5Au8; 32_768];
+                let mut payload_bytes: u32 = 65_536; // 64 KB -> scales up to 1 MB on fast links
 
                 while !stop_w.load(Ordering::Relaxed) && !cancel_w.load(Ordering::Relaxed) {
                     let req_h = (wh.open_request)(
@@ -625,19 +687,15 @@ fn run_speed_test(
                     if (wh.receive_response)(req.h, null_mut()) == 0 {
                         break;
                     }
-                    // Drain tiny response body cleanly
-                    let mut tmp = [0u8; 256];
-                    let mut got: u32 = 0;
-                    let _ = (wh.read_data)(
-                        req.h,
-                        tmp.as_mut_ptr() as *mut c_void,
-                        tmp.len() as u32,
-                        &mut got,
-                    );
+                    if !is_http_2xx(wh, &req) {
+                        break;
+                    }
+                    // Drain response to EOF so HTTP/1.1 keep-alive connection stays pooled
+                    drain_response_eof(wh, &req);
                     bytes_w.fetch_add(payload_bytes as u64, Ordering::Relaxed);
                     let req_ms = t_req.elapsed().as_millis();
-                    if req_ms < 160 && payload_bytes < 2_097_152 {
-                        payload_bytes = (payload_bytes * 2).min(2_097_152);
+                    if req_ms < 220 && payload_bytes < 1_048_576 {
+                        payload_bytes = (payload_bytes * 2).min(1_048_576);
                     }
                 }
             })
@@ -648,6 +706,7 @@ fn run_speed_test(
 
     let ul_duration = Duration::from_millis(4500);
     let ul_start = Instant::now();
+    let mut ul_measure_start: Option<(Instant, u64)> = None;
     let mut smooth_ul = 0.0f64;
 
     while ul_start.elapsed() < ul_duration {
@@ -659,10 +718,26 @@ fn run_speed_test(
             return;
         }
         std::thread::sleep(Duration::from_millis(140));
+        let now = Instant::now();
         let total_b = ul_acked_bytes.load(Ordering::Relaxed);
         let elapsed = ul_start.elapsed().as_secs_f64();
+
+        // Skip initial 350ms TLS/TCP slow-start once first upload ack arrives
+        if ul_measure_start.is_none() && elapsed >= 0.35 && total_b > 0 {
+            ul_measure_start = Some((now, total_b));
+        }
+
         if total_b > 0 {
-            let live_ul = (total_b as f64 * 8.0) / (elapsed.max(0.1) * 1_000_000.0);
+            let live_ul = if let Some((t0, b0)) = ul_measure_start {
+                let dt = now.duration_since(t0).as_secs_f64();
+                if dt >= 0.2 && total_b > b0 {
+                    ((total_b.saturating_sub(b0)) as f64 * 8.0) / (dt * 1_000_000.0)
+                } else {
+                    (total_b as f64 * 8.0) / (elapsed.max(0.1) * 1_000_000.0)
+                }
+            } else {
+                (total_b as f64 * 8.0) / (elapsed.max(0.1) * 1_000_000.0)
+            };
             smooth_ul = if smooth_ul < 0.01 {
                 live_ul
             } else {
@@ -682,8 +757,16 @@ fn run_speed_test(
 
     ul_stop.store(true, Ordering::Relaxed);
     let final_ul_bytes = ul_acked_bytes.load(Ordering::Relaxed);
-    let ul_elapsed = ul_start.elapsed().as_secs_f64().max(0.2);
-    let ul_final_mbps = (final_ul_bytes as f64 * 8.0) / (ul_elapsed * 1_000_000.0);
+    let ul_final_mbps = if let Some((t0, b0)) = ul_measure_start {
+        let dt = t0.elapsed().as_secs_f64();
+        if dt >= 0.3 && final_ul_bytes > b0 {
+            ((final_ul_bytes.saturating_sub(b0)) as f64 * 8.0) / (dt * 1_000_000.0)
+        } else {
+            (final_ul_bytes as f64 * 8.0) / (ul_start.elapsed().as_secs_f64().max(0.2) * 1_000_000.0)
+        }
+    } else {
+        (final_ul_bytes as f64 * 8.0) / (ul_start.elapsed().as_secs_f64().max(0.2) * 1_000_000.0)
+    };
 
     for w in ul_workers {
         let _ = w.join();

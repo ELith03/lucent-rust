@@ -1819,8 +1819,10 @@ impl DockApp {
             return;
         }
 
-        // Hide automatically whenever you are already looking at the playing tab/app!
+        // Hide automatically whenever you are already looking at the playing tab/app,
+        // and reset any temporary `×` dismiss so minimizing/switching away later brings the pill back!
         if self.is_media_source_foreground() && !self.media_pill_hovered && self.media_seek_drag_ms.is_none() {
+            self.media_dismissed_title = None;
             if self.media_pill_shown && self.media_reveal_spring.target > 0.5 {
                 self.media_reveal_spring.set_target(0.0);
                 self.start_anim();

@@ -11,11 +11,15 @@ use std::sync::OnceLock;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, MAX_PATH,
+    RPC_E_CHANGED_MODE,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW,
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -444,11 +448,26 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
     })
 }
 
-/// Extracts the exact 48x48 Windows 11 Store/UWP app icon (Settings, Calculator, Photos, Store, etc.)
-/// via `SHGetPropertyStoreForWindow` -> `shell:AppsFolder\<AUMID>` -> `IShellItemImageFactory::GetImage`.
-unsafe fn extract_uwp_icon(hwnd: HWND) -> Option<IconRgba> {
-    let aumid = get_window_aumid(hwnd)?;
-    extract_uwp_icon_from_uri(&format!("shell:AppsFolder\\{aumid}"))
+/// Packaged desktop apps can have an app identity even without a window AUMID.
+unsafe fn get_process_aumid(hwnd: HWND) -> Option<String> {
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+        return None;
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut id = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize + 1];
+    let mut len = id.len() as u32;
+    let result = GetApplicationUserModelId(process, &mut len, id.as_mut_ptr());
+    CloseHandle(process);
+    if result == 0 && len > 1 {
+        Some(String::from_utf16_lossy(&id[..len as usize - 1]))
+    } else {
+        None
+    }
 }
 
 pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
@@ -457,17 +476,29 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
         let exe_lower = exe_only.to_ascii_lowercase();
         let is_uwp_host = exe_lower.ends_with("applicationframehost.exe");
         let is_shell_uri = exe_lower.starts_with("shell:appsfolder\\");
+        let is_packaged_exe = exe_lower.contains("\\windowsapps\\");
 
-        // 0. For pinned or live UWP / Store apps (Settings, Store, Calculator, Photos, etc.),
-        //    extract exact Shell AppsFolder icon (works even when pinned & closed!).
-        if is_shell_uri {
-            if let Some(uwp_icon) = extract_uwp_icon_from_uri(exe_only) {
-                return Some(uwp_icon);
-            }
-        }
-        if (is_uwp_host || is_shell_uri) && !hwnd.is_null() {
-            if let Some(uwp_icon) = extract_uwp_icon(hwnd) {
-                return Some(uwp_icon);
+        // Prefer the registered app logo over the EXE's generic file icon.
+        // This runs on icon cache misses, including the first draw before COM is initialized.
+        if is_shell_uri || ((is_uwp_host || is_packaged_exe) && !hwnd.is_null()) {
+            let com_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            if com_hr >= 0 || com_hr == RPC_E_CHANGED_MODE {
+                let icon = if is_shell_uri {
+                    extract_uwp_icon_from_uri(exe_only)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    let aumid = get_window_aumid(hwnd)
+                        .or_else(|| is_packaged_exe.then(|| get_process_aumid(hwnd)).flatten())?;
+                    extract_uwp_icon_from_uri(&format!("shell:AppsFolder\\{aumid}"))
+                });
+                if com_hr >= 0 {
+                    CoUninitialize();
+                }
+                if icon.is_some() {
+                    return icon;
+                }
             }
         }
 

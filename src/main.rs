@@ -32,18 +32,18 @@ use media::{MediaAction, MediaSnapshot};
 use osd::{OsdKind, OsdState};
 use render::{
     ai_max_scroll, ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test,
-    clock_w_for_format,
+    clock_w_for_format, corner_clock_size,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
     magnify_scale, media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x,
     power_popup_hit_test,
     preview_close_hit, reminder_popup_hit_test, render_ai_popup, render_calendar_popup,
-    render_control_popup, render_dock, render_launcher, render_media_pill, render_osd_popup,
-    render_power_popup, render_preview_header, render_reminder_popup, render_scale,
-    render_tray_popup, render_usage_popup, render_winlist_popup, scale_px, set_render_scale,
-    tray_popup_hit_test, tray_popup_size, usage_popup_hit_test, winlist_popup_hit_test,
-    winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage, ControlHit, ControlPage,
-    DockHit, DockMetrics, GrokField, LauncherHit, MediaPillHit, PowerHit, ReminderPopupHit,
-    TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
+    render_control_popup, render_corner_clock, render_dock, render_launcher, render_media_pill,
+    render_osd_popup, render_power_popup, render_preview_header, render_reminder_popup,
+    render_scale, render_tray_popup, render_usage_popup, render_winlist_popup, scale_px,
+    set_render_scale, tray_popup_hit_test, tray_popup_size, usage_popup_hit_test,
+    winlist_popup_hit_test, winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage,
+    ControlHit, ControlPage, DockHit, DockMetrics, GrokField, LauncherHit, MediaPillHit, PowerHit,
+    ReminderPopupHit, TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
     CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OSD_H,
     OSD_W, POWER_H, POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
 };
@@ -100,7 +100,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
     WM_TIMER, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 const WM_DISPLAYCHANGE: u32 = 0x007E;
@@ -195,6 +195,8 @@ const CMD_SIZE_130: usize = 2012;
 const CMD_TOGGLE_SHOW_PIN_TAB: usize = 2013;
 const CMD_TOGGLE_CUSTOM_CALENDAR: usize = 2014;
 const CMD_TOGGLE_MEDIA_PILL: usize = 2015;
+const CMD_TOGGLE_CORNER_CLOCK: usize = 2016;
+const CORNER_CLOCK_MAX_ALPHA: u8 = 148;
 
 const CMD_APP_NEW: usize = 3001;
 const CMD_APP_PIN: usize = 3002;
@@ -378,6 +380,7 @@ struct DockApp {
     osd_hwnd: HWND,
     rem_hwnd: HWND,
     media_hwnd: HWND,
+    corner_clock_hwnd: HWND,
     winlist_hwnd: HWND,
     preview_hwnd: HWND,
     preview_brush: HBRUSH,
@@ -417,6 +420,7 @@ struct DockApp {
     reminder_pos: u8,
     reminder_snooze_mins: u8,
     floating_media_pill: bool,
+    show_corner_clock: bool,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -587,6 +591,11 @@ struct DockApp {
     osd_dib: DibSurface,
     rem_dib: DibSurface,
     media_dib: DibSurface,
+    corner_clock_dib: DibSurface,
+    corner_clock_shown: bool,
+    corner_clock_alpha: u8,
+    corner_clock_pos: (i32, i32),
+    corner_clock_last_key: (String, String, Option<String>, bool, i32, i32),
     winlist_dib: DibSurface,
     preview_hdr_dib: DibSurface,
     last_dock_rect: (i32, i32, i32, i32),
@@ -1062,6 +1071,7 @@ impl DockApp {
             reminder_pos: self.reminder_pos,
             reminder_snooze_mins: self.reminder_snooze_mins,
             floating_media_pill: self.floating_media_pill,
+            show_corner_clock: self.show_corner_clock,
         }
     }
 
@@ -1080,10 +1090,113 @@ impl DockApp {
         );
     }
 
+    unsafe fn hide_corner_clock_now(&mut self) {
+        if self.corner_clock_shown {
+            self.corner_clock_shown = false;
+            ShowWindow(self.corner_clock_hwnd, SW_HIDE);
+        }
+        self.corner_clock_alpha = 0;
+        self.corner_clock_last_key = (String::new(), String::new(), None, false, 0, 0);
+        self.corner_clock_dib.destroy();
+    }
+
+    unsafe fn sync_corner_clock(&mut self, force_topmost: bool) {
+        if self.corner_clock_hwnd.is_null() {
+            return;
+        }
+        let want = self.show_corner_clock
+            && self.auto_hide_dock
+            && !self.dock_hidden_for_fullscreen;
+        let t = if want {
+            ((self.dock_slide - 0.35) / 0.65).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = (t * CORNER_CLOCK_MAX_ALPHA as f32).round() as u8;
+        if alpha <= 2 {
+            self.hide_corner_clock_now();
+            return;
+        }
+
+        let (lw, lh) = corner_clock_size(self.clock_fmt);
+        let cw = scale_px(lw);
+        let ch = scale_px(lh);
+        let cx = (self.screen_rect.right - cw - scale_px(10)).max(self.screen_rect.left + 4);
+        let cy = (self.screen_rect.bottom - ch - scale_px(8)).max(self.screen_rect.top + 4);
+        let focus_mmss = if self.focus_timer.running {
+            Some(self.focus_timer.format_mmss())
+        } else {
+            None
+        };
+        let key = (
+            self.sys.time_str.clone(),
+            self.sys.date_str.clone(),
+            focus_mmss.clone(),
+            self.sys.dnd_on,
+            cw,
+            ch,
+        );
+        let need_redraw = key != self.corner_clock_last_key || self.corner_clock_dib.bits.is_null();
+        if need_redraw {
+            self.corner_clock_dib.ensure(cw, ch);
+            if self.corner_clock_dib.bits.is_null() {
+                return;
+            }
+            let out =
+                std::slice::from_raw_parts_mut(self.corner_clock_dib.bits, (cw * ch * 4) as usize);
+            render_corner_clock(
+                out,
+                lw,
+                lh,
+                &self.sys.time_str,
+                &self.sys.date_str,
+                focus_mmss.as_deref(),
+                self.sys.dnd_on,
+                &self.text,
+            );
+            self.corner_clock_last_key = key;
+        }
+
+        let need_push = need_redraw
+            || !self.corner_clock_shown
+            || self.corner_clock_alpha != alpha
+            || self.corner_clock_pos != (cx, cy);
+        if need_push {
+            push_dib_alpha(
+                self.corner_clock_hwnd,
+                &self.corner_clock_dib,
+                Some((cx, cy)),
+                alpha,
+            );
+            self.corner_clock_alpha = alpha;
+            self.corner_clock_pos = (cx, cy);
+        }
+
+        if !self.corner_clock_shown || force_topmost {
+            SetWindowPos(
+                self.corner_clock_hwnd,
+                HWND_TOPMOST,
+                cx,
+                cy,
+                cw,
+                ch,
+                SWP_NOACTIVATE,
+            );
+            if !self.corner_clock_shown {
+                self.corner_clock_shown = true;
+                ShowWindow(self.corner_clock_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
     unsafe fn redraw_dock(&mut self) {
         if self.is_fully_hidden() {
             self.sync_dock_window(false);
+            self.sync_corner_clock(false);
             return;
+        }
+        if self.corner_clock_shown && self.dock_slide <= 0.35 {
+            self.hide_corner_clock_now();
         }
         let cw = scale_px(self.metrics.canvas_w);
         let ch = scale_px(self.metrics.canvas_h);
@@ -1125,7 +1238,7 @@ impl DockApp {
 
     unsafe fn refresh_live_snapshot(&mut self) {
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
-        let prev_bt = self.sys.bt_on;
+        let prev_bt = (self.sys.bt_on, self.sys.bt_connected);
         let prev_nl = self.sys.night_light;
         let prev_br = self.sys.brightness_pct;
         self.sys = self.telemetry.read_with_format(self.clock_fmt, self.power_open);
@@ -1140,7 +1253,8 @@ impl DockApp {
                 self.sys.wifi_on = prev_wifi.0;
                 self.sys.wifi_connected = prev_wifi.1;
                 self.sys.wifi_ssid = prev_wifi.2;
-                self.sys.bt_on = prev_bt;
+                self.sys.bt_on = prev_bt.0;
+                self.sys.bt_connected = prev_bt.1;
             }
         } else if !self.is_fully_hidden() {
             self.radio_poll_ticks = self.radio_poll_ticks.wrapping_add(1);
@@ -1150,19 +1264,34 @@ impl DockApp {
                     self.sys.bt_on = b_on;
                 } else {
                     self.sys.wifi_on = prev_wifi.0;
-                    self.sys.bt_on = prev_bt;
+                    self.sys.bt_on = prev_bt.0;
                 }
+                if self.sys.wifi_on {
+                    let (wc, ssid) = sysinfo::read_wifi_state();
+                    self.sys.wifi_connected = wc;
+                    self.sys.wifi_ssid = ssid;
+                    if wc {
+                        self.sys.wifi_on = true;
+                    }
+                } else {
+                    self.sys.wifi_connected = false;
+                    self.sys.wifi_ssid.clear();
+                }
+                self.sys.bt_connected =
+                    self.sys.bt_on && sysinfo::has_any_bluetooth_connected();
             } else {
                 self.sys.wifi_on = prev_wifi.0;
-                self.sys.bt_on = prev_bt;
+                self.sys.wifi_connected = prev_wifi.1;
+                self.sys.wifi_ssid = prev_wifi.2;
+                self.sys.bt_on = prev_bt.0;
+                self.sys.bt_connected = prev_bt.1;
             }
-            self.sys.wifi_connected = prev_wifi.1;
-            self.sys.wifi_ssid = prev_wifi.2;
         } else {
             self.sys.wifi_on = prev_wifi.0;
-            self.sys.bt_on = prev_bt;
             self.sys.wifi_connected = prev_wifi.1;
             self.sys.wifi_ssid = prev_wifi.2;
+            self.sys.bt_on = prev_bt.0;
+            self.sys.bt_connected = prev_bt.1;
         }
         if self.drag.is_none() {
             self.items = apps::collect_dock_items(&self.pinned);
@@ -1201,6 +1330,7 @@ impl DockApp {
             self.osd_hwnd,
             self.rem_hwnd,
             self.media_hwnd,
+            self.corner_clock_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ];
@@ -1222,6 +1352,7 @@ impl DockApp {
                 self.close_winlist();
                 self.hide_media_pill_now();
                 self.hide_osd_now();
+                self.hide_corner_clock_now();
                 self.close_reminder_alert();
                 self.cancel_vol_click();
                 self.cancel_bat_click();
@@ -1256,8 +1387,18 @@ impl DockApp {
         }
 
         // True zero-work idle sleep while auto-hidden off-screen with no popups open!
+        // When Corner Clock is enabled, refresh ONLY the local clock strings (GetLocalTime, ~0.002 ms;
+        // skips pixel rasterization completely until the displayed minute/second actually changes!).
         if self.is_fully_hidden() && !self.any_popup_open() {
             self.check_auto_hide();
+            if self.show_corner_clock && self.auto_hide_dock && !self.dock_hidden_for_fullscreen {
+                let (t_str, d_str) = sysinfo::read_clock_strings(self.clock_fmt);
+                self.sys.time_str = t_str;
+                self.sys.date_str = d_str;
+                self.sync_corner_clock(false);
+            } else if self.corner_clock_shown {
+                self.hide_corner_clock_now();
+            }
             return;
         }
 
@@ -1386,6 +1527,9 @@ impl DockApp {
         if !self.is_fully_hidden() {
             self.redraw_dock();
             self.sync_dock_window(true);
+        }
+        if self.corner_clock_shown || (self.show_corner_clock && self.is_fully_hidden()) {
+            self.sync_corner_clock(true);
         }
         if self.media_pill_shown {
             self.redraw_media_pill();
@@ -1612,6 +1756,9 @@ impl DockApp {
         } else if slide_changed {
             // Pure slide glide: move existing layered surface on GPU compositor with zero pixel redraw!
             self.sync_dock_window(false);
+        }
+        if slide_changed || self.corner_clock_shown || (self.show_corner_clock && self.auto_hide_dock && self.dock_slide > 0.35) {
+            self.sync_corner_clock(false);
         }
 
         if settled {
@@ -1913,6 +2060,7 @@ impl DockApp {
         self.media_reveal_spring.snap(0.0);
         self.media_expand_spring.snap(0.0);
         self.media_dib.destroy();
+        self.corner_clock_dib.destroy();
         render::clear_media_glass_cache();
         self.sync_peek_timer();
     }
@@ -2297,12 +2445,13 @@ impl DockApp {
         self.close_usage();
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
-        let prev_bt = self.sys.bt_on;
+        let prev_bt = (self.sys.bt_on, self.sys.bt_connected);
         self.sys = self.telemetry.read_with_format(self.clock_fmt, true);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
-        self.sys.bt_on = prev_bt;
+        self.sys.bt_on = prev_bt.0;
+        self.sys.bt_connected = prev_bt.1;
         self.power_hover = PowerHit::None;
         self.power_confirm = None;
         self.tracking_power_mouse = false;
@@ -2433,6 +2582,7 @@ impl DockApp {
                     self.wifi_networks.clear();
                     self.control_sub_scroll = 0;
                 }
+                self.sys.bt_connected = self.sys.bt_on && sysinfo::has_any_bluetooth_connected();
             }
             ControlPage::Bluetooth => {
                 if self.sys.bt_on {
@@ -2457,12 +2607,16 @@ impl DockApp {
                     }
                     let max_sc = self.bt_devices.len().saturating_sub(CTRL_SUB_MAX_ROWS);
                     self.control_sub_scroll = self.control_sub_scroll.min(max_sc);
+                    self.sys.bt_connected = self.bt_devices.iter().any(|d| d.connected);
                 } else {
                     self.bt_devices.clear();
                     self.control_sub_scroll = 0;
+                    self.sys.bt_connected = false;
                 }
             }
-            ControlPage::Main | ControlPage::SpeedTest => {}
+            ControlPage::Main | ControlPage::SpeedTest => {
+                self.sys.bt_connected = self.sys.bt_on && sysinfo::has_any_bluetooth_connected();
+            }
         }
     }
 
@@ -2756,12 +2910,13 @@ impl DockApp {
         self.close_winlist();
 
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
-        let prev_bt = self.sys.bt_on;
+        let prev_bt = (self.sys.bt_on, self.sys.bt_connected);
         self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
-        self.sys.bt_on = prev_bt;
+        self.sys.bt_on = prev_bt.0;
+        self.sys.bt_connected = prev_bt.1;
 
         let (y, m, d, _, _, _, _) = sysinfo::read_local_datetime();
         let today = Ymd { year: y, month: m, day: d };
@@ -2910,17 +3065,21 @@ impl DockApp {
     unsafe fn apply_clock_format_change(&mut self) {
         self.save_settings();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
-        let prev_bt = self.sys.bt_on;
+        let prev_bt = (self.sys.bt_on, self.sys.bt_connected);
         self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.sys.wifi_on = prev_wifi.0;
         self.sys.wifi_connected = prev_wifi.1;
         self.sys.wifi_ssid = prev_wifi.2;
-        self.sys.bt_on = prev_bt;
+        self.sys.bt_on = prev_bt.0;
+        self.sys.bt_connected = prev_bt.1;
         self.recompute_metrics();
         self.last_dock_rect = (0, 0, 0, 0);
         self.redraw_dock();
         if self.calendar_open {
             self.redraw_calendar(None);
+        }
+        if self.corner_clock_shown {
+            self.sync_corner_clock(false);
         }
     }
 
@@ -3611,6 +3770,11 @@ impl DockApp {
             "Show Top Pin Tab",
             self.show_pin_tab,
         );
+        add(
+            CMD_TOGGLE_CORNER_CLOCK,
+            "Corner Clock (When Hidden)",
+            self.show_corner_clock,
+        );
         let size_menu = CreatePopupMenu();
         if !size_menu.is_null() {
             for (id, label, pct) in [
@@ -3677,6 +3841,7 @@ impl DockApp {
                 self.sync_peek_timer();
                 if !self.auto_hide_dock {
                     self.dock_slide_target = 0.0;
+                    self.hide_corner_clock_now();
                     self.start_anim();
                 }
                 self.redraw_dock();
@@ -3688,6 +3853,15 @@ impl DockApp {
                 }
                 self.save_settings();
                 self.redraw_dock();
+            }
+            CMD_TOGGLE_CORNER_CLOCK => {
+                self.show_corner_clock = !self.show_corner_clock;
+                self.save_settings();
+                if !self.show_corner_clock {
+                    self.hide_corner_clock_now();
+                } else {
+                    self.sync_corner_clock(false);
+                }
             }
             CMD_SIZE_85 | CMD_SIZE_100 | CMD_SIZE_115 | CMD_SIZE_130 => {
                 let pct = match cmd {
@@ -3766,6 +3940,7 @@ impl DockApp {
             self.osd_hwnd,
             self.rem_hwnd,
             self.media_hwnd,
+            self.corner_clock_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ] {
@@ -3783,6 +3958,7 @@ impl DockApp {
         self.osd_hwnd = null_mut();
         self.rem_hwnd = null_mut();
         self.media_hwnd = null_mut();
+        self.corner_clock_hwnd = null_mut();
         self.winlist_hwnd = null_mut();
         self.preview_hwnd = null_mut();
         if !self.preview_brush.is_null() {
@@ -3803,6 +3979,7 @@ impl DockApp {
         self.osd_dib.destroy();
         self.rem_dib.destroy();
         self.media_dib.destroy();
+        self.corner_clock_dib.destroy();
         render::clear_media_glass_cache();
         self.winlist_dib.destroy();
         self.preview_hdr_dib.destroy();
@@ -5111,6 +5288,20 @@ unsafe extern "system" fn osd_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn corner_clock_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn rem_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -5772,6 +5963,13 @@ unsafe extern "system" fn control_wnd_proc(
                     app.refresh_control_wireless(false);
                     app.redraw_control(None);
                     app.redraw_dock();
+                } else {
+                    // Popup closed while background Wi-Fi/BT connect or disconnect finished:
+                    // still update dock mini-icon connected colors immediately!
+                    app.refresh_control_wireless(false);
+                    if !app.is_fully_hidden() {
+                        app.redraw_dock();
+                    }
                 }
             });
             return 0;
@@ -7070,6 +7268,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.sync_peek_timer();
                         if !app.auto_hide_dock {
                             app.dock_slide_target = 0.0;
+                            app.hide_corner_clock_now();
                             app.start_anim();
                         }
                         app.redraw_dock();
@@ -7864,6 +8063,23 @@ fn main() {
         };
         RegisterClassExW(&wc_media);
 
+        let corner_clock_cls = wide("LucentCornerClockClass");
+        let wc_corner_clock = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(corner_clock_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: corner_clock_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_corner_clock);
+
         let winlist_cls = wide("LucentWinListClass");
         let wc_winlist = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -8064,6 +8280,21 @@ fn main() {
             null(),
         );
 
+        let corner_clock_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            corner_clock_cls.as_ptr(),
+            wide("Lucent Corner Clock").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            116,
+            42,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
         let winlist_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             winlist_cls.as_ptr(),
@@ -8139,6 +8370,14 @@ fn main() {
             sys.wifi_on = w_on;
             sys.bt_on = b_on;
         }
+        if sys.wifi_on {
+            let (wc, ssid) = sysinfo::read_wifi_state();
+            sys.wifi_connected = wc;
+            sys.wifi_ssid = ssid;
+        }
+        if sys.bt_on {
+            sys.bt_connected = sysinfo::has_any_bluetooth_connected();
+        }
         let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
         let ui_scale = (dpi_scale * (dock_settings.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
         set_render_scale(ui_scale);
@@ -8176,6 +8415,7 @@ fn main() {
                 osd_hwnd,
                 rem_hwnd,
                 media_hwnd,
+                corner_clock_hwnd,
                 winlist_hwnd,
                 preview_hwnd,
                 preview_brush,
@@ -8211,6 +8451,7 @@ fn main() {
                 reminder_pos: dock_settings.reminder_pos,
                 reminder_snooze_mins: dock_settings.reminder_snooze_mins,
                 floating_media_pill: dock_settings.floating_media_pill,
+                show_corner_clock: dock_settings.show_corner_clock,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -8361,6 +8602,11 @@ fn main() {
                 osd_dib: DibSurface::empty(),
                 rem_dib: DibSurface::empty(),
                 media_dib: DibSurface::empty(),
+                corner_clock_dib: DibSurface::empty(),
+                corner_clock_shown: false,
+                corner_clock_alpha: 0,
+                corner_clock_pos: (0, 0),
+                corner_clock_last_key: (String::new(), String::new(), None, false, 0, 0),
                 winlist_dib: DibSurface::empty(),
                 preview_hdr_dib: DibSurface::empty(),
                 last_dock_rect: (0, 0, 0, 0),
@@ -8487,6 +8733,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         wifi_connected: true,
         wifi_ssid: "Home_5G".to_string(),
         bt_on: true,
+        bt_connected: true,
         volume_pct: 64,
         muted: false,
         time_str: "2:15 PM".to_string(),

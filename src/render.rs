@@ -1960,25 +1960,38 @@ pub unsafe fn render_dock(
     }
 
     // Right status column: compact mini Wi-Fi (top) + compact mini Bluetooth (directly below),
-    // each visible ONLY when its radio is ON (disappears completely when OFF)!
+    // each visible ONLY when its radio is ON (disappears completely when OFF).
+    // Connected -> bright blue-ish; ON but not connected -> muted grey-ish.
     let mx = vr[0] + vr[2] - 8.5;
-    let mini_col = if control_open {
-        [156, 216, 255, 245]
-    } else {
-        [205, 218, 238, 190]
-    };
     if sys.wifi_on {
         let wy = top_cy + 1.4;
-        draw_arc(dst, cw, ch, mx, wy, 3.6, 0.56, -PI * 0.78, -PI * 0.22, mini_col);
-        draw_arc(dst, cw, ch, mx, wy, 1.9, 0.56, -PI * 0.78, -PI * 0.22, mini_col);
-        fill_rrect(dst, cw, ch, mx - 0.75, wy - 0.3, 1.5, 1.5, 0.75, mini_col);
+        let wifi_col = if sys.wifi_connected {
+            if control_open {
+                [132, 214, 255, 255]
+            } else {
+                [88, 194, 255, 250]
+            }
+        } else if control_open {
+            [176, 184, 198, 205]
+        } else {
+            [152, 160, 174, 175]
+        };
+        draw_arc(dst, cw, ch, mx, wy, 3.6, 0.56, -PI * 0.78, -PI * 0.22, wifi_col);
+        draw_arc(dst, cw, ch, mx, wy, 1.9, 0.56, -PI * 0.78, -PI * 0.22, wifi_col);
+        fill_rrect(dst, cw, ch, mx - 0.75, wy - 0.3, 1.5, 1.5, 0.75, wifi_col);
     }
     if sys.bt_on {
         let by = bot_line_y as f32 + 6.2;
-        let bt_col = if control_open {
-            [156, 216, 255, 245]
+        let bt_col = if sys.bt_connected {
+            if control_open {
+                [132, 214, 255, 255]
+            } else {
+                [88, 194, 255, 250]
+            }
+        } else if control_open {
+            [176, 184, 198, 205]
         } else {
-            [135, 194, 255, 215]
+            [152, 160, 174, 175]
         };
         draw_segment(dst, cw, ch, mx, by - 3.6, mx, by + 3.6, 0.58, bt_col);
         draw_segment(dst, cw, ch, mx, by - 3.6, mx + 2.3, by - 1.7, 0.58, bt_col);
@@ -8996,5 +9009,110 @@ pub unsafe fn render_media_pill(
         draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c - 4.0, 1.0, ic);
         draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
         draw_segment(dst, cw, ch, nx_c - 4.2, ny_c - 4.0, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
+    }
+}
+
+// ------------------------------------------------------------ Auto-Hide Low-Opacity Corner Clock
+
+/// Logical `(width, height)` for the bottom-right auto-hide corner clock, adapting cleanly to
+/// the user's active dock clock format (24h/12h, seconds, weekday, year, date style).
+pub fn corner_clock_size(fmt: ClockFormat) -> (i32, i32) {
+    let w = (clock_w_for_format(fmt).round() as i32 + 18).clamp(96, 140);
+    (w, 42)
+}
+
+/// Renders the subtle, click-through bottom-right Corner Clock shown ONLY while the dock is auto-hidden.
+/// Uses a dual-contrast frosted obsidian pill (dark core + light glass hairline + crisp 1px text shadow)
+/// so even at low layered opacity (~58%) it remains effortlessly legible on pure white, pure black,
+/// or colorful wallpapers.
+pub unsafe fn render_corner_clock(
+    dst: &mut [u8],
+    lw: i32,
+    lh: i32,
+    time_str: &str,
+    date_str: &str,
+    focus_mmss: Option<&str>,
+    dnd_on: bool,
+    text: &TextPainter,
+) {
+    dst.fill(0);
+
+    let wf = lw as f32;
+    let hf = lh as f32;
+    let px = 2.0f32;
+    let py = 2.0f32;
+    let pw = (wf - 4.0).max(20.0);
+    let ph = (hf - 4.0).max(20.0);
+    let r = 11.0f32;
+
+    // 1. Soft dark outer halo (ensures visible contour against bright white windows)
+    fill_rrect(
+        dst,
+        lw,
+        lh,
+        px - 1.0,
+        py - 0.5,
+        pw + 2.0,
+        ph + 2.0,
+        r + 1.0,
+        [0, 0, 0, 74],
+    );
+    // 2. Subtle bright glass rim (ensures visible contour against pitch-black windows)
+    fill_rrect(dst, lw, lh, px, py, pw, ph, r, [255, 255, 255, 62]);
+    // 3. Translucent frosted obsidian core
+    fill_rrect(
+        dst,
+        lw,
+        lh,
+        px + 0.85,
+        py + 0.85,
+        pw - 1.7,
+        ph - 1.7,
+        r - 0.85,
+        [10, 14, 22, 186],
+    );
+    // 4. Whisper-soft top specular highlight lip
+    fill_rrect(
+        dst,
+        lw,
+        lh,
+        px + 10.0,
+        py + 1.0,
+        (pw - 20.0).max(8.0),
+        1.1,
+        0.55,
+        [255, 255, 255, 34],
+    );
+
+    let cx = wf * 0.5;
+    let time_y = (py as i32) + 4;
+    let date_y = (py as i32) + 20;
+
+    // 1px dark drop shadow behind both lines for universal legibility at low opacity
+    text.draw_centered(dst, lw, lh, text.font_semi_12, time_str, cx + 0.8, time_y + 1, [0, 0, 0, 220]);
+    text.draw_centered(dst, lw, lh, text.font_semi_12, time_str, cx, time_y, [250, 252, 255, 255]);
+
+    if let Some(f_mmss) = focus_mmss {
+        let mut focus_lbl = String::with_capacity(14);
+        let _ = write!(&mut focus_lbl, "Focus {f_mmss}");
+        text.draw_centered(dst, lw, lh, text.font_small_10, &focus_lbl, cx + 0.8, date_y + 1, [0, 0, 0, 220]);
+        text.draw_centered(dst, lw, lh, text.font_small_10, &focus_lbl, cx, date_y, [130, 216, 255, 250]);
+    } else {
+        text.draw_centered(dst, lw, lh, text.font_small_10, date_str, cx + 0.8, date_y + 1, [0, 0, 0, 220]);
+        text.draw_centered(dst, lw, lh, text.font_small_10, date_str, cx, date_y, [228, 236, 248, 235]);
+    }
+
+    if dnd_on {
+        fill_rrect(
+            dst,
+            lw,
+            lh,
+            px + pw - 8.5,
+            py + 5.0,
+            4.2,
+            4.2,
+            2.1,
+            [184, 142, 255, 245],
+        );
     }
 }

@@ -175,6 +175,18 @@ pub fn read_local_datetime() -> (i32, u32, u32, u32, u16, u16, u16) {
     }
 }
 
+/// Ultra-lightweight local clock string read (`GetLocalTime` only — zero CPU/RAM/process overhead).
+pub fn read_clock_strings(fmt: ClockFormat) -> (String, String) {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        (
+            format_clock_time(st.wHour, st.wMinute, st.wSecond, fmt),
+            format_clock_date(st.wYear, st.wMonth, st.wDay, st.wDayOfWeek, fmt),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SysSnapshot {
     pub cpu_pct: u32,
@@ -190,6 +202,7 @@ pub struct SysSnapshot {
     pub wifi_connected: bool,
     pub wifi_ssid: String,
     pub bt_on: bool,
+    pub bt_connected: bool,
     pub volume_pct: u32,
     pub muted: bool,
     pub time_str: String,
@@ -212,6 +225,7 @@ impl Default for SysSnapshot {
             wifi_connected: false,
             wifi_ssid: String::new(),
             bt_on: false,
+            bt_connected: false,
             volume_pct: 50,
             muted: false,
             time_str: "12:00".to_string(),
@@ -593,6 +607,7 @@ impl Telemetry {
             wifi_connected: false,
             wifi_ssid: String::new(),
             bt_on: false,
+            bt_connected: false,
             volume_pct,
             muted,
             time_str: self.cached_time_str.clone(),
@@ -2106,6 +2121,43 @@ unsafe fn bth_acl_disconnect(mut address: u64) -> bool {
         CloseHandle(hradio);
     }
     ok
+}
+
+/// Fast zero-SetupAPI, zero-allocation check whether ANY Bluetooth device is currently connected.
+pub fn has_any_bluetooth_connected() -> bool {
+    let Some(bp) = bt_procs() else {
+        return false;
+    };
+    unsafe {
+        let sp = BtDeviceSearchParams {
+            dw_size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
+            return_authenticated: 0,
+            return_remembered: 0,
+            return_unknown: 0,
+            return_connected: 1,
+            issue_inquiry: 0,
+            timeout_multiplier: 0,
+            h_radio: null_mut(),
+        };
+        let mut info: BtDeviceInfo = std::mem::zeroed();
+        info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+        let hfind = (bp.find_first_dev)(&sp, &mut info);
+        if hfind.is_null() {
+            return false;
+        }
+        let mut any = false;
+        loop {
+            if info.connected != 0 {
+                any = true;
+                break;
+            }
+            if (bp.find_next_dev)(hfind, &mut info) == 0 {
+                break;
+            }
+        }
+        (bp.find_close_dev)(hfind);
+        any
+    }
 }
 
 /// Fast zero-SetupAPI check whether a specific paired Bluetooth device (`address`) is connected.

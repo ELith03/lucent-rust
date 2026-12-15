@@ -25,11 +25,16 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TOGGLE_MSG: AtomicU32 = AtomicU32::new(0);
 static NOTIFY_RESTORE_MSG: AtomicU32 = AtomicU32::new(0);
+static NOTIFY_OSD_MSG: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
 
 const VK_R: u32 = 0x52;
+const VK_CAPITAL_U32: u32 = 0x14;
+const VK_VOLUME_MUTE_U32: u32 = 0xAD;
+const VK_VOLUME_DOWN_U32: u32 = 0xAE;
+const VK_VOLUME_UP_U32: u32 = 0xAF;
 
 pub fn set_winkey_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -44,10 +49,16 @@ pub fn is_winkey_enabled() -> bool {
 }
 
 /// Starts the low-level keyboard hook thread cleanly.
-pub fn start(notify_hwnd: HWND, toggle_launcher_msg: u32, emergency_restore_msg: u32) {
+pub fn start(
+    notify_hwnd: HWND,
+    toggle_launcher_msg: u32,
+    emergency_restore_msg: u32,
+    osd_hotkey_msg: u32,
+) {
     NOTIFY_HWND.store(notify_hwnd as isize, Ordering::SeqCst);
     NOTIFY_TOGGLE_MSG.store(toggle_launcher_msg, Ordering::SeqCst);
     NOTIFY_RESTORE_MSG.store(emergency_restore_msg, Ordering::SeqCst);
+    NOTIFY_OSD_MSG.store(osd_hotkey_msg, Ordering::SeqCst);
 
     let _ = std::thread::Builder::new()
         .name("lucent-winkey".into())
@@ -179,6 +190,20 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
 
         let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let vk = info.vkCode;
+
+        // Instant OSD trigger for hardware Volume / Mute / Caps Lock keys (never blocks the key!)
+        if pressed
+            && matches!(
+                vk,
+                VK_VOLUME_MUTE_U32 | VK_VOLUME_DOWN_U32 | VK_VOLUME_UP_U32 | VK_CAPITAL_U32
+            )
+        {
+            let h = NOTIFY_HWND.load(Ordering::Relaxed) as HWND;
+            let msg = NOTIFY_OSD_MSG.load(Ordering::Relaxed);
+            if !h.is_null() && msg != 0 {
+                PostMessageW(h, msg, vk as usize, 0);
+            }
+        }
 
         // Emergency escape: Ctrl + Alt + Shift + R restores the native Windows taskbar immediately!
         if pressed && vk == VK_R {

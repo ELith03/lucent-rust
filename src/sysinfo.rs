@@ -52,6 +52,7 @@ pub struct BtDevice {
     pub address: u64,
     pub connected: bool,
     pub is_audio: bool,
+    pub battery_pct: Option<u8>,
 }
 
 /// User-customizable dock clock & date format options (saved in `settings.txt`).
@@ -1196,15 +1197,45 @@ fn combase_procs() -> Option<&'static CombaseProcs> {
         .as_ref()
 }
 
+#[repr(C)]
+struct SpDevinfoData {
+    cb_size: u32,
+    class_guid: GUID,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[repr(C)]
+struct DevPropKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
+    fmtid: GUID {
+        data1: 0x104E_A319,
+        data2: 0x6EE2,
+        data3: 0x4701,
+        data4: [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
+    },
+    pid: 2,
+};
+
 type FnGetClassDevs = extern "system" fn(*const GUID, *const u16, *mut c_void, u32) -> *mut c_void;
 type FnEnumIf = extern "system" fn(*mut c_void, *mut c_void, *const GUID, u32, *mut SpDeviceInterfaceData) -> i32;
 type FnGetDetail = extern "system" fn(*mut c_void, *mut SpDeviceInterfaceData, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type FnEnumDevInfo = extern "system" fn(*mut c_void, u32, *mut SpDevinfoData) -> i32;
+type FnGetDevInstId = extern "system" fn(*mut c_void, *mut SpDevinfoData, *mut u16, u32, *mut u32) -> i32;
+type FnGetDevProp = extern "system" fn(*mut c_void, *mut SpDevinfoData, *const DevPropKey, *mut u32, *mut u8, u32, *mut u32, u32) -> i32;
 type FnDestroyList = extern "system" fn(*mut c_void) -> i32;
 
 struct SetupApiProcs {
     get_class_devs: FnGetClassDevs,
     enum_if: FnEnumIf,
     get_detail: FnGetDetail,
+    enum_dev_info: FnEnumDevInfo,
+    get_dev_inst_id: FnGetDevInstId,
+    get_dev_prop: FnGetDevProp,
     destroy_list: FnDestroyList,
 }
 
@@ -1221,10 +1252,72 @@ fn setupapi_procs() -> Option<&'static SetupApiProcs> {
                 get_class_devs: std::mem::transmute(GetProcAddress(hmod, b"SetupDiGetClassDevsW\0".as_ptr())?),
                 enum_if: std::mem::transmute(GetProcAddress(hmod, b"SetupDiEnumDeviceInterfaces\0".as_ptr())?),
                 get_detail: std::mem::transmute(GetProcAddress(hmod, b"SetupDiGetDeviceInterfaceDetailW\0".as_ptr())?),
+                enum_dev_info: std::mem::transmute(GetProcAddress(hmod, b"SetupDiEnumDeviceInfo\0".as_ptr())?),
+                get_dev_inst_id: std::mem::transmute(GetProcAddress(hmod, b"SetupDiGetDeviceInstanceIdW\0".as_ptr())?),
+                get_dev_prop: std::mem::transmute(GetProcAddress(hmod, b"SetupDiGetDevicePropertyW\0".as_ptr())?),
                 destroy_list: std::mem::transmute(GetProcAddress(hmod, b"SetupDiDestroyDeviceInfoList\0".as_ptr())?),
             })
         })
         .as_ref()
+}
+
+/// Reads live Bluetooth battery % (`DEVPKEY_Bluetooth_Battery`) keyed by lowercase 12-hex MAC address.
+unsafe fn read_bt_batteries() -> Vec<(String, u8)> {
+    let Some(sp) = setupapi_procs() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, u8)> = Vec::new();
+    // DIGCF_PRESENT (0x02) | DIGCF_ALLCLASSES (0x04) = 0x06
+    for enumerator in ["BTHENUM", "BTHLE"] {
+        let w_enum = wide_z(enumerator);
+        let dev_set = (sp.get_class_devs)(null(), w_enum.as_ptr(), null_mut(), 0x06);
+        if dev_set.is_null() || dev_set == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut info: SpDevinfoData = std::mem::zeroed();
+            info.cb_size = std::mem::size_of::<SpDevinfoData>() as u32;
+            if (sp.enum_dev_info)(dev_set, idx, &mut info) == 0 {
+                break;
+            }
+            idx += 1;
+
+            let mut prop_type = 0u32;
+            let mut bat_val = 0u8;
+            let mut req_sz = 0u32;
+            if (sp.get_dev_prop)(
+                dev_set,
+                &mut info,
+                &DEVPKEY_BLUETOOTH_BATTERY,
+                &mut prop_type,
+                &mut bat_val,
+                1,
+                &mut req_sz,
+                0,
+            ) == 0
+                || bat_val > 100
+            {
+                continue;
+            }
+
+            let mut id_buf = [0u16; 260];
+            if (sp.get_dev_inst_id)(
+                dev_set,
+                &mut info,
+                id_buf.as_mut_ptr(),
+                id_buf.len() as u32,
+                &mut req_sz,
+            ) != 0
+            {
+                let len = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+                let inst = String::from_utf16_lossy(&id_buf[..len]).to_ascii_lowercase();
+                found.push((inst, bat_val));
+            }
+        }
+        (sp.destroy_list)(dev_set);
+    }
+    found
 }
 
 /// Reads live Wi-Fi connection state & SSID directly via `wlanapi.dll` (called on popup open only).
@@ -1825,6 +1918,7 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
         info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
 
         let mut out = Vec::new();
+        let bat_entries = read_bt_batteries();
         let hfind = (bp.find_first_dev)(&sp, &mut info);
         if !hfind.is_null() {
             loop {
@@ -1833,11 +1927,22 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
                 if !name.is_empty() {
                     // Major Device Class bits 8..12: 4 = Audio/Video (headphones, earbuds, speakers)
                     let major = (info.class_of_device >> 8) & 0x1F;
+                    let connected = info.connected != 0;
+                    let battery_pct = if connected && info.address != 0 {
+                        let mac = format!("{:012x}", info.address);
+                        bat_entries
+                            .iter()
+                            .find(|(inst, _)| inst.contains(&mac))
+                            .map(|(_, pct)| *pct)
+                    } else {
+                        None
+                    };
                     out.push(BtDevice {
                         name,
                         address: info.address,
-                        connected: info.connected != 0,
+                        connected,
                         is_audio: major == 4,
+                        battery_pct,
                     });
                 }
                 if (bp.find_next_dev)(hfind, &mut info) == 0 {

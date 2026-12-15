@@ -3,8 +3,13 @@
 mod apps;
 mod autostart;
 mod calendar;
+mod clipboard;
+mod media;
+mod osd;
 mod render;
+mod screentime;
 mod speedtest;
+mod spring;
 mod sysinfo;
 mod taskbar;
 mod winkey;
@@ -14,23 +19,30 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
 use calendar::{build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer, Ymd};
+use clipboard::{ClipboardHistory, WM_CLIPBOARDUPDATE_MSG};
+use media::{MediaAction, MediaSnapshot};
+use osd::{OsdKind, OsdState};
 use render::{
-    brightness_pct_from_x, calendar_popup_hit_test, clock_w_for_format, control_popup_hit_test,
-    control_popup_size, control_volume_pct_from_x, launcher_hit_test, magnify_scale,
-    power_popup_hit_test, preview_close_hit, render_calendar_popup, render_control_popup,
-    render_dock, render_launcher, render_power_popup, render_preview_header, render_scale,
-    render_tray_popup, render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test,
-    tray_popup_size, winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage,
-    ControlHit, ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter, WinListHit,
-    CAL_H, CAL_W, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS,
-    LAUNCHER_W, POWER_H, POWER_W, PREVIEW_HEADER_H, WINLIST_W,
+    brightness_pct_from_x, calendar_popup_hit_test, clip_popup_hit_test, clock_w_for_format,
+    control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
+    magnify_scale, power_popup_hit_test, preview_close_hit, render_calendar_popup,
+    render_clip_popup, render_control_popup, render_dock, render_launcher, render_osd_popup,
+    render_power_popup, render_preview_header, render_scale, render_tray_popup, render_usage_popup,
+    render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test, tray_popup_size,
+    usage_popup_hit_test, winlist_popup_hit_test, winlist_popup_size, CalendarHit, CalendarPage,
+    ClipHit, ControlHit, ControlPage, DockHit, DockMetrics, LauncherHit, PowerHit, TextPainter,
+    UsageHit, WinListHit, CAL_H, CAL_W, CLIP_H, CLIP_MAX_ROWS, CLIP_W, CTRL_H_COMPACT,
+    CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, OSD_H, OSD_W, POWER_H,
+    POWER_W, PREVIEW_HEADER_H, USAGE_H, USAGE_W, WINLIST_W,
 };
+use screentime::ScreenTimeTracker;
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
+use spring::Spring;
 use sysinfo::{BtDevice, ClockFormat, SysSnapshot, Telemetry, WifiNetwork};
 use taskbar::TaskbarMode;
 use windows_sys::Win32::Foundation::{
@@ -58,8 +70,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -86,6 +98,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_TOGGLE_LAUNCHER: u32 = WM_USER + 10;
 const WM_EMERGENCY_RESTORE: u32 = WM_USER + 11;
+const WM_OSD_HOTKEY: u32 = WM_USER + 12;
+const WM_MEDIA_READY: u32 = WM_USER + 15;
+
+static LATEST_MEDIA: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
+
+fn latest_media_slot() -> &'static Mutex<MediaSnapshot> {
+    LATEST_MEDIA.get_or_init(|| Mutex::new(MediaSnapshot::default()))
+}
 const WM_CTRL_REFRESH: u32 = WM_USER + 12;
 const WM_SPEED_UPDATE: u32 = WM_USER + 13;
 const CTRL_OP_BT_MASK: usize = 0x4000_0000;
@@ -137,6 +157,7 @@ const TIMER_SINGLE_PREVIEW: usize = 7;
 const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
 const TIMER_STATS_CLICK: usize = 10;
+const TIMER_CLIP_FLASH: usize = 11;
 
 const CMD_TB_HIDDEN: usize = 2001;
 const CMD_TB_AUTOHIDE: usize = 2002;
@@ -273,6 +294,10 @@ impl Drop for DibSurface {
 }
 
 unsafe fn push_dib(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>) {
+    push_dib_alpha(hwnd, dib, pos, 255);
+}
+
+unsafe fn push_dib_alpha(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>, alpha: u8) {
     if hwnd.is_null() || dib.dc.is_null() || dib.w <= 0 || dib.h <= 0 {
         return;
     }
@@ -284,7 +309,7 @@ unsafe fn push_dib(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>) {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: alpha,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     let dst_pt = pos.map(|(x, y)| POINT { x, y });
@@ -305,6 +330,19 @@ unsafe fn push_dib(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>) {
     );
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PopupAnimKind {
+    None,
+    Launcher,
+    Tray,
+    Power,
+    Control,
+    Calendar,
+    Clip,
+    Usage,
+    WinList,
+}
+
 struct DockApp {
     dock_hwnd: HWND,
     launcher_hwnd: HWND,
@@ -312,6 +350,9 @@ struct DockApp {
     power_hwnd: HWND,
     control_hwnd: HWND,
     calendar_hwnd: HWND,
+    clip_hwnd: HWND,
+    usage_hwnd: HWND,
+    osd_hwnd: HWND,
     winlist_hwnd: HWND,
     preview_hwnd: HWND,
     preview_brush: HBRUSH,
@@ -325,7 +366,12 @@ struct DockApp {
     items: Vec<DockItem>,
     metrics: DockMetrics,
     scales: Vec<f32>,
+    scale_springs: Vec<Spring>,
     target_scales: Vec<f32>,
+    dock_slide_spring: Spring,
+    popup_spring: Spring,
+    popup_anim_kind: PopupAnimKind,
+    popup_anim_pos: (i32, i32),
 
     screen_rect: RECT,
     hover: DockHit,
@@ -416,6 +462,30 @@ struct DockApp {
     calendar_note_draft: String,
     focus_timer: FocusTimer,
 
+    // Now Playing media session (WinRT SMTC, queried on-demand)
+    media: MediaSnapshot,
+    media_gen: usize,
+
+    // Floating OSD pill (Volume, Brightness, Charging, Caps Lock, DND, Energy Saver, Night Light)
+    osd: OsdState,
+    osd_shown: bool,
+
+    // Clipboard History popup state (event-driven WM_CLIPBOARDUPDATE)
+    clip_open: bool,
+    last_clip_close: Instant,
+    clip_hover: ClipHit,
+    clip_scroll: usize,
+    clip_copied_flash: Option<usize>,
+    tracking_clip_mouse: bool,
+    clipboard: ClipboardHistory,
+
+    // Screen Time Today popup state (1 Hz AFK-aware active app tracker)
+    usage_open: bool,
+    last_usage_close: Instant,
+    usage_hover: UsageHit,
+    tracking_usage_mouse: bool,
+    screentime: ScreenTimeTracker,
+
     // Liquid-Glass Multi-Window Picker popup state (e.g. multiple RDP / Chrome / Explorer windows)
     winlist_open: bool,
     winlist_by_hover: bool,
@@ -452,6 +522,9 @@ struct DockApp {
     power_dib: DibSurface,
     control_dib: DibSurface,
     calendar_dib: DibSurface,
+    clip_dib: DibSurface,
+    usage_dib: DibSurface,
+    osd_dib: DibSurface,
     winlist_dib: DibSurface,
     preview_hdr_dib: DibSurface,
     last_dock_rect: (i32, i32, i32, i32),
@@ -690,6 +763,8 @@ impl DockApp {
             || self.power_open
             || self.control_open
             || self.calendar_open
+            || self.clip_open
+            || self.usage_open
             || self.winlist_open
     }
 
@@ -747,6 +822,8 @@ impl DockApp {
             || self.power_open
             || self.control_open
             || self.calendar_open
+            || self.clip_open
+            || self.usage_open
             || self.winlist_open
             || (self.preview_open && self.preview_from_dock)
             || self.menu_open
@@ -955,6 +1032,8 @@ impl DockApp {
                 self.power_open,
                 self.control_open,
                 self.calendar_open,
+                self.clip_open,
+                self.usage_open,
                 focus_mmss.as_deref(),
                 self.winlist_open || self.preview_from_dock,
                 &self.text,
@@ -1014,6 +1093,7 @@ impl DockApp {
         self.recompute_metrics();
         if self.scales.len() != self.items.len() {
             self.scales.resize(self.items.len(), 1.0);
+            self.scale_springs.resize(self.items.len(), Spring::icon_mag(1.0));
             self.target_scales.resize(self.items.len(), 1.0);
         }
     }
@@ -1038,9 +1118,16 @@ impl DockApp {
             self.power_hwnd,
             self.control_hwnd,
             self.calendar_hwnd,
+            self.clip_hwnd,
+            self.usage_hwnd,
+            self.osd_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ];
+
+        // Track Today's active foreground app Screen Time (1 Hz, auto-pauses when AFK >= 60s)
+        self.screentime.tick_1s(&own);
+
         let fs = is_fullscreen_active(&self.screen_rect, &own);
         if fs != self.dock_hidden_for_fullscreen {
             self.dock_hidden_for_fullscreen = fs;
@@ -1050,6 +1137,8 @@ impl DockApp {
                 self.close_power();
                 self.close_control();
                 self.close_calendar();
+                self.close_clip();
+                self.close_usage();
                 self.close_winlist();
                 self.cancel_vol_click();
                 self.cancel_bat_click();
@@ -1079,6 +1168,26 @@ impl DockApp {
 
         self.refresh_live_snapshot();
 
+        // Detect AC Charger plugged/unplugged for automatic Dynamic-Island OSD alert!
+        if self.osd.initialized {
+            if self.sys.battery_pct.is_some() && self.sys.charging != self.osd.last_charging {
+                let pct = self.sys.battery_pct.unwrap_or(100);
+                self.show_osd(
+                    OsdKind::Charging {
+                        plugged: self.sys.charging,
+                        pct,
+                    },
+                    1800,
+                );
+            }
+            self.osd.last_charging = self.sys.charging;
+            self.osd.last_vol = (self.sys.volume_pct, self.sys.muted);
+        } else {
+            self.osd.initialized = true;
+            self.osd.last_charging = self.sys.charging;
+            self.osd.last_vol = (self.sys.volume_pct, self.sys.muted);
+        }
+
         // Check auto-hide cursor state cleanly
         self.check_auto_hide();
 
@@ -1091,9 +1200,15 @@ impl DockApp {
         }
         if self.control_open {
             self.redraw_control(None);
+            if self.control_page == ControlPage::Main {
+                self.refresh_media_async();
+            }
         }
         if self.calendar_open {
             self.redraw_calendar(None);
+        }
+        if self.usage_open {
+            self.redraw_usage(None);
         }
         if self.winlist_open {
             if let Some(item) = self.items.iter().find(|it| it.key == self.winlist_app_key).cloned() {
@@ -1123,6 +1238,8 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
         self.screen_rect = primary_monitor_rect();
         self.sync_ui_scale();
@@ -1169,32 +1286,94 @@ impl DockApp {
     unsafe fn step_anim(&mut self) {
         let dt = self.last_anim.elapsed().as_secs_f32().clamp(0.004, 0.05);
         self.last_anim = Instant::now();
-        let k = 1.0 - (-18.0 * dt).exp();
 
         let mut settled = true;
         let mut scales_changed = false;
-        for (s, &t) in self.scales.iter_mut().zip(self.target_scales.iter()) {
-            let diff = t - *s;
-            if diff.abs() > 0.003 {
-                *s += diff * k;
+        if self.scale_springs.len() != self.scales.len() {
+            self.scale_springs = self.scales.iter().map(|&s| Spring::icon_mag(s)).collect();
+        }
+        for ((s, sp), &t) in self
+            .scales
+            .iter_mut()
+            .zip(self.scale_springs.iter_mut())
+            .zip(self.target_scales.iter())
+        {
+            sp.set_target(t);
+            if sp.step(dt) {
+                *s = sp.pos.clamp(0.78, 1.45);
+                scales_changed = true;
+            }
+            if !sp.is_settled() {
                 settled = false;
-                scales_changed = true;
-            } else if (*s - t).abs() > f32::EPSILON {
-                *s = t;
-                scales_changed = true;
             }
         }
 
         let mut slide_changed = false;
-        let sdiff = self.dock_slide_target - self.dock_slide;
-        if sdiff.abs() > 0.004 {
-            let speed = if sdiff < 0.0 { 19.0 } else { 14.0 };
-            self.dock_slide += sdiff * (1.0 - (-speed * dt).exp());
+        self.dock_slide_spring.set_target(self.dock_slide_target);
+        if self.dock_slide_spring.step(dt) {
+            self.dock_slide = self.dock_slide_spring.pos.clamp(-0.08, 1.0);
+            slide_changed = true;
+        }
+        if !self.dock_slide_spring.is_settled() {
             settled = false;
-            slide_changed = true;
-        } else if (self.dock_slide - self.dock_slide_target).abs() > f32::EPSILON {
-            self.dock_slide = self.dock_slide_target;
-            slide_changed = true;
+        }
+
+        // Smooth GPU-composited spring slide + alpha fade-in for the active popup (zero pixel redraw!)
+        if self.popup_anim_kind != PopupAnimKind::None {
+            let _ = self.popup_spring.step(dt);
+            let t = self.popup_spring.pos;
+            let offset_y = ((1.0 - t) * scale_px(14) as f32).round() as i32;
+            let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let pos = Some((self.popup_anim_pos.0, self.popup_anim_pos.1 + offset_y));
+            match self.popup_anim_kind {
+                PopupAnimKind::Launcher if self.launcher_open => {
+                    push_dib_alpha(self.launcher_hwnd, &self.launcher_dib, pos, alpha);
+                }
+                PopupAnimKind::Tray if self.tray_open => {
+                    push_dib_alpha(self.tray_hwnd, &self.tray_dib, pos, alpha);
+                }
+                PopupAnimKind::Power if self.power_open => {
+                    push_dib_alpha(self.power_hwnd, &self.power_dib, pos, alpha);
+                }
+                PopupAnimKind::Control if self.control_open => {
+                    push_dib_alpha(self.control_hwnd, &self.control_dib, pos, alpha);
+                }
+                PopupAnimKind::Calendar if self.calendar_open => {
+                    push_dib_alpha(self.calendar_hwnd, &self.calendar_dib, pos, alpha);
+                }
+                PopupAnimKind::Clip if self.clip_open => {
+                    push_dib_alpha(self.clip_hwnd, &self.clip_dib, pos, alpha);
+                }
+                PopupAnimKind::Usage if self.usage_open => {
+                    push_dib_alpha(self.usage_hwnd, &self.usage_dib, pos, alpha);
+                }
+                PopupAnimKind::WinList if self.winlist_open => {
+                    push_dib_alpha(self.winlist_hwnd, &self.winlist_dib, pos, alpha);
+                }
+                _ => {
+                    self.popup_anim_kind = PopupAnimKind::None;
+                }
+            }
+            if self.popup_spring.is_settled() {
+                self.popup_anim_kind = PopupAnimKind::None;
+            } else {
+                settled = false;
+            }
+        }
+
+        // Dynamic-Island Floating OSD pill spring animation + auto-hide & DIB free!
+        if self.osd.active {
+            let (still_active, just_finished) = self.osd.step(dt);
+            if just_finished {
+                if self.osd_shown {
+                    self.osd_shown = false;
+                    ShowWindow(self.osd_hwnd, SW_HIDE);
+                }
+                self.osd_dib.destroy();
+            } else if still_active {
+                self.sync_osd_window();
+                settled = false;
+            }
         }
 
         if self.is_fully_hidden() {
@@ -1217,6 +1396,93 @@ impl DockApp {
         }
     }
 
+    unsafe fn start_popup_spring(&mut self, kind: PopupAnimKind, target_pos: (i32, i32)) {
+        self.popup_anim_kind = kind;
+        self.popup_anim_pos = target_pos;
+        self.popup_spring = Spring::popup(0.18);
+        self.popup_spring.set_target(1.0);
+        self.start_anim();
+    }
+
+    unsafe fn show_osd(&mut self, kind: OsdKind, duration_ms: u64) {
+        if self.dock_hidden_for_fullscreen {
+            return;
+        }
+        let ow = scale_px(OSD_W);
+        let oh = scale_px(OSD_H);
+        self.osd_dib.ensure(ow, oh);
+        if self.osd_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.osd_dib.bits, (ow * oh * 4) as usize);
+        render_osd_popup(out, &kind, &self.text);
+        self.osd.show(kind, duration_ms);
+        self.sync_osd_window();
+        if !self.osd_shown {
+            self.osd_shown = true;
+            ShowWindow(self.osd_hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.start_anim();
+    }
+
+    unsafe fn sync_osd_window(&mut self) {
+        let ow = scale_px(OSD_W);
+        let oh = scale_px(OSD_H);
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        let ox = self.screen_rect.left + (sw - ow) / 2;
+        let base_y = if !self.is_fully_hidden() && self.dock_shown {
+            let (_, dy) = self.dock_origin();
+            (dy + scale_px(self.metrics.pill_y) - oh - scale_px(12)).max(self.screen_rect.top + 8)
+        } else {
+            self.screen_rect.bottom - oh - scale_px(26)
+        };
+        let t = self.osd.spring.pos;
+        let slide = ((1.0 - t) * scale_px(18) as f32).round() as i32;
+        let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
+        push_dib_alpha(self.osd_hwnd, &self.osd_dib, Some((ox, base_y + slide)), alpha);
+        SetWindowPos(
+            self.osd_hwnd,
+            HWND_TOPMOST,
+            ox,
+            base_y + slide,
+            ow,
+            oh,
+            SWP_NOACTIVATE,
+        );
+    }
+
+    unsafe fn refresh_media_async(&mut self) {
+        self.media_gen = self.media_gen.wrapping_add(1).max(1);
+        let gen = self.media_gen;
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new()
+            .name("lucent-media".into())
+            .spawn(move || {
+                let snap = media::read_media_snapshot();
+                if let Ok(mut g) = latest_media_slot().lock() {
+                    *g = snap;
+                }
+                PostMessageW(hwnd_raw as HWND, WM_MEDIA_READY, gen, 0);
+            });
+    }
+
+    unsafe fn trigger_media_action(&mut self, action: MediaAction) {
+        self.media_gen = self.media_gen.wrapping_add(1).max(1);
+        let gen = self.media_gen;
+        let hwnd_raw = self.control_hwnd as isize;
+        let _ = std::thread::Builder::new()
+            .name("lucent-media-act".into())
+            .spawn(move || {
+                media::send_media_action(action);
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                let snap = media::read_media_snapshot();
+                if let Ok(mut g) = latest_media_slot().lock() {
+                    *g = snap;
+                }
+                PostMessageW(hwnd_raw as HWND, WM_MEDIA_READY, gen, 0);
+            });
+    }
+
     // ------------------------------------------------------------ Quick App Search Launcher
 
     unsafe fn toggle_launcher(&mut self) {
@@ -1232,6 +1498,8 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
         if self.search_index.is_empty() {
             self.search_index = apps::build_search_index();
@@ -1244,6 +1512,7 @@ impl DockApp {
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
         let lw = scale_px(LAUNCHER_W);
         let lh = scale_px(LAUNCHER_H);
@@ -1266,6 +1535,7 @@ impl DockApp {
         self.redraw_launcher(Some((lx, ly)));
         ShowWindow(self.launcher_hwnd, SW_SHOW);
         SetForegroundWindow(self.launcher_hwnd);
+        self.start_popup_spring(PopupAnimKind::Launcher, (lx, ly));
         self.redraw_dock();
     }
 
@@ -1298,6 +1568,8 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
         self.tray_entries = apps::collect_tray_entries();
         self.tray_hover = None;
@@ -1306,6 +1578,7 @@ impl DockApp {
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
         let (tw_l, th_l) = tray_popup_size(self.tray_entries.len());
         let tw = scale_px(tw_l);
@@ -1317,12 +1590,13 @@ impl DockApp {
             self.screen_rect.left + 8,
             (self.screen_rect.right - tw - 8).max(self.screen_rect.left + 8),
         );
-        let ty = (dy + scale_px(self.metrics.pill_y) - th + scale_px(4)).max(self.screen_rect.top + 8);
+        let ty = (dy + scale_px(self.metrics.pill_y) - th - scale_px(6)).max(self.screen_rect.top + 8);
 
         SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
         self.redraw_tray(Some((tx, ty)));
         ShowWindow(self.tray_hwnd, SW_SHOW);
         SetForegroundWindow(self.tray_hwnd);
+        self.start_popup_spring(PopupAnimKind::Tray, (tx, ty));
         self.redraw_dock();
     }
 
@@ -1376,6 +1650,8 @@ impl DockApp {
         self.close_tray();
         self.close_control();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = self.sys.bt_on;
@@ -1391,6 +1667,7 @@ impl DockApp {
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
         let pw = scale_px(POWER_W);
         let ph = scale_px(POWER_H);
@@ -1415,6 +1692,7 @@ impl DockApp {
         self.redraw_power(Some((px, py)));
         ShowWindow(self.power_hwnd, SW_SHOW);
         SetForegroundWindow(self.power_hwnd);
+        self.start_popup_spring(PopupAnimKind::Power, (px, py));
         self.redraw_dock();
     }
 
@@ -1567,6 +1845,8 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
         self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.control_page = ControlPage::Main;
@@ -1580,18 +1860,22 @@ impl DockApp {
         self.tracking_control_mouse = false;
         self.control_open = true;
         self.refresh_control_wireless(false);
+        self.refresh_media_async();
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
-        self.reposition_and_redraw_control();
+        let pos = self.reposition_and_redraw_control();
         ShowWindow(self.control_hwnd, SW_SHOW);
         SetForegroundWindow(self.control_hwnd);
+        self.start_popup_spring(PopupAnimKind::Control, pos);
         self.redraw_dock();
     }
 
-    unsafe fn reposition_and_redraw_control(&mut self) {
-        let (cw_l, ch_l) = control_popup_size(self.control_page, self.control_expanded);
+    unsafe fn reposition_and_redraw_control(&mut self) -> (i32, i32) {
+        let (cw_l, ch_l) =
+            control_popup_size(self.control_page, self.control_expanded, self.media.has_session);
         let cw = scale_px(cw_l);
         let ch = scale_px(ch_l);
         let (dx, dy) = self.dock_origin();
@@ -1604,6 +1888,7 @@ impl DockApp {
         let cy = (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
         SetWindowPos(self.control_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_control(Some((cx, cy)));
+        (cx, cy)
     }
 
     unsafe fn close_control(&mut self) {
@@ -1632,7 +1917,8 @@ impl DockApp {
     }
 
     unsafe fn redraw_control(&mut self, pos: Option<(i32, i32)>) {
-        let (cw_l, ch_l) = control_popup_size(self.control_page, self.control_expanded);
+        let (cw_l, ch_l) =
+            control_popup_size(self.control_page, self.control_expanded, self.media.has_session);
         let cw = scale_px(cw_l);
         let ch = scale_px(ch_l);
         self.control_dib.ensure(cw, ch);
@@ -1653,6 +1939,7 @@ impl DockApp {
             self.wifi_pw_ssid.as_deref(),
             self.wifi_pw_text.chars().count(),
             &self.speed_snapshot,
+            &self.media,
             &self.text,
         );
         push_dib(self.control_hwnd, &self.control_dib, pos);
@@ -1823,6 +2110,8 @@ impl DockApp {
         self.close_tray();
         self.close_power();
         self.close_control();
+        self.close_clip();
+        self.close_usage();
         self.close_winlist();
 
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
@@ -1847,6 +2136,7 @@ impl DockApp {
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
         let cw = scale_px(CAL_W);
         let ch = scale_px(CAL_H);
@@ -1874,6 +2164,7 @@ impl DockApp {
         self.redraw_calendar(Some((cx, cy)));
         ShowWindow(self.calendar_hwnd, SW_SHOW);
         SetForegroundWindow(self.calendar_hwnd);
+        self.start_popup_spring(PopupAnimKind::Calendar, (cx, cy));
         self.redraw_dock();
     }
 
@@ -1881,10 +2172,10 @@ impl DockApp {
         if !self.calendar_open {
             return;
         }
-        // Auto-save any typed note if the user clicks outside without pressing Enter first
+        // Auto-save any typed reminder if the user clicks outside without pressing Enter first
         if self.calendar_note_editing {
             let draft = std::mem::take(&mut self.calendar_note_draft);
-            self.calendar_notes.set(self.calendar_selected, &draft);
+            self.calendar_notes.add(self.calendar_selected, &draft);
             self.calendar_note_editing = false;
         }
         self.calendar_open = false;
@@ -1894,7 +2185,7 @@ impl DockApp {
         self.tracking_calendar_mouse = false;
         self.last_calendar_close = Instant::now();
         ShowWindow(self.calendar_hwnd, SW_HIDE);
-        // Free popup DIB immediately on close to keep idle Private WS locked near ~3.0 MB!
+        // Free popup DIB immediately on close to keep idle Private WS locked near ~3.7 MB!
         self.calendar_dib.destroy();
         self.maybe_clear_popup_cache();
         self.redraw_dock();
@@ -1954,6 +2245,167 @@ impl DockApp {
         }
     }
 
+    // ------------------------------------------------------------ Liquid-Glass Clipboard History Popup
+
+    unsafe fn toggle_clip(&mut self) {
+        if self.clip_open {
+            self.close_clip();
+        } else if self.last_clip_close.elapsed().as_millis() > 220 {
+            self.open_clip();
+        }
+    }
+
+    unsafe fn open_clip(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_calendar();
+        self.close_usage();
+        self.close_winlist();
+
+        self.clip_hover = ClipHit::None;
+        self.clip_scroll = 0;
+        self.clip_copied_flash = None;
+        self.tracking_clip_mouse = false;
+        self.clip_open = true;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
+
+        let cw = scale_px(CLIP_W);
+        let ch = scale_px(CLIP_H);
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx
+            + ((self.metrics.clip_rect[0] + self.metrics.clip_rect[2] * 0.5) * self.ui_scale)
+                .round() as i32;
+        let cx = (anchor_cx - cw / 2).clamp(
+            self.screen_rect.left + 8,
+            (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
+        );
+        let cy =
+            (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
+
+        SetWindowPos(self.clip_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
+        self.redraw_clip(Some((cx, cy)));
+        ShowWindow(self.clip_hwnd, SW_SHOW);
+        SetForegroundWindow(self.clip_hwnd);
+        self.start_popup_spring(PopupAnimKind::Clip, (cx, cy));
+        self.redraw_dock();
+    }
+
+    unsafe fn close_clip(&mut self) {
+        if !self.clip_open {
+            return;
+        }
+        self.clip_open = false;
+        self.clip_hover = ClipHit::None;
+        self.clip_copied_flash = None;
+        self.tracking_clip_mouse = false;
+        self.last_clip_close = Instant::now();
+        KillTimer(self.dock_hwnd, TIMER_CLIP_FLASH);
+        ShowWindow(self.clip_hwnd, SW_HIDE);
+        self.clip_dib.destroy();
+        self.maybe_clear_popup_cache();
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_clip(&mut self, pos: Option<(i32, i32)>) {
+        let cw = scale_px(CLIP_W);
+        let ch = scale_px(CLIP_H);
+        self.clip_dib.ensure(cw, ch);
+        if self.clip_dib.bits.is_null() {
+            return;
+        }
+        let out = std::slice::from_raw_parts_mut(self.clip_dib.bits, (cw * ch * 4) as usize);
+        render_clip_popup(
+            out,
+            &self.clipboard.items,
+            self.clip_scroll,
+            self.clip_hover,
+            self.clip_copied_flash,
+            &self.text,
+        );
+        push_dib(self.clip_hwnd, &self.clip_dib, pos);
+    }
+
+    // ------------------------------------------------------------ Liquid-Glass Screen Time Today Popup
+
+    unsafe fn toggle_usage(&mut self) {
+        if self.usage_open {
+            self.close_usage();
+        } else if self.last_usage_close.elapsed().as_millis() > 220 {
+            self.open_usage();
+        }
+    }
+
+    unsafe fn open_usage(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_calendar();
+        self.close_clip();
+        self.close_winlist();
+
+        self.usage_hover = UsageHit::None;
+        self.tracking_usage_mouse = false;
+        self.usage_open = true;
+        self.last_dock_active = Instant::now();
+        self.dock_slide_target = 0.0;
+        self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
+
+        let uw = scale_px(USAGE_W);
+        let uh = scale_px(USAGE_H);
+        let (dx, dy) = self.dock_origin();
+        let anchor_cx = dx
+            + ((self.metrics.usage_rect[0] + self.metrics.usage_rect[2] * 0.5) * self.ui_scale)
+                .round() as i32;
+        let ux = (anchor_cx - uw / 2).clamp(
+            self.screen_rect.left + 8,
+            (self.screen_rect.right - uw - 8).max(self.screen_rect.left + 8),
+        );
+        let uy =
+            (dy + scale_px(self.metrics.pill_y) - uh - scale_px(6)).max(self.screen_rect.top + 8);
+
+        SetWindowPos(self.usage_hwnd, HWND_TOPMOST, ux, uy, uw, uh, SWP_NOACTIVATE);
+        self.redraw_usage(Some((ux, uy)));
+        ShowWindow(self.usage_hwnd, SW_SHOW);
+        SetForegroundWindow(self.usage_hwnd);
+        self.start_popup_spring(PopupAnimKind::Usage, (ux, uy));
+        self.redraw_dock();
+    }
+
+    unsafe fn close_usage(&mut self) {
+        if !self.usage_open {
+            return;
+        }
+        self.usage_open = false;
+        self.usage_hover = UsageHit::None;
+        self.tracking_usage_mouse = false;
+        self.last_usage_close = Instant::now();
+        ShowWindow(self.usage_hwnd, SW_HIDE);
+        self.usage_dib.destroy();
+        self.maybe_clear_popup_cache();
+        self.redraw_dock();
+    }
+
+    unsafe fn redraw_usage(&mut self, pos: Option<(i32, i32)>) {
+        let uw = scale_px(USAGE_W);
+        let uh = scale_px(USAGE_H);
+        self.usage_dib.ensure(uw, uh);
+        if self.usage_dib.bits.is_null() {
+            return;
+        }
+        let rows = self.screentime.top_apps(6);
+        let total = self.screentime.total_secs();
+        let out = std::slice::from_raw_parts_mut(self.usage_dib.bits, (uw * uh * 4) as usize);
+        render_usage_popup(out, total, &rows, &mut self.icons, self.usage_hover, &self.text);
+        push_dib(self.usage_hwnd, &self.usage_dib, pos);
+    }
+
     // ------------------------------------------------------------ Liquid-Glass Multi-Window Picker Popup
 
     unsafe fn open_winlist(&mut self, app_idx: usize, by_hover: bool) {
@@ -1969,6 +2421,8 @@ impl DockApp {
         self.close_power();
         self.close_control();
         self.close_calendar();
+        self.close_clip();
+        self.close_usage();
         self.cancel_winlist_hover();
 
         self.winlist_app_key = item.key;
@@ -1983,14 +2437,17 @@ impl DockApp {
         self.last_dock_active = Instant::now();
         self.dock_slide_target = 0.0;
         self.dock_slide = 0.0;
+        self.dock_slide_spring.snap(0.0);
 
         self.reposition_and_redraw_winlist(app_idx);
+        let pos = (self.winlist_rect.0, self.winlist_rect.1);
         if by_hover {
             ShowWindow(self.winlist_hwnd, SW_SHOWNOACTIVATE);
         } else {
             ShowWindow(self.winlist_hwnd, SW_SHOW);
             SetForegroundWindow(self.winlist_hwnd);
         }
+        self.start_popup_spring(PopupAnimKind::WinList, pos);
         self.redraw_dock();
     }
 
@@ -2486,6 +2943,9 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
         KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_CLIP_FLASH);
+        self.screentime.save();
+        clipboard::unregister_listener(self.dock_hwnd);
         self.stop_speed_test();
         self.close_preview();
         self.animating = false;
@@ -2502,6 +2962,9 @@ impl DockApp {
             self.power_hwnd,
             self.control_hwnd,
             self.calendar_hwnd,
+            self.clip_hwnd,
+            self.usage_hwnd,
+            self.osd_hwnd,
             self.winlist_hwnd,
             self.preview_hwnd,
         ] {
@@ -2514,6 +2977,9 @@ impl DockApp {
         self.power_hwnd = null_mut();
         self.control_hwnd = null_mut();
         self.calendar_hwnd = null_mut();
+        self.clip_hwnd = null_mut();
+        self.usage_hwnd = null_mut();
+        self.osd_hwnd = null_mut();
         self.winlist_hwnd = null_mut();
         self.preview_hwnd = null_mut();
         if !self.preview_brush.is_null() {
@@ -2529,6 +2995,9 @@ impl DockApp {
         self.power_dib.destroy();
         self.control_dib.destroy();
         self.calendar_dib.destroy();
+        self.clip_dib.destroy();
+        self.usage_dib.destroy();
+        self.osd_dib.destroy();
         self.winlist_dib.destroy();
         self.preview_hdr_dib.destroy();
     }
@@ -2896,7 +3365,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                         }
                         VK_RETURN => {
                             let draft = std::mem::take(&mut app.calendar_note_draft);
-                            app.calendar_notes.set(app.calendar_selected, &draft);
+                            app.calendar_notes.add(app.calendar_selected, &draft);
                             app.calendar_note_editing = false;
                             app.redraw_calendar(None);
                         }
@@ -2984,12 +3453,12 @@ unsafe extern "system" fn calendar_wnd_proc(
                     TrackMouseEvent(&mut tme);
                     app.tracking_calendar_mouse = true;
                 }
-                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let rem_count = app.calendar_notes.list(app.calendar_selected).len();
                 let h = calendar_popup_hit_test(
                     x,
                     y,
                     app.calendar_page,
-                    has_note,
+                    rem_count,
                     app.calendar_note_editing,
                 );
                 if h != app.calendar_hover {
@@ -3025,12 +3494,12 @@ unsafe extern "system" fn calendar_wnd_proc(
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let open_notif = with_app(|app| {
-                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let rem_count = app.calendar_notes.list(app.calendar_selected).len();
                 let h = calendar_popup_hit_test(
                     x,
                     y,
                     app.calendar_page,
-                    has_note,
+                    rem_count,
                     app.calendar_note_editing,
                 );
                 if matches!(h, CalendarHit::DndToggle | CalendarHit::NotificationsBtn) {
@@ -3056,19 +3525,19 @@ unsafe extern "system" fn calendar_wnd_proc(
                 OpenUri(&'static str),
             }
             let act = with_app(|app| {
-                let has_note = app.calendar_notes.has(app.calendar_selected);
+                let rem_count = app.calendar_notes.list(app.calendar_selected).len();
                 let hit = calendar_popup_hit_test(
                     x,
                     y,
                     app.calendar_page,
-                    has_note,
+                    rem_count,
                     app.calendar_note_editing,
                 );
 
-                // Clicking anywhere outside the note box commits an in-progress draft cleanly
+                // Clicking anywhere outside the reminder box commits an in-progress draft cleanly
                 if app.calendar_note_editing && hit != CalendarHit::NoteBox {
                     let draft = std::mem::take(&mut app.calendar_note_draft);
-                    app.calendar_notes.set(app.calendar_selected, &draft);
+                    app.calendar_notes.add(app.calendar_selected, &draft);
                     app.calendar_note_editing = false;
                 }
 
@@ -3077,6 +3546,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                         app.sys.dnd_on = sysinfo::set_dnd_state(!app.sys.dnd_on);
                         app.redraw_calendar(None);
                         app.redraw_dock();
+                        app.show_osd(OsdKind::Dnd { on: app.sys.dnd_on }, 1400);
                         CalPostAction::None
                     }
                     CalendarHit::NotificationsBtn => {
@@ -3136,22 +3606,25 @@ unsafe extern "system" fn calendar_wnd_proc(
                         }
                         CalPostAction::None
                     }
+                    CalendarHit::ReminderToggle(idx) => {
+                        app.calendar_notes.toggle_done(app.calendar_selected, idx);
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::ReminderDelete(idx) => {
+                        app.calendar_notes.remove_at(app.calendar_selected, idx);
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
                     CalendarHit::NoteBox => {
-                        if !app.calendar_note_editing {
-                            app.calendar_note_draft = app
-                                .calendar_notes
-                                .get(app.calendar_selected)
-                                .unwrap_or("")
-                                .to_string();
+                        if !app.calendar_note_editing
+                            && app.calendar_notes.list(app.calendar_selected).len() < 3
+                        {
+                            app.calendar_note_draft.clear();
                             app.calendar_note_editing = true;
                             app.redraw_calendar(None);
                         }
-                        CalPostAction::None
-                    }
-                    CalendarHit::NoteClear => {
-                        app.calendar_notes.remove(app.calendar_selected);
-                        app.calendar_hover = CalendarHit::None;
-                        app.redraw_calendar(None);
                         CalPostAction::None
                     }
                     CalendarHit::FocusAutoDnd => {
@@ -3270,6 +3743,210 @@ unsafe extern "system" fn calendar_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn clip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
+                with_app(|app| app.close_clip());
+            }
+            return 0;
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| app.close_clip());
+            }
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16 as i16) as i32;
+            with_app(|app| {
+                let max_sc = app.clipboard.items.len().saturating_sub(CLIP_MAX_ROWS);
+                let next = if delta > 0 {
+                    app.clip_scroll.saturating_sub(1)
+                } else {
+                    (app.clip_scroll + 1).min(max_sc)
+                };
+                if next != app.clip_scroll {
+                    app.clip_scroll = next;
+                    app.redraw_clip(None);
+                }
+            });
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if !app.tracking_clip_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_clip_mouse = true;
+                }
+                let h = clip_popup_hit_test(x, y, app.clipboard.items.len(), app.clip_scroll);
+                if h != app.clip_hover {
+                    app.clip_hover = h;
+                    app.redraw_clip(None);
+                }
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_clip_mouse = false;
+                if app.clip_hover != ClipHit::None {
+                    app.clip_hover = ClipHit::None;
+                    if app.clip_open {
+                        app.redraw_clip(None);
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.clip_hover != ClipHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+        WM_LBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                match clip_popup_hit_test(x, y, app.clipboard.items.len(), app.clip_scroll) {
+                    ClipHit::ClearBtn => {
+                        app.clipboard.clear_unpinned();
+                        app.clip_scroll = 0;
+                        app.clip_copied_flash = None;
+                        app.redraw_clip(None);
+                    }
+                    ClipHit::CopyRow(idx) => {
+                        let owner = app.dock_hwnd;
+                        if app.clipboard.copy_to_clipboard(owner, idx) {
+                            app.clip_copied_flash = Some(idx);
+                            SetTimer(owner, TIMER_CLIP_FLASH, 750, None);
+                            app.redraw_clip(None);
+                        }
+                    }
+                    ClipHit::PinRow(idx) => {
+                        app.clipboard.toggle_pin(idx);
+                        app.redraw_clip(None);
+                    }
+                    ClipHit::DelRow(idx) => {
+                        app.clipboard.remove(idx);
+                        let max_sc = app.clipboard.items.len().saturating_sub(CLIP_MAX_ROWS);
+                        app.clip_scroll = app.clip_scroll.min(max_sc);
+                        app.clip_hover = ClipHit::None;
+                        app.redraw_clip(None);
+                    }
+                    ClipHit::None => {}
+                }
+            });
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn usage_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
+                with_app(|app| app.close_usage());
+            }
+            return 0;
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| app.close_usage());
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if !app.tracking_usage_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_usage_mouse = true;
+                }
+                let h = usage_popup_hit_test(x, y);
+                if h != app.usage_hover {
+                    app.usage_hover = h;
+                    app.redraw_usage(None);
+                }
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_usage_mouse = false;
+                if app.usage_hover != UsageHit::None {
+                    app.usage_hover = UsageHit::None;
+                    if app.usage_open {
+                        app.redraw_usage(None);
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.usage_hover != UsageHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+        WM_LBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if usage_popup_hit_test(x, y) == UsageHit::ResetBtn {
+                    app.screentime.reset_today();
+                    app.redraw_usage(None);
+                }
+            });
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn osd_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn power_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3332,6 +4009,7 @@ unsafe extern "system" fn power_wnd_proc(
                 if let Some(applied) = sysinfo::set_brightness(next) {
                     app.sys.brightness_pct = Some(applied);
                     app.redraw_power(None);
+                    app.show_osd(OsdKind::Brightness { pct: applied }, 1200);
                 }
             });
             return 0;
@@ -3426,11 +4104,13 @@ unsafe extern "system" fn power_wnd_proc(
                         sysinfo::toggle_energy_saver(app.sys.energy_saver, app.sys.charging, bat);
                     app.redraw_power(None);
                     app.redraw_dock();
+                    app.show_osd(OsdKind::EnergySaver { on: app.sys.energy_saver }, 1400);
                     PowerAction::None
                 }
                 PowerHit::NightLight => {
                     app.sys.night_light = sysinfo::toggle_night_light();
                     app.redraw_power(None);
+                    app.show_osd(OsdKind::NightLight { on: app.sys.night_light }, 1400);
                     PowerAction::None
                 }
                 PowerHit::Sleep => {
@@ -3588,6 +4268,28 @@ unsafe extern "system" fn control_wnd_proc(
             return 0;
         }
 
+        WM_MEDIA_READY => {
+            with_app(|app| {
+                if wparam == app.media_gen {
+                    let next = latest_media_slot()
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let size_changed = next.has_session != app.media.has_session;
+                    let content_changed = next != app.media;
+                    app.media = next;
+                    if app.control_open && app.control_page == ControlPage::Main {
+                        if size_changed {
+                            let _ = app.reposition_and_redraw_control();
+                        } else if content_changed {
+                            app.redraw_control(None);
+                        }
+                    }
+                }
+            });
+            return 0;
+        }
+
         WM_KEYDOWN => {
             let vk = wparam as u16;
             with_app(|app| match vk {
@@ -3671,6 +4373,7 @@ unsafe extern "system" fn control_wnd_proc(
                     y,
                     app.control_page,
                     app.control_expanded,
+                    app.media.has_session,
                     app.control_sub_radio_on(),
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
@@ -3679,7 +4382,8 @@ unsafe extern "system" fn control_wnd_proc(
                 if hit == ControlHit::VolSlider {
                     app.volume_dragging = true;
                     app.control_hover = ControlHit::VolSlider;
-                    let target = control_volume_pct_from_x(x, app.control_expanded);
+                    let target =
+                        control_volume_pct_from_x(x, app.control_expanded, app.media.has_session);
                     if let Some((vol, muted)) = app.telemetry.set_volume(target) {
                         app.sys.volume_pct = vol;
                         app.sys.muted = muted;
@@ -3747,7 +4451,8 @@ unsafe extern "system" fn control_wnd_proc(
                     app.tracking_control_mouse = true;
                 }
                 if app.volume_dragging {
-                    let target = control_volume_pct_from_x(x, app.control_expanded);
+                    let target =
+                        control_volume_pct_from_x(x, app.control_expanded, app.media.has_session);
                     if app.sys.volume_pct != target || app.sys.muted {
                         if let Some((vol, muted)) = app.telemetry.set_volume(target) {
                             app.sys.volume_pct = vol;
@@ -3763,6 +4468,7 @@ unsafe extern "system" fn control_wnd_proc(
                     y,
                     app.control_page,
                     app.control_expanded,
+                    app.media.has_session,
                     app.control_sub_radio_on(),
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
@@ -3830,6 +4536,7 @@ unsafe extern "system" fn control_wnd_proc(
                     y,
                     app.control_page,
                     app.control_expanded,
+                    app.media.has_session,
                     app.control_sub_radio_on(),
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
@@ -4066,6 +4773,20 @@ unsafe extern "system" fn control_wnd_proc(
                         app.close_control();
                         CtrlAction::Project
                     }
+                    ControlHit::MediaPrev => {
+                        app.trigger_media_action(MediaAction::Prev);
+                        CtrlAction::None
+                    }
+                    ControlHit::MediaPlayPause => {
+                        app.media.playing = !app.media.playing;
+                        app.redraw_control(None);
+                        app.trigger_media_action(MediaAction::TogglePlayPause);
+                        CtrlAction::None
+                    }
+                    ControlHit::MediaNext => {
+                        app.trigger_media_action(MediaAction::Next);
+                        CtrlAction::None
+                    }
                     ControlHit::VolMixer => {
                         app.close_control();
                         CtrlAction::Uri("ms-settings:apps-volume")
@@ -4100,6 +4821,7 @@ unsafe extern "system" fn control_wnd_proc(
                     y,
                     app.control_page,
                     app.control_expanded,
+                    app.media.has_session,
                     app.control_sub_radio_on(),
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
@@ -4391,6 +5113,48 @@ unsafe extern "system" fn dock_wnd_proc(
             return 0;
         }
 
+        WM_CLIPBOARDUPDATE_MSG => {
+            if let Some(txt) = read_clipboard_text(hwnd) {
+                with_app(|app| {
+                    app.clipboard.push_captured(txt);
+                    if app.clip_open {
+                        app.redraw_clip(None);
+                    }
+                });
+            }
+            return 0;
+        }
+
+        WM_OSD_HOTKEY => {
+            let vk = wparam as u32;
+            with_app(|app| {
+                if vk == 0x14 {
+                    let caps_on = (GetKeyState(0x14) & 1) != 0;
+                    app.osd.last_caps_on = caps_on;
+                    app.show_osd(OsdKind::CapsLock { on: caps_on }, 1350);
+                } else {
+                    let snap = app.telemetry.read_with_format(app.clock_fmt, false);
+                    app.sys.volume_pct = snap.volume_pct;
+                    app.sys.muted = snap.muted;
+                    app.osd.last_vol = (snap.volume_pct, snap.muted);
+                    app.show_osd(
+                        OsdKind::Volume {
+                            pct: snap.volume_pct,
+                            muted: snap.muted,
+                        },
+                        1500,
+                    );
+                    if app.dock_shown {
+                        app.redraw_dock();
+                    }
+                    if app.control_open {
+                        app.redraw_control(None);
+                    }
+                }
+            });
+            return 0;
+        }
+
         WM_SETCURSOR => {
             let interactive = with_app_ref(|app| !matches!(app.hover, DockHit::None | DockHit::PillBg))
                 .unwrap_or(false);
@@ -4486,6 +5250,8 @@ unsafe extern "system" fn dock_wnd_proc(
                     && !app.power_open
                     && !app.control_open
                     && !app.calendar_open
+                    && !app.clip_open
+                    && !app.usage_open
                     && !app.menu_open
                 {
                     if let DockHit::App(idx) = h {
@@ -4618,6 +5384,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         if winkey::is_winkey_enabled() {
                             app.toggle_launcher();
@@ -4632,6 +5400,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.cancel_winlist_hover();
                         app.cancel_single_preview_hover();
                         if app.preview_from_dock {
@@ -4670,6 +5440,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         if app.term_click_pending {
                             // Double-click on `>_` -> launch PowerShell as Administrator!
@@ -4682,6 +5454,14 @@ unsafe extern "system" fn dock_wnd_proc(
                             SetTimer(hwnd, TIMER_TERM_CLICK, 260, None);
                             PostClick::None
                         }
+                    }
+                    DockHit::ClipBtn => {
+                        app.toggle_clip();
+                        PostClick::None
+                    }
+                    DockHit::UsageBtn => {
+                        app.toggle_usage();
+                        PostClick::None
                     }
                     DockHit::Battery => {
                         if app.bat_click_pending {
@@ -4698,6 +5478,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             if app.power_open {
                                 app.redraw_power(None);
                             }
+                            app.show_osd(OsdKind::EnergySaver { on: app.sys.energy_saver }, 1400);
                         } else {
                             // Wait 260ms to distinguish single-click (Battery & Power popup) vs double-click (Energy Saver)
                             app.bat_click_pending = true;
@@ -4717,6 +5498,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                 if app.control_open {
                                     app.redraw_control(None);
                                 }
+                                app.show_osd(OsdKind::Volume { pct: vol, muted }, 1400);
                             }
                         } else {
                             // Wait 260ms to distinguish single-click (Volume/Quick Settings) vs double-click (Mute)
@@ -4731,6 +5513,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         if app.stats_click_pending {
                             // Double-click CPU/RAM -> open Task Manager directly on the Performance tab!
@@ -4749,6 +5533,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_tray();
                         app.close_power();
                         app.close_control();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         if app.custom_calendar {
                             app.toggle_calendar();
@@ -4763,6 +5549,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
                         app.save_settings();
@@ -4780,6 +5568,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         PostClick::ShowDesktop
                     }
@@ -4789,6 +5579,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_power();
                         app.close_control();
                         app.close_calendar();
+                        app.close_clip();
+                        app.close_usage();
                         app.close_winlist();
                         PostClick::None
                     }
@@ -4848,6 +5640,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.close_power();
                 app.close_control();
                 app.close_calendar();
+                app.close_clip();
+                app.close_usage();
                 app.close_winlist();
                 app.cancel_winlist_hover();
                 app.metrics.hit_test(x, y, app.show_pin_tab) == DockHit::TermBtn
@@ -5015,6 +5809,8 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.power_open
                             && !app.control_open
                             && !app.calendar_open
+                            && !app.clip_open
+                            && !app.usage_open
                             && !app.menu_open
                         {
                             app.open_winlist(idx, true);
@@ -5046,11 +5842,21 @@ unsafe extern "system" fn dock_wnd_proc(
                             && !app.power_open
                             && !app.control_open
                             && !app.calendar_open
+                            && !app.clip_open
+                            && !app.usage_open
                             && !app.winlist_open
                             && !app.menu_open
                         {
                             app.show_preview_for_dock_app(idx);
                         }
+                    }
+                });
+            } else if wparam == TIMER_CLIP_FLASH {
+                KillTimer(hwnd, TIMER_CLIP_FLASH);
+                with_app(|app| {
+                    app.clip_copied_flash = None;
+                    if app.clip_open {
+                        app.redraw_clip(None);
                     }
                 });
             }
@@ -5433,6 +6239,57 @@ fn main() {
         };
         RegisterClassExW(&wc_calendar);
 
+        let clip_cls = wide("LucentClipClass");
+        let wc_clip = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(clip_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: clip_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_clip);
+
+        let usage_cls = wide("LucentUsageClass");
+        let wc_usage = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(usage_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: usage_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_usage);
+
+        let osd_cls = wide("LucentOsdClass");
+        let wc_osd = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(osd_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: osd_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_osd);
+
         let winlist_cls = wide("LucentWinListClass");
         let wc_winlist = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -5558,6 +6415,51 @@ fn main() {
             null(),
         );
 
+        let clip_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            clip_cls.as_ptr(),
+            wide("Lucent Clipboard History").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            CLIP_W,
+            CLIP_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let usage_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            usage_cls.as_ptr(),
+            wide("Lucent Screen Time").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            USAGE_W,
+            USAGE_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
+        let osd_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            osd_cls.as_ptr(),
+            wide("Lucent OSD").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            OSD_W,
+            OSD_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
         let winlist_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             winlist_cls.as_ptr(),
@@ -5610,13 +6512,14 @@ fn main() {
             return;
         }
 
-        // Enable Drag & Drop pinning onto the dock (also allow drops from standard Explorer even if elevated!)
+        // Enable Drag & Drop pinning + event-driven Clipboard History listener (0% polling!)
         DragAcceptFiles(dock_hwnd, 1);
         ChangeWindowMessageFilterEx(dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(dock_hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
+        clipboard::register_listener(dock_hwnd);
 
-        // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar)
-        winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE);
+        // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar; hardware Volume/Caps OSD)
+        winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE, WM_OSD_HOTKEY);
 
         let dock_settings = apps::load_dock_settings();
         let clock_fmt = ClockFormat {
@@ -5647,6 +6550,7 @@ fn main() {
             clock_w_for_format(clock_fmt),
         );
         let scales = vec![1.0; items.len()];
+        let scale_springs = vec![Spring::icon_mag(1.0); items.len()];
         let target_scales = vec![1.0; items.len()];
         let (ty, tm, td, _, _, _, _) = sysinfo::read_local_datetime();
         let today = Ymd {
@@ -5663,6 +6567,9 @@ fn main() {
                 power_hwnd,
                 control_hwnd,
                 calendar_hwnd,
+                clip_hwnd,
+                usage_hwnd,
+                osd_hwnd,
                 winlist_hwnd,
                 preview_hwnd,
                 preview_brush,
@@ -5674,7 +6581,12 @@ fn main() {
                 items,
                 metrics,
                 scales,
+                scale_springs,
                 target_scales,
+                dock_slide_spring: Spring::dock_slide(0.0),
+                popup_spring: Spring::popup(1.0),
+                popup_anim_kind: PopupAnimKind::None,
+                popup_anim_pos: (0, 0),
                 screen_rect,
                 hover: DockHit::None,
                 cursor_x: 0.0,
@@ -5752,6 +6664,22 @@ fn main() {
                 calendar_note_editing: false,
                 calendar_note_draft: String::new(),
                 focus_timer: FocusTimer::new(),
+                media: MediaSnapshot::default(),
+                media_gen: 0,
+                osd: OsdState::new(),
+                osd_shown: false,
+                clip_open: false,
+                last_clip_close: Instant::now() - std::time::Duration::from_secs(5),
+                clip_hover: ClipHit::None,
+                clip_scroll: 0,
+                clip_copied_flash: None,
+                tracking_clip_mouse: false,
+                clipboard: ClipboardHistory::load(),
+                usage_open: false,
+                last_usage_close: Instant::now() - std::time::Duration::from_secs(5),
+                usage_hover: UsageHit::None,
+                tracking_usage_mouse: false,
+                screentime: ScreenTimeTracker::load(),
                 winlist_open: false,
                 winlist_by_hover: false,
                 last_winlist_close: Instant::now() - std::time::Duration::from_secs(5),
@@ -5784,6 +6712,9 @@ fn main() {
                 power_dib: DibSurface::empty(),
                 control_dib: DibSurface::empty(),
                 calendar_dib: DibSurface::empty(),
+                clip_dib: DibSurface::empty(),
+                usage_dib: DibSurface::empty(),
+                osd_dib: DibSurface::empty(),
                 winlist_dib: DibSurface::empty(),
                 preview_hdr_dib: DibSurface::empty(),
                 last_dock_rect: (0, 0, 0, 0),
@@ -5956,20 +6887,30 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             address: 0,
             connected: true,
             is_audio: true,
+            battery_pct: Some(86),
         },
         BtDevice {
             name: "Studio Buds Pro".to_string(),
             address: 1,
             connected: false,
             is_audio: true,
+            battery_pct: None,
         },
         BtDevice {
             name: "Keychron K2".to_string(),
             address: 2,
             connected: false,
             is_audio: false,
+            battery_pct: None,
         },
     ];
+    let demo_media = MediaSnapshot {
+        has_session: true,
+        playing: true,
+        title: "Midnight City".to_string(),
+        artist: "M83".to_string(),
+    };
+    let no_media = MediaSnapshot::default();
     let demo_speed = SpeedTestSnapshot {
         phase: SpeedPhase::Done,
         progress: 1.0,
@@ -6034,9 +6975,9 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
     let dock_pw = scale_px(metrics.canvas_w);
     let dock_ph = scale_px(metrics.canvas_h);
     let mut dock_buf = vec![0u8; (dock_pw * dock_ph * 4) as usize];
-    let (cw_m, ch_m) = control_popup_size(ControlPage::Main, false);
-    let (cw_e, ch_e) = control_popup_size(ControlPage::Main, true);
-    let (cw_s, ch_s) = control_popup_size(ControlPage::Wifi, false);
+    let (cw_m, ch_m) = control_popup_size(ControlPage::Main, false, true);
+    let (cw_e, ch_e) = control_popup_size(ControlPage::Main, true, false);
+    let (cw_s, ch_s) = control_popup_size(ControlPage::Wifi, false, false);
     let (cw_mp, ch_mp) = (scale_px(cw_m), scale_px(ch_m));
     let (cw_ep, ch_ep) = (scale_px(cw_e), scale_px(ch_e));
     let (cw_sp, ch_sp) = (scale_px(cw_s), scale_px(ch_s));
@@ -6055,7 +6996,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
     unsafe {
         let text = TextPainter::new();
 
-        // Image 1: Hero Showcase (Quick Controls + Inline Wi-Fi + Built-in Speed Test + Dock)
+        // Image 1: Hero Showcase (Quick Controls + Now Playing + Inline Wi-Fi + Built-in Speed Test + Dock)
         render_dock(
             &mut dock_buf,
             &metrics,
@@ -6070,6 +7011,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             false,
             true,
+            false,
+            false,
             false,
             None,
             false,
@@ -6088,6 +7031,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             0,
             &demo_speed,
+            &demo_media,
             &text,
         );
         render_control_popup(
@@ -6103,6 +7047,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             0,
             &demo_speed,
+            &no_media,
             &text,
         );
         render_control_popup(
@@ -6118,6 +7063,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             0,
             &demo_speed,
+            &no_media,
             &text,
         );
 
@@ -6146,6 +7092,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             true,
             false,
             false,
+            false,
+            false,
             None,
             false,
             &text,
@@ -6164,6 +7112,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             0,
             &demo_speed,
+            &no_media,
             &text,
         );
         render_control_popup(
@@ -6179,6 +7128,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             0,
             &demo_speed,
+            &no_media,
             &text,
         );
 
@@ -6203,8 +7153,9 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         let demo_today = Ymd { year: 2026, month: 12, day: 14 };
         let demo_sel = Ymd { year: 2026, month: 12, day: 25 };
         let mut demo_notes = CalendarNotes::empty();
-        demo_notes.insert_mem(demo_today, "Ship Lucent Rust v1.1.0");
-        demo_notes.insert_mem(demo_sel, "Holiday break");
+        demo_notes.insert_mem(demo_today, "Ship Lucent Rust v2.0.0", true);
+        demo_notes.insert_mem(demo_sel, "Review release notes", true);
+        demo_notes.insert_mem(demo_sel, "Holiday break", false);
         let mut demo_focus = FocusTimer::new();
         demo_focus.duration_mins = 25;
         demo_focus.remaining_secs = 18 * 60 + 42;
@@ -6243,6 +7194,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             false,
             true,
+            false,
+            false,
             Some("18:42"),
             false,
             &text,
@@ -6283,7 +7236,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             CalendarHit::None,
             &text,
         );
-        let h3 = scale_px(640);
+        let h3 = scale_px(690);
         let dock_x3 = (w - cal_dock_pw) / 2;
         let dock_y3 = h3 - cal_dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg3 = make_bg_h(h3);
@@ -6297,5 +7250,81 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             format!("{path}_calendar.bmp")
         };
         write_bmp_h(&cal_path, h3, &bg3);
+
+        // Image 4: v2.0.0 Showcase (Clipboard History + Screen Time Today + Now Playing + Floating OSD Pill!)
+        let clip_pw = scale_px(CLIP_W);
+        let clip_ph = scale_px(CLIP_H);
+        let usage_pw = scale_px(USAGE_W);
+        let usage_ph = scale_px(USAGE_H);
+        let osd_pw = scale_px(OSD_W);
+        let osd_ph = scale_px(OSD_H);
+        let mut clip_buf = vec![0u8; (clip_pw * clip_ph * 4) as usize];
+        let mut usage_buf = vec![0u8; (usage_pw * usage_ph * 4) as usize];
+        let mut osd_buf = vec![0u8; (osd_pw * osd_ph * 4) as usize];
+
+        let demo_clips = vec![
+            clipboard::ClipEntry {
+                text: "cargo build --release --locked".to_string(),
+                preview: "cargo build --release --locked".to_string(),
+                pinned: true,
+            },
+            clipboard::ClipEntry {
+                text: "https://github.com/ELith03/lucent-rust".to_string(),
+                preview: "https://github.com/ELith03/lucent-rust".to_string(),
+                pinned: true,
+            },
+            clipboard::ClipEntry {
+                text: "Meet at 3:30 PM — bring design notes".to_string(),
+                preview: "Meet at 3:30 PM — bring design notes".to_string(),
+                pinned: false,
+            },
+            clipboard::ClipEntry {
+                text: "SHA256SUMS verified cleanly".to_string(),
+                preview: "SHA256SUMS verified cleanly".to_string(),
+                pinned: false,
+            },
+        ];
+        let demo_usage: Vec<screentime::AppUsageRow> = items
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, it)| screentime::AppUsageRow {
+                key: it.key.clone(),
+                label: it.label.clone(),
+                launch_path: it.launch_path.clone(),
+                secs: match i {
+                    0 => 5240,
+                    1 => 3420,
+                    2 => 1860,
+                    _ => 920,
+                },
+            })
+            .collect();
+        let total_demo_secs: u32 = demo_usage.iter().map(|r| r.secs).sum();
+        render_clip_popup(&mut clip_buf, &demo_clips, 0, ClipHit::CopyRow(2), None, &text);
+        render_usage_popup(
+            &mut usage_buf,
+            total_demo_secs,
+            &demo_usage,
+            &mut icons,
+            UsageHit::None,
+            &text,
+        );
+        render_osd_popup(&mut osd_buf, &OsdKind::Volume { pct: 64, muted: false }, &text);
+
+        let h4 = scale_px(560);
+        let dock_y4 = h4 - dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
+        let mut bg4 = make_bg_h(h4);
+        composite(&mut bg4, w, h4, &clip_buf, clip_pw, clip_ph, scale_px(60), dock_y4 + pill_y_p - clip_ph - scale_px(6));
+        composite(&mut bg4, w, h4, &usage_buf, usage_pw, usage_ph, scale_px(468), dock_y4 + pill_y_p - usage_ph - scale_px(6));
+        composite(&mut bg4, w, h4, &ctrl_main, cw_mp, ch_mp, scale_px(876), dock_y4 + pill_y_p - ch_mp - scale_px(6));
+        composite(&mut bg4, w, h4, &osd_buf, osd_pw, osd_ph, (w - osd_pw) / 2, scale_px(18));
+        composite(&mut bg4, w, h4, &dock_buf, dock_pw, dock_ph, dock_x, dock_y4);
+        let v2_path = if let Some(stem) = path.strip_suffix(".bmp") {
+            format!("{stem}_v2.bmp")
+        } else {
+            format!("{path}_v2.bmp")
+        };
+        write_bmp_h(&v2_path, h4, &bg4);
     }
 }

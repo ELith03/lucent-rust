@@ -24,6 +24,10 @@ use crate::calendar::{
     build_month_grid, date_diff_label, month_full_name, month_short_name, weekday_full_name,
     CalendarNotes, FocusTimer, Ymd,
 };
+use crate::clipboard::ClipEntry;
+use crate::media::MediaSnapshot;
+use crate::osd::OsdKind;
+use crate::screentime::{format_duration_short, AppUsageRow};
 use crate::speedtest::{SpeedPhase, SpeedTestSnapshot};
 use crate::sysinfo::{BtDevice, ClockFormat, SysSnapshot, WifiNetwork};
 
@@ -76,6 +80,8 @@ pub enum DockHit {
     App(usize),
     TrayBtn,
     TermBtn,
+    ClipBtn,
+    UsageBtn,
     Battery,
     Volume,
     SysStats,
@@ -100,6 +106,8 @@ pub struct DockMetrics {
     pub apps_count: usize,
     pub tray_rect: [f32; 4],
     pub term_rect: [f32; 4],
+    pub clip_rect: [f32; 4],
+    pub usage_rect: [f32; 4],
     pub stats_rect: [f32; 4],
     pub bat_rect: [f32; 4],
     pub vol_rect: [f32; 4],
@@ -138,6 +146,7 @@ impl DockMetrics {
         };
 
         let tray_w = 26.0f32;
+        let util_w = 26.0f32;
         let cpu_ram_w = 96.0f32;
         let bat_w = if has_battery { 44.0f32 } else { 0.0 };
         let vol_w = 50.0f32;
@@ -151,6 +160,8 @@ impl DockMetrics {
             + apps_w
             + sep_w
             + tray_w
+            + 4.0
+            + util_w
             + 5.0
             + stats_w
             + 5.0
@@ -178,7 +189,8 @@ impl DockMetrics {
         let stats_x = clock_x - 5.0 - stats_w;
         let vol_x = stats_x + stats_w - vol_w - 2.0;
         let bat_x = if has_battery { vol_x - bat_w } else { vol_x };
-        let tray_x = stats_x - 5.0 - tray_w;
+        let util_x = stats_x - 5.0 - util_w;
+        let tray_x = util_x - 4.0 - tray_w;
 
         // Top-edge pop-up tab centered right above the `|` divider between Clock and Show Desktop
         let sep_cx = desktop_x - 4.5;
@@ -199,6 +211,8 @@ impl DockMetrics {
             apps_count: app_count,
             tray_rect: [tray_x, card_y, tray_w, half_btn_h],
             term_rect: [tray_x, card_y + half_btn_h + 2.0, tray_w, half_btn_h],
+            clip_rect: [util_x, card_y, util_w, half_btn_h],
+            usage_rect: [util_x, card_y + half_btn_h + 2.0, util_w, half_btn_h],
             stats_rect: [stats_x, card_y, stats_w, card_h],
             bat_rect: [bat_x, card_y, bat_w, card_h],
             vol_rect: [vol_x, card_y, vol_w, card_h],
@@ -253,6 +267,12 @@ impl DockMetrics {
         }
         if in_r(self.term_rect) {
             return DockHit::TermBtn;
+        }
+        if in_r(self.clip_rect) {
+            return DockHit::ClipBtn;
+        }
+        if in_r(self.usage_rect) {
+            return DockHit::UsageBtn;
         }
         if self.vol_rect[2] > 0.0
             && px >= self.vol_rect[0]
@@ -1448,6 +1468,8 @@ pub unsafe fn render_dock(
     power_open: bool,
     control_open: bool,
     calendar_open: bool,
+    clip_open: bool,
+    usage_open: bool,
     focus_mmss: Option<&str>,
     winlist_open: bool,
     text: &TextPainter,
@@ -1655,6 +1677,51 @@ pub unsafe fn render_dock(
     draw_segment(dst, cw, ch, mcx + 0.6, mcy + 2.8, mcx + 5.2, mcy + 2.8, 0.82, bar_col);
     if hover == DockHit::TermBtn {
         tooltip = Some((mcx, "PowerShell (Double-click: Admin)"));
+    }
+
+    // 4b. Second Stacked Mini-Button Column (matching 26x40 footprint):
+    //     Top: Clipboard History  |  Bottom: Screen Time Today
+    draw_mini_tile(dst, metrics.clip_rect, hover == DockHit::ClipBtn, clip_open);
+    let cr = metrics.clip_rect;
+    let ccx = cr[0] + cr[2] * 0.5;
+    let ccy = cr[1] + cr[3] * 0.5;
+    let clip_col = if clip_open || hover == DockHit::ClipBtn {
+        [110, 198, 255, 255]
+    } else {
+        [226, 232, 244, 220]
+    };
+    // Crisp clipboard board outline + top clip bar
+    draw_segment(dst, cw, ch, ccx - 3.6, ccy - 3.6, ccx + 3.6, ccy - 3.6, 0.72, clip_col);
+    draw_segment(dst, cw, ch, ccx - 3.6, ccy + 4.4, ccx + 3.6, ccy + 4.4, 0.72, clip_col);
+    draw_segment(dst, cw, ch, ccx - 3.6, ccy - 3.6, ccx - 3.6, ccy + 4.4, 0.72, clip_col);
+    draw_segment(dst, cw, ch, ccx + 3.6, ccy - 3.6, ccx + 3.6, ccy + 4.4, 0.72, clip_col);
+    fill_rrect(dst, cw, ch, ccx - 2.0, ccy - 5.0, 4.0, 2.2, 1.0, clip_col);
+    draw_segment(dst, cw, ch, ccx - 1.8, ccy - 0.5, ccx + 1.8, ccy - 0.5, 0.65, clip_col);
+    draw_segment(dst, cw, ch, ccx - 1.8, ccy + 1.8, ccx + 1.2, ccy + 1.8, 0.65, clip_col);
+    if hover == DockHit::ClipBtn {
+        tooltip = Some((ccx, "Clipboard History"));
+    }
+
+    draw_mini_tile(dst, metrics.usage_rect, hover == DockHit::UsageBtn, usage_open);
+    let ur = metrics.usage_rect;
+    let ucx = ur[0] + ur[2] * 0.5;
+    let ucy = ur[1] + ur[3] * 0.5;
+    let bar_hi = if usage_open || hover == DockHit::UsageBtn {
+        [110, 212, 255, 255]
+    } else {
+        [170, 210, 252, 225]
+    };
+    let bar_lo = if usage_open || hover == DockHit::UsageBtn {
+        [244, 248, 255, 250]
+    } else {
+        [222, 228, 240, 210]
+    };
+    // Crisp 3-bar mini chart icon for Screen Time Today
+    fill_rrect(dst, cw, ch, ucx - 5.2, ucy - 0.2, 2.4, 4.6, 1.0, bar_lo);
+    fill_rrect(dst, cw, ch, ucx - 1.2, ucy - 4.0, 2.4, 8.4, 1.0, bar_hi);
+    fill_rrect(dst, cw, ch, ucx + 2.8, ucy - 1.8, 2.4, 6.2, 1.0, bar_lo);
+    if hover == DockHit::UsageBtn {
+        tooltip = Some((ucx, "Screen Time Today"));
     }
 
     // 5. System Stats Glass Capsule (CPU%, RAM%, Battery%, Volume%)
@@ -3649,6 +3716,9 @@ pub enum ControlHit {
     VolMute,
     VolSlider,
     VolMixer,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     SpeedTest,
     Settings,
     // Inline Wi-Fi / Bluetooth / Speed Test Sub-Page hits
@@ -3662,9 +3732,18 @@ pub enum ControlHit {
     SpeedAction,
 }
 
-pub fn control_popup_size(page: ControlPage, expanded: bool) -> (i32, i32) {
+const CTRL_MEDIA_EXTRA_H: i32 = 64;
+
+pub fn control_popup_size(page: ControlPage, expanded: bool, has_media: bool) -> (i32, i32) {
     match page {
-        ControlPage::Main => (CTRL_W, if expanded { CTRL_H_EXPANDED } else { CTRL_H_COMPACT }),
+        ControlPage::Main => {
+            let base = if expanded {
+                CTRL_H_EXPANDED
+            } else {
+                CTRL_H_COMPACT
+            };
+            (CTRL_W, base + if has_media { CTRL_MEDIA_EXTRA_H } else { 0 })
+        }
         ControlPage::Wifi | ControlPage::Bluetooth | ControlPage::SpeedTest => (CTRL_W, CTRL_H_SUBPAGE),
     }
 }
@@ -3782,30 +3861,51 @@ fn ctrl_drawer_rects() -> [(ControlHit, [f32; 4]); 7] {
     ]
 }
 
-fn ctrl_vol_card_rect(expanded: bool) -> [f32; 4] {
+fn ctrl_media_card_rect(expanded: bool) -> [f32; 4] {
     let px = CTRL_PAD as f32;
     let py = CTRL_PAD as f32;
     let y = if expanded { py + 242.0 } else { py + 82.0 };
+    [px + 14.0, y, 304.0, 56.0]
+}
+
+fn ctrl_media_btn_rects(expanded: bool) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let c = ctrl_media_card_rect(expanded);
+    let y = c[1] + 14.0;
+    let x_next = c[0] + c[2] - 34.0;
+    let x_play = x_next - 32.0;
+    let x_prev = x_play - 30.0;
+    (
+        [x_prev, y, 26.0, 28.0],
+        [x_play, y, 28.0, 28.0],
+        [x_next, y, 26.0, 28.0],
+    )
+}
+
+fn ctrl_vol_card_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let px = CTRL_PAD as f32;
+    let py = CTRL_PAD as f32;
+    let base_y = if expanded { py + 242.0 } else { py + 82.0 };
+    let y = base_y + if has_media { CTRL_MEDIA_EXTRA_H as f32 } else { 0.0 };
     [px + 14.0, y, 304.0, 46.0]
 }
 
-fn ctrl_vol_mute_rect(expanded: bool) -> [f32; 4] {
-    let c = ctrl_vol_card_rect(expanded);
+fn ctrl_vol_mute_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let c = ctrl_vol_card_rect(expanded, has_media);
     [c[0] + 4.0, c[1] + 5.0, 34.0, c[3] - 10.0]
 }
 
-fn ctrl_vol_mixer_rect(expanded: bool) -> [f32; 4] {
-    let c = ctrl_vol_card_rect(expanded);
+fn ctrl_vol_mixer_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let c = ctrl_vol_card_rect(expanded, has_media);
     [c[0] + c[2] - 42.0, c[1] + 5.0, 38.0, c[3] - 10.0]
 }
 
-fn ctrl_vol_track_rect(expanded: bool) -> [f32; 4] {
-    let c = ctrl_vol_card_rect(expanded);
+fn ctrl_vol_track_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let c = ctrl_vol_card_rect(expanded, has_media);
     [c[0] + 46.0, c[1] + 19.0, c[2] - 98.0, 8.0]
 }
 
-fn ctrl_main_speed_rect(expanded: bool) -> [f32; 4] {
-    let (_, ch) = control_popup_size(ControlPage::Main, expanded);
+fn ctrl_main_speed_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let (_, ch) = control_popup_size(ControlPage::Main, expanded, has_media);
     let px = CTRL_PAD as f32;
     let pw = (CTRL_W - CTRL_PAD * 2) as f32;
     let py = CTRL_PAD as f32;
@@ -3813,8 +3913,8 @@ fn ctrl_main_speed_rect(expanded: bool) -> [f32; 4] {
     [px + pw - 78.0, py + ph - 36.0, 30.0, 28.0]
 }
 
-fn ctrl_settings_rect(expanded: bool) -> [f32; 4] {
-    let (_, ch) = control_popup_size(ControlPage::Main, expanded);
+fn ctrl_settings_rect(expanded: bool, has_media: bool) -> [f32; 4] {
+    let (_, ch) = control_popup_size(ControlPage::Main, expanded, has_media);
     let px = CTRL_PAD as f32;
     let pw = (CTRL_W - CTRL_PAD * 2) as f32;
     let py = CTRL_PAD as f32;
@@ -3822,8 +3922,8 @@ fn ctrl_settings_rect(expanded: bool) -> [f32; 4] {
     [px + pw - 42.0, py + ph - 36.0, 30.0, 28.0]
 }
 
-pub fn control_volume_pct_from_x(x: i32, expanded: bool) -> u32 {
-    let tr = ctrl_vol_track_rect(expanded);
+pub fn control_volume_pct_from_x(x: i32, expanded: bool, has_media: bool) -> u32 {
+    let tr = ctrl_vol_track_rect(expanded, has_media);
     let t = ((x as f32 - tr[0]) / tr[2].max(1.0)).clamp(0.0, 1.0);
     (t * 100.0).round() as u32
 }
@@ -3834,6 +3934,7 @@ pub fn control_popup_hit_test(
     y: i32,
     page: ControlPage,
     expanded: bool,
+    has_media: bool,
     radio_on: bool,
     item_count: usize,
     scroll: usize,
@@ -3918,20 +4019,32 @@ pub fn control_popup_hit_test(
             }
         }
     }
-    if in_r(ctrl_vol_mute_rect(expanded)) {
+    if has_media {
+        let (r_prev, r_play, r_next) = ctrl_media_btn_rects(expanded);
+        if in_r(r_prev) {
+            return ControlHit::MediaPrev;
+        }
+        if in_r(r_play) {
+            return ControlHit::MediaPlayPause;
+        }
+        if in_r(r_next) {
+            return ControlHit::MediaNext;
+        }
+    }
+    if in_r(ctrl_vol_mute_rect(expanded, has_media)) {
         return ControlHit::VolMute;
     }
-    if in_r(ctrl_vol_mixer_rect(expanded)) {
+    if in_r(ctrl_vol_mixer_rect(expanded, has_media)) {
         return ControlHit::VolMixer;
     }
-    let vc = ctrl_vol_card_rect(expanded);
+    let vc = ctrl_vol_card_rect(expanded, has_media);
     if in_r(vc) {
         return ControlHit::VolSlider;
     }
-    if in_r(ctrl_main_speed_rect(expanded)) {
+    if in_r(ctrl_main_speed_rect(expanded, has_media)) {
         return ControlHit::SpeedTest;
     }
-    if in_r(ctrl_settings_rect(expanded)) {
+    if in_r(ctrl_settings_rect(expanded, has_media)) {
         return ControlHit::Settings;
     }
     ControlHit::None
@@ -4169,9 +4282,11 @@ pub unsafe fn render_control_popup(
     wifi_pw_ssid: Option<&str>,
     wifi_pw_len: usize,
     speed: &SpeedTestSnapshot,
+    media: &MediaSnapshot,
     text: &TextPainter,
 ) {
-    let (cw, ch) = control_popup_size(page, expanded);
+    let has_media = media.has_session;
+    let (cw, ch) = control_popup_size(page, expanded, has_media);
     let px = CTRL_PAD as f32;
     let py = CTRL_PAD as f32;
     let pw = (cw - CTRL_PAD * 2) as f32;
@@ -4838,20 +4953,34 @@ pub unsafe fn render_control_popup(
                         (r[2] as i32 - 42 - action_w).max(60),
                         [248, 250, 255, 250],
                     );
+                    let bt_sub = if dev.connected {
+                        if let Some(bpct) = dev.battery_pct {
+                            format!("Connected · {bpct}%")
+                        } else {
+                            "Connected".to_string()
+                        }
+                    } else {
+                        "Paired".to_string()
+                    };
+                    let bt_sub_col = if dev.connected {
+                        match dev.battery_pct {
+                            Some(b) if b <= 20 => [255, 118, 108, 245],
+                            Some(b) if b <= 40 => [255, 198, 92, 245],
+                            _ => [130, 242, 168, 245],
+                        }
+                    } else {
+                        [185, 194, 214, 185]
+                    };
                     text.draw_clipped(
                         dst,
                         cw,
                         ch,
                         text.font_small_10,
-                        if dev.connected { "Connected" } else { "Paired" },
+                        &bt_sub,
                         (r[0] + 38.0) as i32,
                         (r[1] + 23.0) as i32,
                         (r[2] as i32 - 42 - action_w).max(60),
-                        if dev.connected {
-                            [130, 242, 168, 245]
-                        } else {
-                            [185, 194, 214, 185]
-                        },
+                        bt_sub_col,
                     );
                     if dev.connected || is_hov {
                         let pill_w = if dev.connected { 68.0 } else { 58.0 };
@@ -5220,13 +5349,139 @@ pub unsafe fn render_control_popup(
         }
     }
 
+    // 3b. Now Playing Media Card (WinRT SMTC — appears dynamically whenever media is active!)
+    if has_media {
+        let mc = ctrl_media_card_rect(expanded);
+        fill_rrect(dst, cw, ch, mc[0], mc[1], mc[2], mc[3], 13.0, [255, 255, 255, 18]);
+        fill_rrect(dst, cw, ch, mc[0] + 8.0, mc[1], mc[2] - 16.0, 1.0, 0.5, [255, 255, 255, 42]);
+
+        // Sleek music emblem tile on left
+        let em = [mc[0] + 9.0, mc[1] + 10.0, 36.0, 36.0];
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            em[0],
+            em[1],
+            em[2],
+            em[3],
+            10.0,
+            if media.playing {
+                [10, 132, 255, 118]
+            } else {
+                [255, 255, 255, 24]
+            },
+        );
+        let ecx = em[0] + em[2] * 0.5;
+        let ecy = em[1] + em[3] * 0.5;
+        let eq_col = if media.playing {
+            [140, 220, 255, 255]
+        } else {
+            [210, 218, 234, 210]
+        };
+        if media.playing {
+            // Crisp 3-bar equalizer emblem
+            fill_rrect(dst, cw, ch, ecx - 6.5, ecy - 2.0, 3.0, 9.0, 1.5, eq_col);
+            fill_rrect(dst, cw, ch, ecx - 1.5, ecy - 7.0, 3.0, 14.0, 1.5, [248, 252, 255, 255]);
+            fill_rrect(dst, cw, ch, ecx + 3.5, ecy - 4.0, 3.0, 11.0, 1.5, eq_col);
+        } else {
+            // Crisp musical note emblem
+            draw_segment(dst, cw, ch, ecx - 2.5, ecy - 5.0, ecx - 2.5, ecy + 3.5, 0.9, eq_col);
+            draw_segment(dst, cw, ch, ecx + 4.0, ecy - 6.5, ecx + 4.0, ecy + 2.0, 0.9, eq_col);
+            draw_segment(dst, cw, ch, ecx - 2.5, ecy - 5.0, ecx + 4.0, ecy - 6.5, 1.0, eq_col);
+            fill_rrect(dst, cw, ch, ecx - 6.0, ecy + 1.8, 4.4, 3.6, 1.8, eq_col);
+            fill_rrect(dst, cw, ch, ecx + 0.5, ecy + 0.3, 4.4, 3.6, 1.8, eq_col);
+        }
+
+        let title_str = if media.title.is_empty() {
+            "Now Playing"
+        } else {
+            &media.title
+        };
+        let artist_str = if media.artist.is_empty() {
+            if media.playing { "Playing" } else { "Paused" }
+        } else {
+            &media.artist
+        };
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_semi_12,
+            title_str,
+            (mc[0] + 54.0) as i32,
+            (mc[1] + 10.0) as i32,
+            148,
+            [248, 250, 255, 255],
+        );
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            artist_str,
+            (mc[0] + 54.0) as i32,
+            (mc[1] + 28.0) as i32,
+            148,
+            [188, 198, 218, 215],
+        );
+
+        let (r_prev, r_play, r_next) = ctrl_media_btn_rects(expanded);
+        // Prev button (`|<`)
+        if hover == ControlHit::MediaPrev {
+            fill_rrect(dst, cw, ch, r_prev[0], r_prev[1], r_prev[2], r_prev[3], 8.0, [255, 255, 255, 32]);
+        }
+        let pcx = r_prev[0] + r_prev[2] * 0.5;
+        let pcy = r_prev[1] + r_prev[3] * 0.5;
+        let pcol = [235, 240, 250, 235];
+        draw_segment(dst, cw, ch, pcx - 4.0, pcy - 4.0, pcx - 4.0, pcy + 4.0, 0.85, pcol);
+        draw_segment(dst, cw, ch, pcx + 3.5, pcy - 4.0, pcx - 2.2, pcy, 0.85, pcol);
+        draw_segment(dst, cw, ch, pcx - 2.2, pcy, pcx + 3.5, pcy + 4.0, 0.85, pcol);
+        draw_segment(dst, cw, ch, pcx + 3.5, pcy - 4.0, pcx + 3.5, pcy + 4.0, 0.85, pcol);
+
+        // Play / Pause button
+        let play_bg = if media.playing {
+            if hover == ControlHit::MediaPlayPause {
+                [30, 148, 255, 245]
+            } else {
+                [10, 132, 255, 210]
+            }
+        } else if hover == ControlHit::MediaPlayPause {
+            [255, 255, 255, 44]
+        } else {
+            [255, 255, 255, 24]
+        };
+        fill_rrect(dst, cw, ch, r_play[0], r_play[1], r_play[2], r_play[3], 14.0, play_bg);
+        let mcx = r_play[0] + r_play[2] * 0.5;
+        let mcy = r_play[1] + r_play[3] * 0.5;
+        if media.playing {
+            fill_rrect(dst, cw, ch, mcx - 3.6, mcy - 4.5, 2.4, 9.0, 1.0, [255, 255, 255, 255]);
+            fill_rrect(dst, cw, ch, mcx + 1.2, mcy - 4.5, 2.4, 9.0, 1.0, [255, 255, 255, 255]);
+        } else {
+            draw_segment(dst, cw, ch, mcx - 2.5, mcy - 4.5, mcx + 4.2, mcy, 0.95, [255, 255, 255, 255]);
+            draw_segment(dst, cw, ch, mcx + 4.2, mcy, mcx - 2.5, mcy + 4.5, 0.95, [255, 255, 255, 255]);
+            draw_segment(dst, cw, ch, mcx - 2.5, mcy - 4.5, mcx - 2.5, mcy + 4.5, 0.95, [255, 255, 255, 255]);
+        }
+
+        // Next button (`>|`)
+        if hover == ControlHit::MediaNext {
+            fill_rrect(dst, cw, ch, r_next[0], r_next[1], r_next[2], r_next[3], 8.0, [255, 255, 255, 32]);
+        }
+        let ncx = r_next[0] + r_next[2] * 0.5;
+        let ncy = r_next[1] + r_next[3] * 0.5;
+        draw_segment(dst, cw, ch, ncx + 4.0, ncy - 4.0, ncx + 4.0, ncy + 4.0, 0.85, pcol);
+        draw_segment(dst, cw, ch, ncx - 3.5, ncy - 4.0, ncx + 2.2, ncy, 0.85, pcol);
+        draw_segment(dst, cw, ch, ncx + 2.2, ncy, ncx - 3.5, ncy + 4.0, 0.85, pcol);
+        draw_segment(dst, cw, ch, ncx - 3.5, ncy - 4.0, ncx - 3.5, ncy + 4.0, 0.85, pcol);
+    }
+
     // 4. Volume-Only Interactive Slider Capsule: [Speaker Mute Btn] [-----o-----] [Mixer > Btn]
-    let vc = ctrl_vol_card_rect(expanded);
+    let vc = ctrl_vol_card_rect(expanded, has_media);
     fill_rrect(dst, cw, ch, vc[0], vc[1], vc[2], vc[3], 13.0, [255, 255, 255, 16]);
     fill_rrect(dst, cw, ch, vc[0] + 8.0, vc[1], vc[2] - 16.0, 1.0, 0.5, [255, 255, 255, 38]);
 
     // Left: Mute/Unmute Speaker Button
-    let mr = ctrl_vol_mute_rect(expanded);
+    let mr = ctrl_vol_mute_rect(expanded, has_media);
     if hover == ControlHit::VolMute {
         fill_rrect(dst, cw, ch, mr[0], mr[1], mr[2], mr[3], 9.0, [255, 255, 255, 26]);
     }
@@ -5245,7 +5500,7 @@ pub unsafe fn render_control_popup(
     }
 
     // Center: Blue Volume Slider Bar (`-----------`) with crisp circular knob
-    let tr = ctrl_vol_track_rect(expanded);
+    let tr = ctrl_vol_track_rect(expanded, has_media);
     let s_hov = hover == ControlHit::VolSlider;
     let vpct = if sys.muted { 0 } else { sys.volume_pct.min(100) };
     fill_rrect(dst, cw, ch, tr[0], tr[1], tr[2], tr[3], 4.0, [255, 255, 255, 34]);
@@ -5292,7 +5547,7 @@ pub unsafe fn render_control_popup(
     );
 
     // Right-most: Additional Volume Settings (Volume Mixer + `>` icon!)
-    let xr = ctrl_vol_mixer_rect(expanded);
+    let xr = ctrl_vol_mixer_rect(expanded, has_media);
     if hover == ControlHit::VolMixer {
         fill_rrect(dst, cw, ch, xr[0], xr[1], xr[2], xr[3], 9.0, [255, 255, 255, 26]);
     }
@@ -5310,7 +5565,7 @@ pub unsafe fn render_control_popup(
     );
 
     // 5. Bottom Footer Row: live volume readout on left + Settings Gear (`⚙`) on right!
-    let sr = ctrl_settings_rect(expanded);
+    let sr = ctrl_settings_rect(expanded, has_media);
     let foot_y = sr[1] - 6.0;
     fill_rrect(dst, cw, ch, px + 14.0, foot_y, pw - 28.0, 1.0, 0.5, [255, 255, 255, 22]);
 
@@ -5335,7 +5590,7 @@ pub unsafe fn render_control_popup(
     );
 
     // Speedometer Speed Test icon right to the left of Settings Gear (`⚙`)
-    let sp = ctrl_main_speed_rect(expanded);
+    let sp = ctrl_main_speed_rect(expanded, has_media);
     if hover == ControlHit::SpeedTest {
         fill_rrect(dst, cw, ch, sp[0], sp[1], sp[2], sp[3], 9.0, [255, 255, 255, 28]);
     }
@@ -5374,7 +5629,7 @@ pub unsafe fn render_control_popup(
 // ============================================================================
 
 pub const CAL_W: i32 = 356;
-pub const CAL_H: i32 = 528;
+pub const CAL_H: i32 = 576;
 const CAL_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -5393,8 +5648,9 @@ pub enum CalendarHit {
     PrevMonth,
     NextMonth,
     DayCell(usize), // 0..42
+    ReminderToggle(usize),
+    ReminderDelete(usize),
     NoteBox,
-    NoteClear,
     FocusAutoDnd,
     FocusPreset(u32), // 15, 25, 45, 60
     FocusStartPause,
@@ -5439,25 +5695,28 @@ fn cal_cell_rect(idx: usize) -> [f32; 4] {
     let row = (idx / 7) as f32;
     [24.0 + col * 44.0 + 4.0, 138.0 + row * 30.0 + 2.0, 36.0, 26.0]
 }
-fn cal_note_box_rect() -> [f32; 4] {
-    [34.0, 351.0, 288.0, 24.0]
+fn cal_rem_row_rect(row: usize) -> [f32; 4] {
+    [34.0, 350.0 + (row as f32) * 24.0, 288.0, 22.0]
 }
-fn cal_note_clear_rect() -> [f32; 4] {
-    [298.0, 351.0, 24.0, 24.0]
+fn cal_rem_del_rect(row: usize) -> [f32; 4] {
+    [300.0, 350.0 + (row as f32) * 24.0, 22.0, 22.0]
+}
+fn cal_add_box_rect(rem_count: usize) -> [f32; 4] {
+    [34.0, 350.0 + (rem_count.min(2) as f32) * 24.0, 288.0, 22.0]
 }
 fn cal_focus_autodnd_rect() -> [f32; 4] {
-    [248.0, 396.0, 74.0, 20.0]
+    [248.0, 444.0, 74.0, 20.0]
 }
 fn cal_focus_preset_rect(i: usize) -> [f32; 4] {
     let w = 67.0f32;
     let gap = 6.66f32;
-    [34.0 + (i as f32) * (w + gap), 422.0, w, 22.0]
+    [34.0 + (i as f32) * (w + gap), 470.0, w, 22.0]
 }
 fn cal_focus_start_rect() -> [f32; 4] {
-    [186.0, 450.0, 72.0, 24.0]
+    [186.0, 498.0, 72.0, 24.0]
 }
 fn cal_focus_reset_rect() -> [f32; 4] {
-    [264.0, 450.0, 58.0, 24.0]
+    [264.0, 498.0, 58.0, 24.0]
 }
 
 // Format sub-page layout rectangles
@@ -5487,7 +5746,7 @@ pub fn calendar_popup_hit_test(
     x: i32,
     y: i32,
     page: CalendarPage,
-    has_selected_note: bool,
+    rem_count: usize,
     note_editing: bool,
 ) -> CalendarHit {
     match page {
@@ -5515,10 +5774,16 @@ pub fn calendar_popup_hit_test(
                     return CalendarHit::DayCell(i);
                 }
             }
-            if has_selected_note && !note_editing && cal_hit_rect(x, y, cal_note_clear_rect()) {
-                return CalendarHit::NoteClear;
+            let shown = rem_count.min(3);
+            for i in 0..shown {
+                if cal_hit_rect(x, y, cal_rem_del_rect(i)) {
+                    return CalendarHit::ReminderDelete(i);
+                }
+                if cal_hit_rect(x, y, cal_rem_row_rect(i)) {
+                    return CalendarHit::ReminderToggle(i);
+                }
             }
-            if cal_hit_rect(x, y, cal_note_box_rect()) {
+            if (shown < 3 || note_editing) && cal_hit_rect(x, y, cal_add_box_rect(shown)) {
                 return CalendarHit::NoteBox;
             }
             if cal_hit_rect(x, y, cal_focus_autodnd_rect()) {
@@ -5852,7 +6117,7 @@ pub unsafe fn render_calendar_popup(
                 let is_today = cell.ymd == today;
                 let is_sel = cell.ymd == selected;
                 let is_hov = hover == CalendarHit::DayCell(i);
-                let has_note = notes.has(cell.ymd);
+                let (has_rem, all_done) = notes.dot_state(cell.ymd);
 
                 if is_today {
                     fill_rrect(
@@ -5909,8 +6174,10 @@ pub unsafe fn render_calendar_popup(
                     fg,
                 );
 
-                if has_note {
-                    let dot_col = if is_today {
+                if has_rem {
+                    let dot_col = if all_done {
+                        [72, 232, 128, 255]
+                    } else if is_today {
                         [255, 240, 160, 255]
                     } else {
                         [96, 214, 255, 245]
@@ -5929,8 +6196,8 @@ pub unsafe fn render_calendar_popup(
                 }
             }
 
-            // 6. Selected Date Countdown + Inline Quick Note Card (`y = 324..382`)
-            fill_rrect(dst, cw, ch, 24.0, 324.0, 308.0, 58.0, 14.0, [255, 255, 255, 15]);
+            // 6. Selected Date Countdown + Checkable Reminders Card (`y = 324..430`, height 106)
+            fill_rrect(dst, cw, ch, 24.0, 324.0, 308.0, 106.0, 14.0, [255, 255, 255, 15]);
             fill_rrect(dst, cw, ch, 34.0, 324.0, 288.0, 1.0, 0.5, [255, 255, 255, 34]);
 
             let sel_hdr = format!(
@@ -5984,88 +6251,130 @@ pub unsafe fn render_calendar_popup(
                 },
             );
 
-            // Inline Note Box
-            let nb = cal_note_box_rect();
-            let nb_bg = if note_editing {
-                [10, 132, 255, 42]
-            } else if hover == CalendarHit::NoteBox {
-                [255, 255, 255, 26]
-            } else {
-                [255, 255, 255, 13]
-            };
-            fill_rrect(dst, cw, ch, nb[0], nb[1], nb[2], nb[3], 8.0, nb_bg);
-            if note_editing {
+            // Checkable Reminder Rows (up to 3 per date)
+            let rems = notes.list(selected);
+            let shown_rems = rems.len().min(3);
+            for (idx, rem) in rems.iter().take(3).enumerate() {
+                let rr = cal_rem_row_rect(idx);
+                let is_hov = hover == CalendarHit::ReminderToggle(idx);
                 fill_rrect(
                     dst,
                     cw,
                     ch,
-                    nb[0] + 6.0,
-                    nb[1] + nb[3] - 1.5,
-                    nb[2] - 12.0,
-                    1.5,
-                    0.75,
-                    [48, 168, 255, 235],
+                    rr[0],
+                    rr[1],
+                    rr[2],
+                    rr[3],
+                    7.0,
+                    if is_hov {
+                        [255, 255, 255, 24]
+                    } else {
+                        [255, 255, 255, 11]
+                    },
                 );
-                let display = format!("{note_draft}|");
-                text.draw_clipped(
-                    dst,
-                    cw,
-                    ch,
-                    text.font_reg_11,
-                    &display,
-                    nb[0] as i32 + 8,
-                    nb[1] as i32 + 4,
-                    nb[2] as i32 - 16,
-                    [248, 250, 255, 255],
-                );
-            } else if let Some(saved) = notes.get(selected) {
-                text.draw_clipped(
-                    dst,
-                    cw,
-                    ch,
-                    text.font_reg_11,
-                    saved,
-                    nb[0] as i32 + 8,
-                    nb[1] as i32 + 4,
-                    nb[2] as i32 - 32,
-                    [236, 242, 252, 240],
-                );
-                // Crisp `x` clear button on right of saved note
-                let rc = cal_note_clear_rect();
-                if hover == CalendarHit::NoteClear {
-                    fill_rrect(dst, cw, ch, rc[0], rc[1], rc[2], rc[3], 7.0, [255, 69, 58, 96]);
+                // Crisp circular/rounded checkbox
+                let cbx = rr[0] + 6.0;
+                let cby = rr[1] + 5.0;
+                if rem.done {
+                    fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [52, 211, 108, 235]);
+                    draw_segment(dst, cw, ch, cbx + 3.0, cby + 6.2, cbx + 5.2, cby + 8.6, 0.85, [16, 24, 20, 255]);
+                    draw_segment(dst, cw, ch, cbx + 5.2, cby + 8.6, cbx + 9.2, cby + 3.6, 0.85, [16, 24, 20, 255]);
+                } else {
+                    fill_rrect(dst, cw, ch, cbx, cby, 12.0, 12.0, 4.0, [255, 255, 255, 30]);
+                    fill_rrect(dst, cw, ch, cbx + 1.5, cby + 1.5, 9.0, 9.0, 3.0, [24, 28, 36, 220]);
                 }
-                let ccx = rc[0] + rc[2] * 0.5;
-                let ccy = rc[1] + rc[3] * 0.5;
-                let xcol = if hover == CalendarHit::NoteClear {
+
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &rem.text,
+                    rr[0] as i32 + 24,
+                    rr[1] as i32 + 3,
+                    rr[2] as i32 - 48,
+                    if rem.done {
+                        [158, 168, 186, 155]
+                    } else {
+                        [238, 243, 252, 242]
+                    },
+                );
+
+                // Delete `x` button on right
+                let rd = cal_rem_del_rect(idx);
+                let d_hov = hover == CalendarHit::ReminderDelete(idx);
+                if d_hov {
+                    fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 6.0, [255, 69, 58, 96]);
+                }
+                let dcx = rd[0] + rd[2] * 0.5;
+                let dcy = rd[1] + rd[3] * 0.5;
+                let xcol = if d_hov {
                     [255, 220, 218, 255]
                 } else {
-                    [198, 206, 222, 185]
+                    [186, 196, 214, 155]
                 };
-                draw_segment(dst, cw, ch, ccx - 3.2, ccy - 3.2, ccx + 3.2, ccy + 3.2, 0.85, xcol);
-                draw_segment(dst, cw, ch, ccx + 3.2, ccy - 3.2, ccx - 3.2, ccy + 3.2, 0.85, xcol);
-            } else {
-                let placeholder = format!(
-                    "+ Add note for {} {}...",
-                    month_short_name(selected.month),
-                    selected.day
-                );
-                text.draw_clipped(
-                    dst,
-                    cw,
-                    ch,
-                    text.font_reg_11,
-                    &placeholder,
-                    nb[0] as i32 + 8,
-                    nb[1] as i32 + 4,
-                    nb[2] as i32 - 16,
-                    [168, 178, 198, 165],
-                );
+                draw_segment(dst, cw, ch, dcx - 3.0, dcy - 3.0, dcx + 3.0, dcy + 3.0, 0.8, xcol);
+                draw_segment(dst, cw, ch, dcx + 3.0, dcy - 3.0, dcx - 3.0, dcy + 3.0, 0.8, xcol);
             }
 
-            // 7. Built-in Focus / Pomodoro Session Card (`y = 390..492`)
-            fill_rrect(dst, cw, ch, 24.0, 390.0, 308.0, 102.0, 14.0, [255, 255, 255, 16]);
-            fill_rrect(dst, cw, ch, 34.0, 390.0, 288.0, 1.0, 0.5, [255, 255, 255, 38]);
+            // Inline "+ Add reminder..." box when fewer than 3 reminders exist
+            if shown_rems < 3 {
+                let nb = cal_add_box_rect(shown_rems);
+                let nb_bg = if note_editing {
+                    [10, 132, 255, 42]
+                } else if hover == CalendarHit::NoteBox {
+                    [255, 255, 255, 24]
+                } else {
+                    [255, 255, 255, 11]
+                };
+                fill_rrect(dst, cw, ch, nb[0], nb[1], nb[2], nb[3], 7.0, nb_bg);
+                if note_editing {
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        nb[0] + 6.0,
+                        nb[1] + nb[3] - 1.5,
+                        nb[2] - 12.0,
+                        1.5,
+                        0.75,
+                        [48, 168, 255, 235],
+                    );
+                    let display = format!("{note_draft}|");
+                    text.draw_clipped(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_reg_11,
+                        &display,
+                        nb[0] as i32 + 8,
+                        nb[1] as i32 + 3,
+                        nb[2] as i32 - 16,
+                        [248, 250, 255, 255],
+                    );
+                } else {
+                    let placeholder = format!(
+                        "+ Add reminder for {} {}...",
+                        month_short_name(selected.month),
+                        selected.day
+                    );
+                    text.draw_clipped(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_reg_11,
+                        &placeholder,
+                        nb[0] as i32 + 8,
+                        nb[1] as i32 + 3,
+                        nb[2] as i32 - 16,
+                        [168, 178, 198, 165],
+                    );
+                }
+            }
+
+            // 7. Built-in Focus / Pomodoro Session Card (`y = 438..540`)
+            fill_rrect(dst, cw, ch, 24.0, 438.0, 308.0, 102.0, 14.0, [255, 255, 255, 16]);
+            fill_rrect(dst, cw, ch, 34.0, 438.0, 288.0, 1.0, 0.5, [255, 255, 255, 38]);
 
             let focus_hdr = if focus.finished_ticks > 0 {
                 "Focus Complete!"
@@ -6081,7 +6390,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_semi_12,
                 focus_hdr,
                 35,
-                398,
+                446,
                 if focus.finished_ticks > 0 {
                     [72, 232, 128, 255]
                 } else if focus.running {
@@ -6164,7 +6473,7 @@ pub unsafe fn render_calendar_popup(
                 text.font_stat_18,
                 &mmss,
                 36,
-                450,
+                498,
                 if focus.finished_ticks > 0 {
                     [72, 232, 128, 255]
                 } else {
@@ -6231,7 +6540,7 @@ pub unsafe fn render_calendar_popup(
 
             // Sleek focus progress bar along the bottom of Focus card
             let bar_x = 34.0f32;
-            let bar_y = 480.0f32;
+            let bar_y = 528.0f32;
             let bar_w = 288.0f32;
             fill_rrect(dst, cw, ch, bar_x, bar_y, bar_w, 4.0, 2.0, [255, 255, 255, 24]);
             let prog = focus.progress_01();
@@ -6269,7 +6578,7 @@ pub unsafe fn render_calendar_popup(
                     text.font_small_10,
                     h,
                     cw as f32 * 0.5,
-                    497,
+                    545,
                     [174, 192, 222, 220],
                 );
             }
@@ -6483,6 +6792,606 @@ pub unsafe fn render_calendar_popup(
                 r_ns[1] as i32 + 9,
                 [232, 238, 248, 235],
             );
+        }
+    }
+}
+
+// ============================================================================
+// Dynamic-Island-Style Floating OSD Alert Pill (Volume, Brightness, Charging, Caps, DND)
+// ============================================================================
+
+pub const OSD_W: i32 = 236;
+pub const OSD_H: i32 = 58;
+const OSD_PAD: i32 = 10;
+
+pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainter) {
+    let cw = OSD_W;
+    let ch = OSD_H;
+    let px = OSD_PAD as f32;
+    let py = OSD_PAD as f32;
+    let pw = (cw - OSD_PAD * 2) as f32;
+    let ph = (ch - OSD_PAD * 2) as f32;
+
+    // Fresh obsidian Liquid-Glass pill (OSD has its own tiny 236x58 surface -> < 0.05 MB!)
+    let s = render_scale();
+    dst.fill(0);
+    draw_liquid_glass_panel(
+        dst,
+        scale_px(cw),
+        scale_px(ch),
+        px * s,
+        py * s,
+        pw * s,
+        ph * s,
+        (ph * 0.5) * s,
+        0.93,
+        s,
+    );
+
+    let icx = px + 22.0;
+    let icy = py + ph * 0.5;
+    let bar_x = px + 44.0;
+    let bar_w = pw - 96.0;
+
+    match *kind {
+        OsdKind::Volume { pct, muted } => {
+            if muted {
+                draw_speaker_icon(dst, cw, ch, icx - 7.5, icy, true, [242, 244, 250, 235]);
+            } else {
+                draw_speaker_icon(dst, cw, ch, icx - 7.5, icy, false, [242, 246, 255, 245]);
+                if pct > 0 {
+                    draw_arc(dst, cw, ch, icx + 0.6, icy, 3.2, 0.72, -0.78, 0.78, [120, 206, 255, 240]);
+                }
+                if pct >= 50 {
+                    draw_arc(dst, cw, ch, icx + 0.6, icy, 5.6, 0.72, -0.78, 0.78, [120, 206, 255, 200]);
+                }
+            }
+            fill_rrect(dst, cw, ch, bar_x, icy - 3.0, bar_w, 6.0, 3.0, [255, 255, 255, 32]);
+            let fill_pct = if muted { 0 } else { pct.min(100) };
+            if fill_pct > 0 {
+                let fw = ((fill_pct as f32 / 100.0) * bar_w).max(6.0);
+                fill_rrect(dst, cw, ch, bar_x, icy - 3.0, fw, 6.0, 3.0, [48, 176, 255, 255]);
+            }
+            let lbl = if muted { "Mute".to_string() } else { format!("{pct}%") };
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &lbl,
+                px + pw - 26.0,
+                icy as i32 - 8,
+                if muted { [255, 118, 108, 255] } else { [245, 248, 255, 245] },
+            );
+        }
+        OsdKind::Brightness { pct } => {
+            draw_sun_icon(dst, cw, ch, icx, icy, [255, 214, 102, 255]);
+            fill_rrect(dst, cw, ch, bar_x, icy - 3.0, bar_w, 6.0, 3.0, [255, 255, 255, 32]);
+            let fw = ((pct.min(100) as f32 / 100.0) * bar_w).max(6.0);
+            fill_rrect(dst, cw, ch, bar_x, icy - 3.0, fw, 6.0, 3.0, [255, 204, 72, 255]);
+            let lbl = format!("{pct}%");
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &lbl,
+                px + pw - 26.0,
+                icy as i32 - 8,
+                [248, 246, 238, 245],
+            );
+        }
+        OsdKind::Charging { plugged, pct } => {
+            let col = if plugged {
+                [52, 224, 118, 255]
+            } else {
+                [255, 186, 74, 255]
+            };
+            draw_bolt_icon(dst, cw, ch, icx, icy, col);
+            let title = if plugged {
+                format!("Charging · {pct}%")
+            } else {
+                format!("On Battery · {pct}%")
+            };
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &title,
+                bar_x as i32,
+                icy as i32 - 8,
+                [245, 248, 255, 250],
+            );
+        }
+        OsdKind::CapsLock { on } => {
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                icx - 9.0,
+                icy - 9.0,
+                18.0,
+                18.0,
+                6.0,
+                if on { [10, 132, 255, 225] } else { [255, 255, 255, 26] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "A",
+                icx,
+                icy as i32 - 8,
+                [255, 255, 255, 255],
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                if on { "Caps Lock ON" } else { "Caps Lock OFF" },
+                bar_x as i32,
+                icy as i32 - 8,
+                if on { [146, 214, 255, 255] } else { [214, 220, 234, 225] },
+            );
+        }
+        OsdKind::Dnd { on } => {
+            draw_sleep_moon_icon(
+                dst,
+                cw,
+                ch,
+                icx,
+                icy,
+                if on { [186, 146, 255, 255] } else { [204, 212, 228, 215] },
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                if on { "Do Not Disturb ON" } else { "Do Not Disturb OFF" },
+                bar_x as i32,
+                icy as i32 - 8,
+                if on { [228, 210, 255, 255] } else { [218, 224, 238, 225] },
+            );
+        }
+        OsdKind::EnergySaver { on } => {
+            draw_energy_leaf_icon(
+                dst,
+                cw,
+                ch,
+                icx,
+                icy,
+                if on { [72, 232, 128, 255] } else { [204, 212, 228, 215] },
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                if on { "Energy Saver ON" } else { "Energy Saver OFF" },
+                bar_x as i32,
+                icy as i32 - 8,
+                if on { [136, 246, 172, 255] } else { [218, 224, 238, 225] },
+            );
+        }
+        OsdKind::NightLight { on } => {
+            draw_night_light_icon(
+                dst,
+                cw,
+                ch,
+                icx,
+                icy,
+                if on { [255, 186, 86, 255] } else { [204, 212, 228, 215] },
+            );
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                if on { "Night Light ON" } else { "Night Light OFF" },
+                bar_x as i32,
+                icy as i32 - 8,
+                if on { [255, 212, 140, 255] } else { [218, 224, 238, 225] },
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Liquid-Glass Clipboard History Shelf Popup
+// ============================================================================
+
+pub const CLIP_W: i32 = 344;
+pub const CLIP_H: i32 = 416;
+pub const CLIP_MAX_ROWS: usize = 6;
+const CLIP_PAD: i32 = 12;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ClipHit {
+    None,
+    ClearBtn,
+    CopyRow(usize),
+    PinRow(usize),
+    DelRow(usize),
+}
+
+fn clip_clear_rect() -> [f32; 4] {
+    [262.0, 25.0, 58.0, 24.0]
+}
+fn clip_row_rect(vis_idx: usize) -> [f32; 4] {
+    [24.0, 64.0 + (vis_idx as f32) * 52.0, 296.0, 46.0]
+}
+fn clip_pin_rect(vis_idx: usize) -> [f32; 4] {
+    let r = clip_row_rect(vis_idx);
+    [r[0] + r[2] - 54.0, r[1] + 10.0, 24.0, 26.0]
+}
+fn clip_del_rect(vis_idx: usize) -> [f32; 4] {
+    let r = clip_row_rect(vis_idx);
+    [r[0] + r[2] - 28.0, r[1] + 10.0, 24.0, 26.0]
+}
+
+pub fn clip_popup_hit_test(x: i32, y: i32, total: usize, scroll: usize) -> ClipHit {
+    if cal_hit_rect(x, y, clip_clear_rect()) {
+        return ClipHit::ClearBtn;
+    }
+    let visible = total.saturating_sub(scroll).min(CLIP_MAX_ROWS);
+    for vi in 0..visible {
+        let idx = scroll + vi;
+        if cal_hit_rect(x, y, clip_del_rect(vi)) {
+            return ClipHit::DelRow(idx);
+        }
+        if cal_hit_rect(x, y, clip_pin_rect(vi)) {
+            return ClipHit::PinRow(idx);
+        }
+        if cal_hit_rect(x, y, clip_row_rect(vi)) {
+            return ClipHit::CopyRow(idx);
+        }
+    }
+    ClipHit::None
+}
+
+pub unsafe fn render_clip_popup(
+    dst: &mut [u8],
+    items: &[ClipEntry],
+    scroll: usize,
+    hover: ClipHit,
+    copied_flash: Option<usize>,
+    text: &TextPainter,
+) {
+    let cw = CLIP_W;
+    let ch = CLIP_H;
+    let px = CLIP_PAD as f32;
+    let py = CLIP_PAD as f32;
+    let pw = (cw - CLIP_PAD * 2) as f32;
+    let ph = (ch - CLIP_PAD * 2) as f32;
+
+    blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.92);
+
+    // Header
+    text.draw(dst, cw, ch, text.font_bold_13, "Clipboard History", 26, 28, [248, 250, 255, 255]);
+    let rc = clip_clear_rect();
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        rc[0],
+        rc[1],
+        rc[2],
+        rc[3],
+        9.0,
+        if hover == ClipHit::ClearBtn {
+            [255, 255, 255, 36]
+        } else {
+            [255, 255, 255, 16]
+        },
+    );
+    text.draw_centered(
+        dst,
+        cw,
+        ch,
+        text.font_small_10,
+        "Clear",
+        rc[0] + rc[2] * 0.5,
+        rc[1] as i32 + 5,
+        [226, 232, 245, 230],
+    );
+    fill_rrect(dst, cw, ch, 24.0, 56.0, 296.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+    if items.is_empty() {
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_semi_12,
+            "Clipboard is empty",
+            cw as f32 * 0.5,
+            195,
+            [200, 208, 224, 195],
+        );
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            "Copy any text anywhere to save it here",
+            cw as f32 * 0.5,
+            218,
+            [162, 172, 192, 165],
+        );
+    } else {
+        let visible = items.len().saturating_sub(scroll).min(CLIP_MAX_ROWS);
+        for vi in 0..visible {
+            let idx = scroll + vi;
+            let entry = &items[idx];
+            let r = clip_row_rect(vi);
+            let row_hov = matches!(
+                hover,
+                ClipHit::CopyRow(i) | ClipHit::PinRow(i) | ClipHit::DelRow(i) if i == idx
+            );
+            let bg = if copied_flash == Some(idx) {
+                [52, 211, 108, 72]
+            } else if entry.pinned {
+                if row_hov { [10, 132, 255, 68] } else { [10, 132, 255, 40] }
+            } else if row_hov {
+                [255, 255, 255, 28]
+            } else {
+                [255, 255, 255, 14]
+            };
+            fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 11.0, bg);
+
+            let line1 = if copied_flash == Some(idx) {
+                "Copied to clipboard!"
+            } else {
+                &entry.preview
+            };
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                line1,
+                r[0] as i32 + 12,
+                r[1] as i32 + 8,
+                226,
+                if copied_flash == Some(idx) {
+                    [130, 246, 168, 255]
+                } else {
+                    [242, 246, 255, 245]
+                },
+            );
+            let sub = if entry.pinned {
+                format!("Pinned · {} chars", entry.text.chars().count())
+            } else {
+                format!("Click to copy · {} chars", entry.text.chars().count())
+            };
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &sub,
+                r[0] as i32 + 12,
+                r[1] as i32 + 25,
+                220,
+                if entry.pinned {
+                    [136, 206, 255, 220]
+                } else {
+                    [172, 182, 202, 180]
+                },
+            );
+
+            // Pin button
+            let rp = clip_pin_rect(vi);
+            let p_hov = hover == ClipHit::PinRow(idx);
+            if p_hov {
+                fill_rrect(dst, cw, ch, rp[0], rp[1], rp[2], rp[3], 7.0, [255, 255, 255, 34]);
+            }
+            draw_pin_icon(
+                dst,
+                cw,
+                ch,
+                rp[0] + rp[2] * 0.5,
+                rp[1] + rp[3] * 0.5,
+                entry.pinned,
+                if entry.pinned {
+                    [110, 206, 255, 255]
+                } else if p_hov {
+                    [245, 248, 255, 240]
+                } else {
+                    [186, 196, 214, 175]
+                },
+            );
+
+            // Delete `x` button
+            let rd = clip_del_rect(vi);
+            let d_hov = hover == ClipHit::DelRow(idx);
+            if d_hov {
+                fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 7.0, [255, 69, 58, 96]);
+            }
+            let dcx = rd[0] + rd[2] * 0.5;
+            let dcy = rd[1] + rd[3] * 0.5;
+            let xcol = if d_hov {
+                [255, 220, 218, 255]
+            } else {
+                [186, 196, 214, 170]
+            };
+            draw_segment(dst, cw, ch, dcx - 3.2, dcy - 3.2, dcx + 3.2, dcy + 3.2, 0.85, xcol);
+            draw_segment(dst, cw, ch, dcx + 3.2, dcy - 3.2, dcx - 3.2, dcy + 3.2, 0.85, xcol);
+        }
+    }
+
+    let foot = if items.len() > CLIP_MAX_ROWS {
+        format!("{} items · Scroll to see more", items.len())
+    } else {
+        format!("{} items · Pinned snippets stay saved", items.len())
+    };
+    text.draw_centered(
+        dst,
+        cw,
+        ch,
+        text.font_small_10,
+        &foot,
+        cw as f32 * 0.5,
+        382,
+        [168, 178, 198, 185],
+    );
+}
+
+// ============================================================================
+// Liquid-Glass Screen Time Today Popup
+// ============================================================================
+
+pub const USAGE_W: i32 = 344;
+pub const USAGE_H: i32 = 398;
+const USAGE_PAD: i32 = 12;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UsageHit {
+    None,
+    ResetBtn,
+}
+
+fn usage_reset_rect() -> [f32; 4] {
+    [262.0, 25.0, 58.0, 24.0]
+}
+
+pub fn usage_popup_hit_test(x: i32, y: i32) -> UsageHit {
+    if cal_hit_rect(x, y, usage_reset_rect()) {
+        UsageHit::ResetBtn
+    } else {
+        UsageHit::None
+    }
+}
+
+pub unsafe fn render_usage_popup(
+    dst: &mut [u8],
+    total_secs: u32,
+    rows: &[AppUsageRow],
+    icons: &mut IconCache,
+    hover: UsageHit,
+    text: &TextPainter,
+) {
+    let cw = USAGE_W;
+    let ch = USAGE_H;
+    let px = USAGE_PAD as f32;
+    let py = USAGE_PAD as f32;
+    let pw = (cw - USAGE_PAD * 2) as f32;
+    let ph = (ch - USAGE_PAD * 2) as f32;
+
+    blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.92);
+
+    // Header
+    text.draw(dst, cw, ch, text.font_bold_13, "Screen Time Today", 26, 28, [248, 250, 255, 255]);
+    let rr = usage_reset_rect();
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        rr[0],
+        rr[1],
+        rr[2],
+        rr[3],
+        9.0,
+        if hover == UsageHit::ResetBtn {
+            [255, 255, 255, 36]
+        } else {
+            [255, 255, 255, 16]
+        },
+    );
+    text.draw_centered(
+        dst,
+        cw,
+        ch,
+        text.font_small_10,
+        "Reset",
+        rr[0] + rr[2] * 0.5,
+        rr[1] as i32 + 5,
+        [226, 232, 245, 230],
+    );
+
+    // Hero Total Active Time Card
+    fill_rrect(dst, cw, ch, 24.0, 58.0, 296.0, 62.0, 14.0, [255, 255, 255, 16]);
+    fill_rrect(dst, cw, ch, 34.0, 58.0, 276.0, 1.0, 0.5, [255, 255, 255, 38]);
+    let total_str = format_duration_short(total_secs);
+    text.draw(dst, cw, ch, text.font_hero_26, &total_str, 38, 64, [248, 250, 255, 255]);
+    text.draw(
+        dst,
+        cw,
+        ch,
+        text.font_small_10,
+        "Active desktop time · pauses automatically when idle",
+        39,
+        98,
+        [176, 188, 210, 195],
+    );
+
+    if rows.is_empty() || total_secs == 0 {
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_semi_12,
+            "Tracking active apps...",
+            cw as f32 * 0.5,
+            236,
+            [200, 208, 224, 195],
+        );
+    } else {
+        const BAR_COLORS: [[u8; 4]; 6] = [
+            [48, 176, 255, 245],  // Lucent Blue
+            [64, 216, 196, 245],  // Aqua Teal
+            [168, 128, 255, 245], // Soft Purple
+            [72, 224, 132, 245],  // Emerald Green
+            [255, 186, 74, 245],  // Warm Amber
+            [255, 118, 132, 245], // Soft Coral
+        ];
+        let max_secs = rows.first().map(|r| r.secs).unwrap_or(1).max(1) as f32;
+        for (i, row) in rows.iter().take(6).enumerate() {
+            let ry = 130.0 + (i as f32) * 40.0;
+            fill_rrect(dst, cw, ch, 24.0, ry, 296.0, 34.0, 10.0, [255, 255, 255, 12]);
+
+            if let Some(icon) = icons.get_or_extract(&row.key, &row.launch_path, null_mut()) {
+                blit_icon_scaled(dst, cw, ch, icon, 32.0, ry + 7.0, 20.0);
+            } else {
+                fill_rrect(dst, cw, ch, 32.0, ry + 7.0, 20.0, 20.0, 5.0, BAR_COLORS[i % 6]);
+            }
+
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                &row.label,
+                60,
+                ry as i32 + 4,
+                160,
+                [242, 246, 255, 245],
+            );
+
+            let pct = ((row.secs as f32 / total_secs as f32) * 100.0).round() as u32;
+            let dur = format!("{} · {}%", format_duration_short(row.secs), pct);
+            let (dw, _) = text.measure(text.font_small_10, &dur);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &dur,
+                (310 - dw).max(180),
+                ry as i32 + 5,
+                [198, 208, 226, 215],
+            );
+
+            // Proportional rounded bar
+            let bx = 60.0f32;
+            let by = ry + 23.0;
+            let bw = 250.0f32;
+            fill_rrect(dst, cw, ch, bx, by, bw, 4.5, 2.25, [255, 255, 255, 22]);
+            let fw = ((row.secs as f32 / max_secs) * bw).clamp(6.0, bw);
+            fill_rrect(dst, cw, ch, bx, by, fw, 4.5, 2.25, BAR_COLORS[i % 6]);
         }
     }
 }

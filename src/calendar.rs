@@ -199,9 +199,17 @@ pub fn date_diff_label(selected: Ymd, today: Ymd) -> String {
     }
 }
 
-/// Lightweight per-date local notes stored in `%APPDATA%\lucent-rust\calendar_notes.txt`.
+/// One checkable reminder item pinned to a calendar date.
+#[derive(Clone, Debug)]
+pub struct ReminderItem {
+    pub text: String,
+    pub done: bool,
+}
+
+/// Lightweight per-date checkable reminders stored in `%APPDATA%\lucent-rust\calendar_notes.txt`.
+/// Backward-compatible with legacy single-line `YYYY-MM-DD|text` entries!
 pub struct CalendarNotes {
-    map: HashMap<(i32, u32, u32), String>,
+    map: HashMap<(i32, u32, u32), Vec<ReminderItem>>,
 }
 
 fn notes_file() -> Option<PathBuf> {
@@ -216,16 +224,22 @@ impl CalendarNotes {
         }
     }
 
-    pub fn insert_mem(&mut self, ymd: Ymd, text: &str) {
-        self.map.insert(ymd.key(), text.to_string());
+    pub fn insert_mem(&mut self, ymd: Ymd, text: &str, done: bool) {
+        let list = self.map.entry(ymd.key()).or_default();
+        if list.len() < 3 {
+            list.push(ReminderItem {
+                text: text.to_string(),
+                done,
+            });
+        }
     }
 
     pub fn load() -> Self {
-        let mut map = HashMap::new();
+        let mut map: HashMap<(i32, u32, u32), Vec<ReminderItem>> = HashMap::new();
         if let Some(path) = notes_file() {
             if let Ok(content) = std::fs::read_to_string(path) {
                 for line in content.lines() {
-                    if let Some((date_part, note_part)) = line.split_once('|') {
+                    if let Some((date_part, rest)) = line.split_once('|') {
                         let mut parts = date_part.trim().split('-');
                         if let (Some(ys), Some(ms), Some(ds)) =
                             (parts.next(), parts.next(), parts.next())
@@ -235,10 +249,25 @@ impl CalendarNotes {
                                 ms.parse::<u32>(),
                                 ds.parse::<u32>(),
                             ) {
-                                let clean = note_part.trim();
-                                if !clean.is_empty() && (1..=12).contains(&m) && (1..=31).contains(&d)
-                                {
-                                    map.insert((y, m, d), clean.chars().take(64).collect());
+                                if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                                    continue;
+                                }
+                                let (done, txt) = if let Some(after) = rest.strip_prefix("1|") {
+                                    (true, after)
+                                } else if let Some(after) = rest.strip_prefix("0|") {
+                                    (false, after)
+                                } else {
+                                    (false, rest)
+                                };
+                                let clean = txt.trim();
+                                if !clean.is_empty() {
+                                    let list = map.entry((y, m, d)).or_default();
+                                    if list.len() < 3 {
+                                        list.push(ReminderItem {
+                                            text: clean.chars().take(64).collect(),
+                                            done,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -254,26 +283,33 @@ impl CalendarNotes {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let mut entries: Vec<((i32, u32, u32), &str)> =
-                self.map.iter().map(|(&k, v)| (k, v.as_str())).collect();
+            let mut entries: Vec<((i32, u32, u32), &Vec<ReminderItem>)> =
+                self.map.iter().map(|(&k, v)| (k, v)).collect();
             entries.sort_by_key(|(k, _)| *k);
             let mut out = String::new();
-            for ((y, m, d), text) in entries {
-                out.push_str(&format!("{y:04}-{m:02}-{d:02}|{text}\n"));
+            for ((y, m, d), list) in entries {
+                for it in list {
+                    let flag = if it.done { 1 } else { 0 };
+                    out.push_str(&format!("{y:04}-{m:02}-{d:02}|{flag}|{}\n", it.text));
+                }
             }
             let _ = std::fs::write(path, out);
         }
     }
 
-    pub fn get(&self, ymd: Ymd) -> Option<&str> {
-        self.map.get(&ymd.key()).map(|s| s.as_str())
+    pub fn list(&self, ymd: Ymd) -> &[ReminderItem] {
+        self.map.get(&ymd.key()).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    pub fn has(&self, ymd: Ymd) -> bool {
-        self.map.contains_key(&ymd.key())
+    /// Returns `(has_any, all_done)` for crisp calendar day dot coloring (cyan = pending, green = all done!).
+    pub fn dot_state(&self, ymd: Ymd) -> (bool, bool) {
+        match self.map.get(&ymd.key()) {
+            Some(v) if !v.is_empty() => (true, v.iter().all(|it| it.done)),
+            _ => (false, false),
+        }
     }
 
-    pub fn set(&mut self, ymd: Ymd, text: &str) {
+    pub fn add(&mut self, ymd: Ymd, text: &str) {
         let clean: String = text
             .replace(['\r', '\n', '|'], " ")
             .trim()
@@ -281,16 +317,36 @@ impl CalendarNotes {
             .take(64)
             .collect();
         if clean.is_empty() {
-            self.map.remove(&ymd.key());
-        } else {
-            self.map.insert(ymd.key(), clean);
+            return;
         }
-        self.save();
+        let list = self.map.entry(ymd.key()).or_default();
+        if list.len() < 3 {
+            list.push(ReminderItem {
+                text: clean,
+                done: false,
+            });
+            self.save();
+        }
     }
 
-    pub fn remove(&mut self, ymd: Ymd) {
-        if self.map.remove(&ymd.key()).is_some() {
-            self.save();
+    pub fn toggle_done(&mut self, ymd: Ymd, idx: usize) {
+        if let Some(list) = self.map.get_mut(&ymd.key()) {
+            if let Some(it) = list.get_mut(idx) {
+                it.done = !it.done;
+                self.save();
+            }
+        }
+    }
+
+    pub fn remove_at(&mut self, ymd: Ymd, idx: usize) {
+        if let Some(list) = self.map.get_mut(&ymd.key()) {
+            if idx < list.len() {
+                list.remove(idx);
+                if list.is_empty() {
+                    self.map.remove(&ymd.key());
+                }
+                self.save();
+            }
         }
     }
 }

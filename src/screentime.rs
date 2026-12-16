@@ -14,6 +14,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+use crate::apps::{shell_display_name, usage_shell_path};
 use crate::sysinfo::read_local_datetime;
 
 const IDLE_PAUSE_MS: u32 = 60_000;
@@ -80,6 +81,15 @@ fn friendly_exe_label(path: &str) -> String {
     }
 }
 
+type UsageEntries = HashMap<String, (String, String, u32)>;
+
+fn add_usage(entries: &mut UsageEntries, path: String, label: String, secs: u32) {
+    let entry = entries
+        .entry(path.to_ascii_lowercase())
+        .or_insert((label, path, 0));
+    entry.2 = entry.2.saturating_add(secs);
+}
+
 #[derive(Clone, Debug)]
 pub struct AppUsageRow {
     pub key: String,
@@ -90,7 +100,7 @@ pub struct AppUsageRow {
 
 pub struct ScreenTimeTracker {
     day: (i32, u32, u32),
-    entries: HashMap<String, (String, String, u32)>, // key -> (label, path, secs)
+    entries: UsageEntries, // key -> (label, path, secs)
     ticks_since_save: u32,
     last_fg: (HWND, u32),
     last_key: Option<String>, // None = ignored overlay/unknown for last_fg
@@ -112,16 +122,17 @@ impl ScreenTimeTracker {
                                 (parts.next(), parts.next(), parts.next())
                             {
                                 if let Ok(secs) = secs_s.trim().parse::<u32>() {
-                                    let key = exe_path.trim().to_ascii_lowercase();
-                                    if !key.is_empty() && secs > 0 {
-                                        entries.insert(
-                                            key,
-                                            (
-                                                label.trim().to_string(),
-                                                exe_path.trim().to_string(),
-                                                secs,
-                                            ),
-                                        );
+                                    let original = exe_path.trim();
+                                    if !original.is_empty() && secs > 0 {
+                                        let path = usage_shell_path(original, std::ptr::null_mut())
+                                            .unwrap_or_else(|| original.to_string());
+                                        let label = if path != original {
+                                            shell_display_name(&path)
+                                        } else {
+                                            None
+                                        }
+                                        .unwrap_or_else(|| label.trim().to_string());
+                                        add_usage(&mut entries, path, label, secs);
                                     }
                                 }
                             }
@@ -227,14 +238,17 @@ impl ScreenTimeTracker {
                     self.last_key = None;
                     return;
                 }
-                self.last_fg = (fg, pid);
-                self.last_key = Some(lower.clone());
-                if let Some(entry) = self.entries.get_mut(&lower) {
+                let path = usage_shell_path(&exe_path, fg);
+                let key = path.as_ref().map_or_else(|| lower, |path| path.to_ascii_lowercase());
+                if let Some(entry) = self.entries.get_mut(&key) {
                     entry.2 = entry.2.saturating_add(1);
                 } else {
-                    let lbl = friendly_exe_label(&exe_path);
-                    self.entries.insert(lower, (lbl, exe_path, 1));
+                    let label = path.as_deref().and_then(shell_display_name)
+                        .unwrap_or_else(|| friendly_exe_label(&exe_path));
+                    self.entries.insert(key.clone(), (label, path.unwrap_or(exe_path), 1));
                 }
+                self.last_fg = (fg, pid);
+                self.last_key = Some(key);
             }
         }
         self.ticks_since_save += 1;

@@ -11,6 +11,7 @@ use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_
 use windows_sys::Win32::UI::Shell::{
     SHGetNameFromIDList, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 
 pub(super) fn load() -> Vec<(String, String)> {
     unsafe {
@@ -91,9 +92,9 @@ fn favorites_entries(mut data: &[u8]) -> Option<Vec<&[u8]>> {
     Some(entries)
 }
 
-unsafe fn shell_name(entry: &[u8], kind: SIGDN) -> Option<String> {
+pub(super) unsafe fn shell_name(entry: *const ITEMIDLIST, kind: SIGDN) -> Option<String> {
     let mut name = null_mut();
-    if SHGetNameFromIDList(entry.as_ptr().cast(), kind, &mut name) < 0 || name.is_null() {
+    if SHGetNameFromIDList(entry, kind, &mut name) < 0 || name.is_null() {
         return None;
     }
     let mut len = 0;
@@ -106,6 +107,7 @@ unsafe fn shell_name(entry: &[u8], kind: SIGDN) -> Option<String> {
 }
 
 unsafe fn shell_pin(entry: &[u8]) -> Option<(String, String)> {
+    let entry = entry.as_ptr().cast();
     let target = shell_name(entry, SIGDN_DESKTOPABSOLUTEPARSING)?;
     if Path::new(&target).is_absolute() {
         return resolve_dropped_app(&target);

@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, MAX_PATH,
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    HWND, LPARAM, MAX_PATH,
     RPC_E_CHANGED_MODE,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -19,10 +20,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
-    GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
+    ClosePackageInfo, GetApplicationUserModelId, GetPackageApplicationIds, OpenPackageInfoByFullName,
+    APPLICATION_USER_MODEL_ID_MAX_LENGTH,
 };
 use windows_sys::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -38,7 +40,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, SHParseDisplayName, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SIGDN_NORMALDISPLAY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, EnumWindows, FindWindowW, GetClassLongPtrW, GetClassNameW,
@@ -452,6 +455,9 @@ unsafe fn extract_uwp_icon_from_uri(shell_uri: &str) -> Option<IconRgba> {
 
 /// Packaged desktop apps can have an app identity even without a window AUMID.
 unsafe fn get_process_aumid(hwnd: HWND) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
+    }
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == 0 {
@@ -469,6 +475,79 @@ unsafe fn get_process_aumid(hwnd: HWND) -> Option<String> {
         Some(String::from_utf16_lossy(&id[..len as usize - 1]))
     } else {
         None
+    }
+}
+
+pub fn usage_shell_path(exe: &str, hwnd: HWND) -> Option<String> {
+    let lower = exe.to_ascii_lowercase();
+    let aumid = unsafe {
+        if lower.ends_with("\\applicationframehost.exe") {
+            get_window_aumid(hwnd)
+        } else if let Some(index) = lower.find("\\windowsapps\\") {
+            let package_path = &exe[index + "\\windowsapps\\".len()..];
+            get_process_aumid(hwnd)
+                .or_else(|| single_package_app_id(package_path.split('\\').next()?))
+        } else {
+            None
+        }
+    }?;
+    Some(format!("shell:AppsFolder\\{aumid}"))
+}
+
+// Historical rows only have the executable path. Recover the identity when the
+// installed package contains a single app, so unrelated apps are never merged.
+unsafe fn single_package_app_id(full_name: &str) -> Option<String> {
+    let name = wide(full_name);
+    let mut package = null_mut();
+    if OpenPackageInfoByFullName(name.as_ptr(), 0, &mut package) != 0 {
+        return None;
+    }
+    let mut size = 0;
+    let mut count = 0;
+    let status = GetPackageApplicationIds(package, &mut size, null_mut(), &mut count);
+    let result = if status == ERROR_INSUFFICIENT_BUFFER && (8..=1_048_576).contains(&size) {
+        // The buffer starts with a pointer to each app ID, followed by the strings.
+        let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        if GetPackageApplicationIds(package, &mut size, buffer.as_mut_ptr().cast(), &mut count) == 0
+            && count == 1
+        {
+            let id = buffer[0] as *const u16;
+            let mut len = 0;
+            while len < APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize && *id.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(id, len)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    ClosePackageInfo(package);
+    result
+}
+
+pub fn shell_display_name(path: &str) -> Option<String> {
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 && hr != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let path = wide(path);
+        let mut pidl = null_mut();
+        let result = if SHParseDisplayName(path.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) >= 0
+            && !pidl.is_null()
+        {
+            let name = taskbar_pins::shell_name(pidl, SIGDN_NORMALDISPLAY);
+            CoTaskMemFree(pidl.cast());
+            name
+        } else {
+            None
+        };
+        if hr >= 0 {
+            CoUninitialize();
+        }
+        result
     }
 }
 

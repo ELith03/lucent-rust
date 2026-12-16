@@ -1544,6 +1544,12 @@ pub unsafe fn render_dock(
     let icon_base_cy = metrics.pill_y as f32 + (metrics.pill_h as f32) * 0.47;
     let max_app_right = metrics.tray_rect[0] - 12.0;
     let mut tooltip: Option<(f32, &str)> = None;
+    if hover == DockHit::StartBtn {
+        tooltip = Some((
+            metrics.start_rect[0] + metrics.start_rect[2] * 0.5,
+            "Start · 2x Click: Optimizer",
+        ));
+    }
 
     for (idx, item) in items.iter().enumerate() {
         let cx = metrics.app_center_x(idx);
@@ -2119,7 +2125,7 @@ pub unsafe fn render_dock(
         },
     );
     if hover == DockHit::ShowDesktop {
-        tooltip = Some((dr[0] + dr[2] * 0.5, "Show Desktop · 2x Click: Optimizer"));
+        tooltip = Some((dr[0] + dr[2] * 0.5, "Show Desktop"));
     }
 
     // 6c. Top-edge popping Auto-Hide / Never-Hide Toggle Tab right above the `|` divider:

@@ -227,7 +227,7 @@ const TIMER_SINGLE_PREVIEW: usize = 7;
 const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
 const TIMER_STATS_CLICK: usize = 10;
-const TIMER_DESKTOP_CLICK: usize = 11;
+const TIMER_START_CLICK: usize = 11;
 const TIMER_MEDIA_EQ: usize = 12;
 const TIMER_OSD_HIDE: usize = 13;
 
@@ -499,7 +499,7 @@ struct DockApp {
     bat_click_pending: bool,
     term_click_pending: bool,
     stats_click_pending: bool,
-    desktop_click_pending: bool,
+    start_click_pending: bool,
     last_external_fg_hwnd: HWND,
     drag: Option<DragState>,
     context_app_idx: Option<usize>,
@@ -913,10 +913,10 @@ impl DockApp {
         }
     }
 
-    unsafe fn cancel_desktop_click(&mut self) {
-        if self.desktop_click_pending {
-            self.desktop_click_pending = false;
-            KillTimer(self.dock_hwnd, TIMER_DESKTOP_CLICK);
+    unsafe fn cancel_start_click(&mut self) {
+        if self.start_click_pending {
+            self.start_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_START_CLICK);
         }
     }
 
@@ -1476,7 +1476,7 @@ impl DockApp {
                 self.cancel_bat_click();
                 self.cancel_term_click();
                 self.cancel_stats_click();
-                self.cancel_desktop_click();
+                self.cancel_start_click();
                 self.cancel_winlist_hover();
                 self.cursor_inside = false;
                 self.tracking_mouse = false;
@@ -4281,7 +4281,7 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
         KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
-        KillTimer(self.dock_hwnd, TIMER_DESKTOP_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_START_CLICK);
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
         let _ = self.optimizer.restore_all();
@@ -4294,7 +4294,7 @@ impl DockApp {
         self.bat_click_pending = false;
         self.term_click_pending = false;
         self.stats_click_pending = false;
-        self.desktop_click_pending = false;
+        self.start_click_pending = false;
         self.winlist_pending_idx = None;
         winkey::stop();
         taskbar::restore_for_exit();
@@ -7918,11 +7918,11 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             enum PostClick {
                 None,
-                NativeStart,
                 ActivateApp(DockItem),
                 LaunchTaskMgr(bool),
                 LaunchShell(&'static str, bool),
                 Calendar,
+                ShowDesktop,
             }
             let action = with_app(|app| {
                 let hit = app.metrics.hit_test(x, y, app.show_pin_tab);
@@ -7938,8 +7938,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 if hit != DockHit::SysStats {
                     app.cancel_stats_click();
                 }
-                if hit != DockHit::ShowDesktop {
-                    app.cancel_desktop_click();
+                if hit != DockHit::StartBtn {
+                    app.cancel_start_click();
                 }
                 match hit {
                     DockHit::StartBtn => {
@@ -7949,14 +7949,19 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
-                        app.close_optimizer();
                         app.close_winlist();
-                        if winkey::is_winkey_enabled() {
-                            app.toggle_launcher();
-                            PostClick::None
+                        if app.start_click_pending {
+                            // Double-click Win/Start button -> open centered System Health & Optimizer popup!
+                            app.start_click_pending = false;
+                            KillTimer(hwnd, TIMER_START_CLICK);
+                            app.close_launcher();
+                            app.toggle_optimizer();
                         } else {
-                            PostClick::NativeStart
+                            // Wait 260ms to distinguish single-click (Start / Quick Search) vs double-click (Optimizer)
+                            app.start_click_pending = true;
+                            SetTimer(hwnd, TIMER_START_CLICK, 260, None);
                         }
+                        PostClick::None
                     }
                     DockHit::App(idx) => {
                         app.close_launcher();
@@ -8141,18 +8146,9 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
-                        if app.desktop_click_pending {
-                            // Double-click Show Desktop -> open centered System Health & Optimizer popup!
-                            app.desktop_click_pending = false;
-                            KillTimer(hwnd, TIMER_DESKTOP_CLICK);
-                            app.toggle_optimizer();
-                        } else {
-                            // Single-click Show Desktop after 260ms double-click window
-                            app.desktop_click_pending = true;
-                            SetTimer(hwnd, TIMER_DESKTOP_CLICK, 260, None);
-                        }
-                        PostClick::None
+                        PostClick::ShowDesktop
                     }
                     DockHit::PillBg | DockHit::None => {
                         app.close_launcher();
@@ -8171,11 +8167,11 @@ unsafe extern "system" fn dock_wnd_proc(
             .unwrap_or(PostClick::None);
 
             match action {
-                PostClick::NativeStart => winkey::trigger_start_menu(),
                 PostClick::ActivateApp(item) => apps::activate_or_launch(&item),
                 PostClick::LaunchTaskMgr(perf) => apps::launch_task_manager(perf),
                 PostClick::LaunchShell(exe, admin) => apps::launch_shell(exe, admin),
                 PostClick::Calendar => winkey::trigger_calendar(),
+                PostClick::ShowDesktop => winkey::trigger_show_desktop(),
                 PostClick::None => {}
             }
             return 0;
@@ -8216,7 +8212,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.cancel_bat_click();
                 app.cancel_term_click();
                 app.cancel_stats_click();
-                app.cancel_desktop_click();
+                app.cancel_start_click();
                 app.close_launcher();
                 app.close_tray();
                 app.close_power();
@@ -8402,19 +8398,25 @@ unsafe extern "system" fn dock_wnd_proc(
                 if fire {
                     apps::launch_task_manager(false);
                 }
-            } else if wparam == TIMER_DESKTOP_CLICK {
-                KillTimer(hwnd, TIMER_DESKTOP_CLICK);
-                let fire = with_app(|app| {
-                    if app.desktop_click_pending {
-                        app.desktop_click_pending = false;
-                        true
+            } else if wparam == TIMER_START_CLICK {
+                KillTimer(hwnd, TIMER_START_CLICK);
+                let fire_native = with_app(|app| {
+                    if app.start_click_pending {
+                        app.start_click_pending = false;
+                        app.close_optimizer();
+                        if winkey::is_winkey_enabled() {
+                            app.toggle_launcher();
+                            false
+                        } else {
+                            true
+                        }
                     } else {
                         false
                     }
                 })
                 .unwrap_or(false);
-                if fire {
-                    winkey::trigger_show_desktop();
+                if fire_native {
+                    winkey::trigger_start_menu();
                 }
             } else if wparam == TIMER_WINLIST_HOVER {
                 KillTimer(hwnd, TIMER_WINLIST_HOVER);
@@ -9385,7 +9387,7 @@ fn main() {
                 bat_click_pending: false,
                 term_click_pending: false,
                 stats_click_pending: false,
-                desktop_click_pending: false,
+                start_click_pending: false,
                 last_external_fg_hwnd: null_mut(),
                 drag: None,
                 context_app_idx: None,

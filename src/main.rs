@@ -5,6 +5,7 @@ mod apps;
 mod autostart;
 mod calendar;
 mod media;
+mod optimizer;
 mod osd;
 mod render;
 mod screentime;
@@ -29,23 +30,27 @@ use calendar::{
     ReminderItem, Ymd,
 };
 use media::{MediaAction, MediaSnapshot};
+use optimizer::{
+    MemHealth, OptSortBy, OptimizeOptions, OptimizerEngine, PowerMode, TopAppEntry,
+};
 use osd::{OsdKind, OsdState};
 use render::{
     ai_max_scroll, ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test,
     clock_w_for_format, corner_clock_size,
     control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
     magnify_scale, media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x,
-    power_popup_hit_test,
+    optimizer_popup_hit_test, power_popup_hit_test,
     preview_close_hit, reminder_popup_hit_test, render_ai_popup, render_calendar_popup,
     render_control_popup, render_corner_clock, render_dock, render_launcher, render_media_pill,
-    render_osd_popup, render_power_popup, render_preview_header, render_reminder_popup,
-    render_scale, render_tray_popup, render_usage_popup, render_winlist_popup, scale_px,
-    set_render_scale, tray_popup_hit_test, tray_popup_size, usage_popup_hit_test,
-    winlist_popup_hit_test, winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage,
-    ControlHit, ControlPage, DockHit, DockMetrics, GrokField, LauncherHit, MediaPillHit, PowerHit,
-    ReminderPopupHit, TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
-    CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OSD_H,
-    OSD_W, POWER_H, POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
+    render_optimizer_popup, render_osd_popup, render_power_popup, render_preview_header,
+    render_reminder_popup, render_scale, render_tray_popup, render_usage_popup,
+    render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test, tray_popup_size,
+    usage_popup_hit_test, winlist_popup_hit_test, winlist_popup_size, AiHit, AiPage, CalendarHit,
+    CalendarPage, ControlHit, ControlPage, DockHit, DockMetrics, GrokField, LauncherHit,
+    MediaPillHit, OptHit, OptPage, PowerHit, ReminderPopupHit, TextPainter, UsageHit, WinListHit,
+    AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H,
+    LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OPT_H, OPT_W, OSD_H, OSD_W, POWER_H, POWER_W,
+    PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
 };
 use screentime::ScreenTimeTracker;
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
@@ -222,6 +227,7 @@ const TIMER_SINGLE_PREVIEW: usize = 7;
 const TIMER_BAT_CLICK: usize = 8;
 const TIMER_TERM_CLICK: usize = 9;
 const TIMER_STATS_CLICK: usize = 10;
+const TIMER_DESKTOP_CLICK: usize = 11;
 const TIMER_MEDIA_EQ: usize = 12;
 const TIMER_OSD_HIDE: usize = 13;
 
@@ -420,6 +426,7 @@ enum PopupAnimKind {
     Calendar,
     Ai,
     Usage,
+    Optimizer,
     WinList,
 }
 
@@ -432,6 +439,7 @@ struct DockApp {
     calendar_hwnd: HWND,
     ai_hwnd: HWND,
     usage_hwnd: HWND,
+    opt_hwnd: HWND,
     osd_hwnd: HWND,
     rem_hwnd: HWND,
     media_hwnd: HWND,
@@ -476,6 +484,11 @@ struct DockApp {
     reminder_snooze_mins: u8,
     floating_media_pill: bool,
     show_corner_clock: bool,
+    opt_eco_mode: bool,
+    opt_timer_throttle: bool,
+    opt_trim_ram: bool,
+    opt_auto_restore: bool,
+    opt_clean_temp: bool,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -486,6 +499,8 @@ struct DockApp {
     bat_click_pending: bool,
     term_click_pending: bool,
     stats_click_pending: bool,
+    desktop_click_pending: bool,
+    last_external_fg_hwnd: HWND,
     drag: Option<DragState>,
     context_app_idx: Option<usize>,
 
@@ -611,6 +626,21 @@ struct DockApp {
     tracking_usage_mouse: bool,
     screentime: ScreenTimeTracker,
 
+    // Centered System Health & Smart Optimizer popup state (2x click Show Desktop)
+    opt_open: bool,
+    last_opt_close: Instant,
+    opt_page: OptPage,
+    opt_hover: OptHit,
+    tracking_opt_mouse: bool,
+    opt_sort_by: OptSortBy,
+    opt_mem: MemHealth,
+    opt_power_actual: PowerMode,
+    opt_power_effective: PowerMode,
+    opt_top_apps: Vec<TopAppEntry>,
+    opt_status_msg: String,
+    opt_status_is_result: bool,
+    optimizer: OptimizerEngine,
+
     // Liquid-Glass Multi-Window Picker popup state (e.g. multiple RDP / Chrome / Explorer windows)
     winlist_open: bool,
     winlist_by_hover: bool,
@@ -649,6 +679,7 @@ struct DockApp {
     calendar_dib: DibSurface,
     ai_dib: DibSurface,
     usage_dib: DibSurface,
+    opt_dib: DibSurface,
     osd_dib: DibSurface,
     rem_dib: DibSurface,
     media_dib: DibSurface,
@@ -882,6 +913,13 @@ impl DockApp {
         }
     }
 
+    unsafe fn cancel_desktop_click(&mut self) {
+        if self.desktop_click_pending {
+            self.desktop_click_pending = false;
+            KillTimer(self.dock_hwnd, TIMER_DESKTOP_CLICK);
+        }
+    }
+
     unsafe fn cancel_winlist_hover(&mut self) {
         if self.winlist_pending_idx.take().is_some() {
             KillTimer(self.dock_hwnd, TIMER_WINLIST_HOVER);
@@ -897,6 +935,7 @@ impl DockApp {
             || self.calendar_open
             || self.ai_open
             || self.usage_open
+            || self.opt_open
             || self.winlist_open
     }
 
@@ -956,6 +995,7 @@ impl DockApp {
             || self.calendar_open
             || self.ai_open
             || self.usage_open
+            || self.opt_open
             || self.winlist_open
             || (self.preview_open && self.preview_from_dock)
             || self.menu_open
@@ -1134,6 +1174,11 @@ impl DockApp {
             reminder_snooze_mins: self.reminder_snooze_mins,
             floating_media_pill: self.floating_media_pill,
             show_corner_clock: self.show_corner_clock,
+            opt_eco_mode: self.opt_eco_mode,
+            opt_timer_throttle: self.opt_timer_throttle,
+            opt_trim_ram: self.opt_trim_ram,
+            opt_auto_restore: self.opt_auto_restore,
+            opt_clean_temp: self.opt_clean_temp,
         }
     }
 
@@ -1389,6 +1434,7 @@ impl DockApp {
             self.calendar_hwnd,
             self.ai_hwnd,
             self.usage_hwnd,
+            self.opt_hwnd,
             self.osd_hwnd,
             self.rem_hwnd,
             self.media_hwnd,
@@ -1396,6 +1442,15 @@ impl DockApp {
             self.winlist_hwnd,
             self.preview_hwnd,
         ];
+
+        // Remember the user's real external foreground window (so Optimizer never throttles the active app!)
+        let cur_fg = GetForegroundWindow();
+        if !cur_fg.is_null() && !own.contains(&cur_fg) && IsWindowVisible(cur_fg) != 0 {
+            self.last_external_fg_hwnd = cur_fg;
+            if self.opt_auto_restore && self.optimizer.throttled_count() > 0 {
+                let _ = self.optimizer.restore_if_focused(cur_fg);
+            }
+        }
 
         // Track Today's active foreground app Screen Time (1 Hz, auto-pauses when AFK >= 60s)
         self.screentime.tick_1s(&own);
@@ -1411,6 +1466,7 @@ impl DockApp {
                 self.close_calendar();
                 self.close_ai();
                 self.close_usage();
+                self.close_optimizer();
                 self.close_winlist();
                 self.hide_media_pill_now();
                 self.hide_osd_now();
@@ -1420,6 +1476,7 @@ impl DockApp {
                 self.cancel_bat_click();
                 self.cancel_term_click();
                 self.cancel_stats_click();
+                self.cancel_desktop_click();
                 self.cancel_winlist_hover();
                 self.cursor_inside = false;
                 self.tracking_mouse = false;
@@ -1508,6 +1565,10 @@ impl DockApp {
         if self.usage_open {
             self.redraw_usage(None);
         }
+        if self.opt_open {
+            self.refresh_optimizer_data();
+            self.redraw_optimizer(None);
+        }
         if self.winlist_open {
             if let Some(item) = self.items.iter().find(|it| it.key == self.winlist_app_key).cloned() {
                 let fresh = apps::collect_window_entries(&item);
@@ -1581,6 +1642,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
         self.screen_rect = primary_monitor_rect();
         self.sync_ui_scale();
@@ -1737,6 +1799,9 @@ impl DockApp {
                 PopupAnimKind::Usage if self.usage_open => {
                     push_dib_alpha(self.usage_hwnd, &self.usage_dib, pos, alpha);
                 }
+                PopupAnimKind::Optimizer if self.opt_open => {
+                    push_dib_alpha(self.opt_hwnd, &self.opt_dib, pos, alpha);
+                }
                 PopupAnimKind::WinList if self.winlist_open => {
                     push_dib_alpha(self.winlist_hwnd, &self.winlist_dib, pos, alpha);
                 }
@@ -1864,6 +1929,7 @@ impl DockApp {
                 || new_active == self.calendar_hwnd
                 || new_active == self.ai_hwnd
                 || new_active == self.usage_hwnd
+                || new_active == self.opt_hwnd
                 || new_active == self.winlist_hwnd)
         {
             return false;
@@ -1921,6 +1987,7 @@ impl DockApp {
             PopupAnimKind::Calendar => push_dib_alpha(self.calendar_hwnd, &self.calendar_dib, pos, alpha),
             PopupAnimKind::Ai => push_dib_alpha(self.ai_hwnd, &self.ai_dib, pos, alpha),
             PopupAnimKind::Usage => push_dib_alpha(self.usage_hwnd, &self.usage_dib, pos, alpha),
+            PopupAnimKind::Optimizer => push_dib_alpha(self.opt_hwnd, &self.opt_dib, pos, alpha),
             PopupAnimKind::WinList => push_dib_alpha(self.winlist_hwnd, &self.winlist_dib, pos, alpha),
             PopupAnimKind::None => {}
         }
@@ -2205,6 +2272,7 @@ impl DockApp {
             || fg == self.calendar_hwnd
             || fg == self.ai_hwnd
             || fg == self.usage_hwnd
+            || fg == self.opt_hwnd
             || fg == self.power_hwnd
             || fg == self.tray_hwnd
             || fg == self.launcher_hwnd
@@ -2380,6 +2448,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
         if self.search_index.is_empty() {
             self.search_index = apps::build_search_index();
@@ -2449,6 +2518,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
         self.tray_entries = apps::collect_tray_entries();
         self.tray_hover = None;
@@ -2531,6 +2601,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
         let prev_bt = (self.sys.bt_on, self.sys.bt_connected);
@@ -2731,6 +2802,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
         self.sys = self.telemetry.read_with_format(self.clock_fmt, false);
         self.control_page = ControlPage::Main;
@@ -2995,6 +3067,7 @@ impl DockApp {
         self.close_control();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
 
         let prev_wifi = (self.sys.wifi_on, self.sys.wifi_connected, self.sys.wifi_ssid.clone());
@@ -3332,6 +3405,7 @@ impl DockApp {
         self.close_control();
         self.close_calendar();
         self.close_usage();
+        self.close_optimizer();
         self.close_winlist();
 
         self.refresh_ai_auth_badges();
@@ -3434,6 +3508,7 @@ impl DockApp {
         self.close_control();
         self.close_calendar();
         self.close_ai();
+        self.close_optimizer();
         self.close_winlist();
 
         self.usage_hover = UsageHit::None;
@@ -3492,6 +3567,147 @@ impl DockApp {
         push_dib(self.usage_hwnd, &self.usage_dib, pos);
     }
 
+    // ------------------------------------------------------------ Centered System Health & Optimizer Popup
+
+    fn current_opt_options(&self) -> OptimizeOptions {
+        OptimizeOptions {
+            eco_mode: self.opt_eco_mode,
+            timer_throttle: self.opt_timer_throttle,
+            trim_ram: self.opt_trim_ram,
+            clean_temp: self.opt_clean_temp,
+        }
+    }
+
+    unsafe fn refresh_optimizer_data(&mut self) {
+        self.opt_mem = optimizer::read_mem_health();
+        let (act, eff) = optimizer::read_power_mode();
+        self.opt_power_actual = act;
+        self.opt_power_effective = eff;
+        self.opt_top_apps =
+            self.optimizer
+                .sample_top_apps(self.last_external_fg_hwnd, self.opt_sort_by, 5);
+    }
+
+    unsafe fn toggle_optimizer(&mut self) {
+        if self.opt_open {
+            self.close_optimizer();
+        } else if self.last_opt_close.elapsed().as_millis() > 220 {
+            self.open_optimizer();
+        }
+    }
+
+    unsafe fn open_optimizer(&mut self) {
+        self.close_launcher();
+        self.close_tray();
+        self.close_power();
+        self.close_control();
+        self.close_calendar();
+        self.close_ai();
+        self.close_usage();
+        self.close_winlist();
+
+        // Snapshot current external foreground window BEFORE activating our centered popup
+        let own = [
+            self.dock_hwnd,
+            self.launcher_hwnd,
+            self.tray_hwnd,
+            self.power_hwnd,
+            self.control_hwnd,
+            self.calendar_hwnd,
+            self.ai_hwnd,
+            self.usage_hwnd,
+            self.opt_hwnd,
+            self.osd_hwnd,
+            self.rem_hwnd,
+            self.media_hwnd,
+            self.corner_clock_hwnd,
+            self.winlist_hwnd,
+            self.preview_hwnd,
+        ];
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && !own.contains(&fg) && IsWindowVisible(fg) != 0 {
+            self.last_external_fg_hwnd = fg;
+        }
+
+        self.opt_page = OptPage::Main;
+        self.opt_hover = OptHit::None;
+        self.tracking_opt_mouse = false;
+        self.opt_status_msg.clear();
+        self.opt_status_is_result = false;
+        self.refresh_optimizer_data();
+        self.opt_open = true;
+
+        // Center cleanly on the primary monitor!
+        let ow = scale_px(OPT_W);
+        let oh = scale_px(OPT_H);
+        let sw = self.screen_rect.right - self.screen_rect.left;
+        let sh = self.screen_rect.bottom - self.screen_rect.top;
+        let ox = (self.screen_rect.left + (sw - ow) / 2).max(self.screen_rect.left + 8);
+        let oy = (self.screen_rect.top + (sh - oh) / 2).max(self.screen_rect.top + 8);
+
+        SetWindowPos(self.opt_hwnd, HWND_TOPMOST, ox, oy, ow, oh, SWP_NOACTIVATE);
+        self.redraw_optimizer(Some((ox, oy)));
+        self.start_popup_spring(PopupAnimKind::Optimizer, (ox, oy));
+        self.activate_popup_window(self.opt_hwnd);
+        SetWindowPos(
+            self.opt_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    unsafe fn close_optimizer(&mut self) {
+        if !self.opt_open {
+            return;
+        }
+        self.opt_open = false;
+        self.opt_page = OptPage::Main;
+        self.opt_hover = OptHit::None;
+        self.tracking_opt_mouse = false;
+        self.last_opt_close = Instant::now();
+        ShowWindow(self.opt_hwnd, SW_HIDE);
+        self.opt_dib.destroy();
+        self.opt_top_apps.clear();
+        self.opt_top_apps.shrink_to_fit();
+        self.optimizer.clear_popup_samples();
+        self.maybe_clear_popup_cache();
+    }
+
+    unsafe fn redraw_optimizer(&mut self, pos: Option<(i32, i32)>) {
+        let ow = scale_px(OPT_W);
+        let oh = scale_px(OPT_H);
+        self.opt_dib.ensure(ow, oh);
+        if self.opt_dib.bits.is_null() {
+            return;
+        }
+        let opts = self.current_opt_options();
+        let throttled_apps = self.optimizer.throttled_app_count();
+        let out = std::slice::from_raw_parts_mut(self.opt_dib.bits, (ow * oh * 4) as usize);
+        render_optimizer_popup(
+            out,
+            self.opt_page,
+            self.sys.cpu_pct,
+            &self.opt_mem,
+            self.opt_power_actual,
+            self.opt_power_effective,
+            self.sys.energy_saver,
+            self.opt_sort_by,
+            &self.opt_top_apps,
+            throttled_apps,
+            &opts,
+            self.opt_auto_restore,
+            &self.opt_status_msg,
+            self.opt_status_is_result,
+            self.opt_hover,
+            &self.text,
+        );
+        push_dib(self.opt_hwnd, &self.opt_dib, pos);
+    }
+
     // ------------------------------------------------------------ Liquid-Glass Multi-Window Picker Popup
 
     unsafe fn open_winlist(&mut self, app_idx: usize, by_hover: bool) {
@@ -3509,6 +3725,7 @@ impl DockApp {
         self.close_calendar();
         self.close_ai();
         self.close_usage();
+        self.close_optimizer();
         self.cancel_winlist_hover();
 
         self.winlist_app_key = item.key;
@@ -4064,8 +4281,10 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_BAT_CLICK);
         KillTimer(self.dock_hwnd, TIMER_TERM_CLICK);
         KillTimer(self.dock_hwnd, TIMER_STATS_CLICK);
+        KillTimer(self.dock_hwnd, TIMER_DESKTOP_CLICK);
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
+        let _ = self.optimizer.restore_all();
         media::stop_media_watcher();
         self.screentime.save();
         self.stop_speed_test();
@@ -4075,6 +4294,7 @@ impl DockApp {
         self.bat_click_pending = false;
         self.term_click_pending = false;
         self.stats_click_pending = false;
+        self.desktop_click_pending = false;
         self.winlist_pending_idx = None;
         winkey::stop();
         taskbar::restore_for_exit();
@@ -4086,6 +4306,7 @@ impl DockApp {
             self.calendar_hwnd,
             self.ai_hwnd,
             self.usage_hwnd,
+            self.opt_hwnd,
             self.osd_hwnd,
             self.rem_hwnd,
             self.media_hwnd,
@@ -4104,6 +4325,7 @@ impl DockApp {
         self.calendar_hwnd = null_mut();
         self.ai_hwnd = null_mut();
         self.usage_hwnd = null_mut();
+        self.opt_hwnd = null_mut();
         self.osd_hwnd = null_mut();
         self.rem_hwnd = null_mut();
         self.media_hwnd = null_mut();
@@ -4125,6 +4347,7 @@ impl DockApp {
         self.calendar_dib.destroy();
         self.ai_dib.destroy();
         self.usage_dib.destroy();
+        self.opt_dib.destroy();
         self.osd_dib.destroy();
         self.rem_dib.destroy();
         self.media_dib.destroy();
@@ -5680,6 +5903,226 @@ unsafe extern "system" fn usage_wnd_proc(
                     app.redraw_usage(None);
                 }
             });
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn opt_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if ((wparam as u32) & 0xFFFF) == WA_INACTIVE {
+                with_app(|app| {
+                    if !app.should_ignore_spurious_deactivate(hwnd, lparam as HWND) {
+                        app.close_optimizer();
+                    }
+                });
+            }
+            return 0;
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE {
+                with_app(|app| {
+                    if app.opt_page == OptPage::Settings {
+                        app.opt_page = OptPage::Main;
+                        app.opt_hover = OptHit::None;
+                        app.redraw_optimizer(None);
+                    } else {
+                        app.close_optimizer();
+                    }
+                });
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|app| {
+                if !app.tracking_opt_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    app.tracking_opt_mouse = true;
+                }
+                let h = optimizer_popup_hit_test(x, y, app.opt_page, &app.opt_top_apps);
+                if h != app.opt_hover {
+                    app.opt_hover = h;
+                    app.redraw_optimizer(None);
+                }
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_opt_mouse = false;
+                if app.opt_hover != OptHit::None {
+                    app.opt_hover = OptHit::None;
+                    if app.opt_open {
+                        app.redraw_optimizer(None);
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_SETCURSOR => {
+            let interactive =
+                with_app_ref(|app| app.opt_hover != OptHit::None).unwrap_or(false);
+            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            SetCursor(cur);
+            return 1;
+        }
+        WM_LBUTTONUP => {
+            let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
+            let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
+            let mut launch_tm = false;
+            with_app(|app| {
+                let hit = optimizer_popup_hit_test(x, y, app.opt_page, &app.opt_top_apps);
+                match hit {
+                    OptHit::CloseBtn => app.close_optimizer(),
+                    OptHit::TaskMgrBtn => {
+                        app.close_optimizer();
+                        launch_tm = true;
+                    }
+                    OptHit::SettingsBtn => {
+                        app.opt_page = OptPage::Settings;
+                        app.opt_hover = OptHit::None;
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::BackBtn | OptHit::SettingsDone => {
+                        app.opt_page = OptPage::Main;
+                        app.opt_hover = OptHit::None;
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::PowerMode(m) => {
+                        if optimizer::set_power_mode(m) {
+                            let (act, eff) = optimizer::read_power_mode();
+                            app.opt_power_actual = act;
+                            app.opt_power_effective = eff;
+                            app.opt_status_msg = format!("Power Mode -> {}", m.label());
+                            app.opt_status_is_result = true;
+                        } else {
+                            app.opt_status_msg = "Power Mode locked by Windows policy".to_string();
+                            app.opt_status_is_result = false;
+                        }
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::SortRam => {
+                        app.opt_sort_by = OptSortBy::Ram;
+                        app.refresh_optimizer_data();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::SortCpu => {
+                        app.opt_sort_by = OptSortBy::Cpu;
+                        app.refresh_optimizer_data();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::AppEco(i) => {
+                        if let Some(target) = app.opt_top_apps.get(i).cloned() {
+                            let now_eco = app.optimizer.toggle_app_eco(
+                                &target.exe_lower,
+                                &target.pids,
+                                app.opt_timer_throttle,
+                            );
+                            app.opt_status_msg = if now_eco {
+                                format!("{} -> Eco Mode (E-cores)", target.name)
+                            } else {
+                                format!("{} restored to normal speed", target.name)
+                            };
+                            app.opt_status_is_result = true;
+                            app.refresh_optimizer_data();
+                            app.redraw_optimizer(None);
+                        }
+                    }
+                    OptHit::AppTrim(i) => {
+                        if let Some(target) = app.opt_top_apps.get(i).cloned() {
+                            let mb = app.optimizer.trim_app(&target.pids);
+                            app.opt_status_msg = if mb >= 1.0 {
+                                format!("Trimmed {:.0} MB idle RAM from {}", mb, target.name)
+                            } else {
+                                format!("Trimmed cold working set of {}", target.name)
+                            };
+                            app.opt_status_is_result = true;
+                            app.refresh_optimizer_data();
+                            app.redraw_optimizer(None);
+                        }
+                    }
+                    OptHit::AppClose(i) => {
+                        if let Some(target) = app.opt_top_apps.get(i).cloned() {
+                            let closed = OptimizerEngine::graceful_close_app(&target.pids);
+                            app.opt_status_msg = if closed > 0 {
+                                format!("Sent graceful close to {}", target.name)
+                            } else {
+                                format!("{} has no closable window (background app)", target.name)
+                            };
+                            app.opt_status_is_result = closed > 0;
+                            app.refresh_optimizer_data();
+                            app.redraw_optimizer(None);
+                        }
+                    }
+                    OptHit::ConfirmOptimize => {
+                        app.opt_status_msg = "Optimizing idle background apps...".to_string();
+                        app.opt_status_is_result = false;
+                        app.redraw_optimizer(None);
+                        let opts = app.current_opt_options();
+                        let rep = app.optimizer.optimize_all(app.last_external_fg_hwnd, &opts);
+                        app.opt_status_msg = rep.summary_line();
+                        app.opt_status_is_result = true;
+                        app.refresh_optimizer_data();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::RestoreEco => {
+                        let restored = app.optimizer.restore_all();
+                        app.opt_status_msg = if restored > 0 {
+                            format!("Restored {} process(es) to exact original state", restored)
+                        } else {
+                            "No background apps currently in Eco Mode".to_string()
+                        };
+                        app.opt_status_is_result = restored > 0;
+                        app.refresh_optimizer_data();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleEco => {
+                        app.opt_eco_mode = !app.opt_eco_mode;
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleTimer => {
+                        app.opt_timer_throttle = !app.opt_timer_throttle;
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleTrim => {
+                        app.opt_trim_ram = !app.opt_trim_ram;
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleAutoRestore => {
+                        app.opt_auto_restore = !app.opt_auto_restore;
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleCleanTemp => {
+                        app.opt_clean_temp = !app.opt_clean_temp;
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::None => {}
+                }
+            });
+            if launch_tm {
+                apps::launch_task_manager(true);
+            }
             return 0;
         }
         _ => {}
@@ -7480,7 +7923,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 LaunchTaskMgr(bool),
                 LaunchShell(&'static str, bool),
                 Calendar,
-                ShowDesktop,
             }
             let action = with_app(|app| {
                 let hit = app.metrics.hit_test(x, y, app.show_pin_tab);
@@ -7496,6 +7938,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 if hit != DockHit::SysStats {
                     app.cancel_stats_click();
                 }
+                if hit != DockHit::ShowDesktop {
+                    app.cancel_desktop_click();
+                }
                 match hit {
                     DockHit::StartBtn => {
                         app.close_tray();
@@ -7504,6 +7949,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         if winkey::is_winkey_enabled() {
                             app.toggle_launcher();
@@ -7520,6 +7966,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.cancel_winlist_hover();
                         app.cancel_single_preview_hover();
                         if app.preview_from_dock {
@@ -7560,6 +8007,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         if app.term_click_pending {
                             // Double-click on `>_` -> launch PowerShell as Administrator!
@@ -7633,6 +8081,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         if app.stats_click_pending {
                             // Double-click CPU/RAM -> open Task Manager directly on the Performance tab!
@@ -7653,6 +8102,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_control();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         if app.custom_calendar {
                             app.toggle_calendar();
@@ -7669,6 +8119,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         app.auto_hide_dock = !app.auto_hide_dock;
                         app.save_settings();
@@ -7691,7 +8142,17 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_ai();
                         app.close_usage();
                         app.close_winlist();
-                        PostClick::ShowDesktop
+                        if app.desktop_click_pending {
+                            // Double-click Show Desktop -> open centered System Health & Optimizer popup!
+                            app.desktop_click_pending = false;
+                            KillTimer(hwnd, TIMER_DESKTOP_CLICK);
+                            app.toggle_optimizer();
+                        } else {
+                            // Single-click Show Desktop after 260ms double-click window
+                            app.desktop_click_pending = true;
+                            SetTimer(hwnd, TIMER_DESKTOP_CLICK, 260, None);
+                        }
+                        PostClick::None
                     }
                     DockHit::PillBg | DockHit::None => {
                         app.close_launcher();
@@ -7701,6 +8162,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.close_calendar();
                         app.close_ai();
                         app.close_usage();
+                        app.close_optimizer();
                         app.close_winlist();
                         PostClick::None
                     }
@@ -7714,7 +8176,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 PostClick::LaunchTaskMgr(perf) => apps::launch_task_manager(perf),
                 PostClick::LaunchShell(exe, admin) => apps::launch_shell(exe, admin),
                 PostClick::Calendar => winkey::trigger_calendar(),
-                PostClick::ShowDesktop => winkey::trigger_show_desktop(),
                 PostClick::None => {}
             }
             return 0;
@@ -7755,6 +8216,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.cancel_bat_click();
                 app.cancel_term_click();
                 app.cancel_stats_click();
+                app.cancel_desktop_click();
                 app.close_launcher();
                 app.close_tray();
                 app.close_power();
@@ -7762,6 +8224,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 app.close_calendar();
                 app.close_ai();
                 app.close_usage();
+                app.close_optimizer();
                 app.close_winlist();
                 app.cancel_winlist_hover();
                 app.metrics.hit_test(x, y, app.show_pin_tab) == DockHit::TermBtn
@@ -7938,6 +8401,20 @@ unsafe extern "system" fn dock_wnd_proc(
                 .unwrap_or(false);
                 if fire {
                     apps::launch_task_manager(false);
+                }
+            } else if wparam == TIMER_DESKTOP_CLICK {
+                KillTimer(hwnd, TIMER_DESKTOP_CLICK);
+                let fire = with_app(|app| {
+                    if app.desktop_click_pending {
+                        app.desktop_click_pending = false;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if fire {
+                    winkey::trigger_show_desktop();
                 }
             } else if wparam == TIMER_WINLIST_HOVER {
                 KillTimer(hwnd, TIMER_WINLIST_HOVER);
@@ -8420,6 +8897,23 @@ fn main() {
         };
         RegisterClassExW(&wc_usage);
 
+        let opt_cls = wide("LucentOptimizerClass");
+        let wc_opt = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(opt_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: opt_cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc_opt);
+
         let osd_cls = wide("LucentOsdClass");
         let wc_osd = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -8643,6 +9137,21 @@ fn main() {
             null(),
         );
 
+        let opt_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            opt_cls.as_ptr(),
+            wide("Lucent System Health & Optimizer").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            OPT_W,
+            OPT_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+
         let osd_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             osd_cls.as_ptr(),
@@ -8820,6 +9329,7 @@ fn main() {
                 calendar_hwnd,
                 ai_hwnd,
                 usage_hwnd,
+                opt_hwnd,
                 osd_hwnd,
                 rem_hwnd,
                 media_hwnd,
@@ -8860,6 +9370,11 @@ fn main() {
                 reminder_snooze_mins: dock_settings.reminder_snooze_mins,
                 floating_media_pill: dock_settings.floating_media_pill,
                 show_corner_clock: dock_settings.show_corner_clock,
+                opt_eco_mode: dock_settings.opt_eco_mode,
+                opt_timer_throttle: dock_settings.opt_timer_throttle,
+                opt_trim_ram: dock_settings.opt_trim_ram,
+                opt_auto_restore: dock_settings.opt_auto_restore,
+                opt_clean_temp: dock_settings.opt_clean_temp,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -8870,6 +9385,8 @@ fn main() {
                 bat_click_pending: false,
                 term_click_pending: false,
                 stats_click_pending: false,
+                desktop_click_pending: false,
+                last_external_fg_hwnd: null_mut(),
                 drag: None,
                 context_app_idx: None,
                 launcher_open: false,
@@ -8974,6 +9491,19 @@ fn main() {
                 usage_hover: UsageHit::None,
                 tracking_usage_mouse: false,
                 screentime: ScreenTimeTracker::load(),
+                opt_open: false,
+                last_opt_close: Instant::now() - std::time::Duration::from_secs(5),
+                opt_page: OptPage::Main,
+                opt_hover: OptHit::None,
+                tracking_opt_mouse: false,
+                opt_sort_by: OptSortBy::Ram,
+                opt_mem: MemHealth::default(),
+                opt_power_actual: PowerMode::Balanced,
+                opt_power_effective: PowerMode::Balanced,
+                opt_top_apps: Vec::new(),
+                opt_status_msg: String::new(),
+                opt_status_is_result: false,
+                optimizer: OptimizerEngine::new(),
                 winlist_open: false,
                 winlist_by_hover: false,
                 last_winlist_close: Instant::now() - std::time::Duration::from_secs(5),
@@ -9008,6 +9538,7 @@ fn main() {
                 calendar_dib: DibSurface::empty(),
                 ai_dib: DibSurface::empty(),
                 usage_dib: DibSurface::empty(),
+                opt_dib: DibSurface::empty(),
                 osd_dib: DibSurface::empty(),
                 rem_dib: DibSurface::empty(),
                 media_dib: DibSurface::empty(),

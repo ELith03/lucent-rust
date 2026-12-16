@@ -26,6 +26,7 @@ use crate::calendar::{
     weekday_full_name, CalendarNotes, FocusTimer, ReminderItem, Ymd,
 };
 use crate::media::{format_media_time, MediaSnapshot};
+use crate::optimizer::{MemHealth, OptSortBy, OptimizeOptions, PowerMode, TopAppEntry};
 use crate::osd::OsdKind;
 use crate::screentime::{format_duration_short, AppUsageRow};
 use crate::speedtest::{SpeedPhase, SpeedTestSnapshot};
@@ -2118,7 +2119,7 @@ pub unsafe fn render_dock(
         },
     );
     if hover == DockHit::ShowDesktop {
-        tooltip = Some((dr[0] + dr[2] * 0.5, "Show Desktop"));
+        tooltip = Some((dr[0] + dr[2] * 0.5, "Show Desktop · 2x Click: Optimizer"));
     }
 
     // 6c. Top-edge popping Auto-Hide / Never-Hide Toggle Tab right above the `|` divider:
@@ -9694,5 +9695,812 @@ pub unsafe fn render_corner_clock(
             2.1,
             [184, 142, 255, 245],
         );
+    }
+}
+
+// ============================================================================
+// Centered Liquid-Glass System Health & Smart Optimizer Popup
+// ============================================================================
+
+pub const OPT_W: i32 = 408;
+pub const OPT_H: i32 = 516;
+const OPT_PAD: i32 = 12;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OptPage {
+    Main,
+    Settings,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OptHit {
+    None,
+    TaskMgrBtn,
+    SettingsBtn,
+    CloseBtn,
+    BackBtn,
+    PowerMode(PowerMode),
+    SortRam,
+    SortCpu,
+    AppEco(usize),
+    AppTrim(usize),
+    AppClose(usize),
+    ConfirmOptimize,
+    RestoreEco,
+    ToggleEco,
+    ToggleTimer,
+    ToggleTrim,
+    ToggleAutoRestore,
+    ToggleCleanTemp,
+    SettingsDone,
+}
+
+fn opt_in_r(x: i32, y: i32, r: [f32; 4]) -> bool {
+    let fx = x as f32;
+    let fy = y as f32;
+    fx >= r[0] && fx <= r[0] + r[2] && fy >= r[1] && fy <= r[1] + r[3]
+}
+
+fn opt_taskmgr_rect() -> [f32; 4] {
+    [250.0, 24.0, 66.0, 24.0]
+}
+fn opt_settings_rect() -> [f32; 4] {
+    [322.0, 24.0, 28.0, 24.0]
+}
+fn opt_close_rect() -> [f32; 4] {
+    [356.0, 24.0, 26.0, 24.0]
+}
+fn opt_back_rect() -> [f32; 4] {
+    [24.0, 24.0, 28.0, 24.0]
+}
+fn opt_power_mode_rect(idx: usize) -> [f32; 4] {
+    [34.0 + (idx as f32) * 116.0, 132.0, 108.0, 28.0]
+}
+fn opt_sort_ram_rect() -> [f32; 4] {
+    [310.0, 187.0, 32.0, 18.0]
+}
+fn opt_sort_cpu_rect() -> [f32; 4] {
+    [346.0, 187.0, 32.0, 18.0]
+}
+fn opt_app_eco_rect(i: usize) -> [f32; 4] {
+    [276.0, 214.0 + (i as f32) * 29.0, 34.0, 21.0]
+}
+fn opt_app_trim_rect(i: usize) -> [f32; 4] {
+    [314.0, 214.0 + (i as f32) * 29.0, 36.0, 21.0]
+}
+fn opt_app_close_rect(i: usize) -> [f32; 4] {
+    [354.0, 214.0 + (i as f32) * 29.0, 22.0, 21.0]
+}
+fn opt_confirm_rect() -> [f32; 4] {
+    [24.0, 444.0, 226.0, 32.0]
+}
+fn opt_restore_rect() -> [f32; 4] {
+    [258.0, 444.0, 126.0, 32.0]
+}
+fn opt_setting_row_rect(i: usize) -> [f32; 4] {
+    [24.0, 68.0 + (i as f32) * 64.0, 360.0, 56.0]
+}
+fn opt_settings_done_rect() -> [f32; 4] {
+    [24.0, 456.0, 360.0, 32.0]
+}
+
+pub fn optimizer_popup_hit_test(
+    x: i32,
+    y: i32,
+    page: OptPage,
+    top_apps: &[TopAppEntry],
+) -> OptHit {
+    if opt_in_r(x, y, opt_close_rect()) {
+        return OptHit::CloseBtn;
+    }
+    match page {
+        OptPage::Main => {
+            if opt_in_r(x, y, opt_taskmgr_rect()) {
+                return OptHit::TaskMgrBtn;
+            }
+            if opt_in_r(x, y, opt_settings_rect()) {
+                return OptHit::SettingsBtn;
+            }
+            for (i, m) in [PowerMode::Efficiency, PowerMode::Balanced, PowerMode::Performance]
+                .iter()
+                .enumerate()
+            {
+                if opt_in_r(x, y, opt_power_mode_rect(i)) {
+                    return OptHit::PowerMode(*m);
+                }
+            }
+            if opt_in_r(x, y, opt_sort_ram_rect()) {
+                return OptHit::SortRam;
+            }
+            if opt_in_r(x, y, opt_sort_cpu_rect()) {
+                return OptHit::SortCpu;
+            }
+            for (i, app) in top_apps.iter().take(5).enumerate() {
+                let controllable = !app.is_system && !app.is_foreground && !app.is_audio;
+                if controllable {
+                    if opt_in_r(x, y, opt_app_eco_rect(i)) {
+                        return OptHit::AppEco(i);
+                    }
+                    if opt_in_r(x, y, opt_app_trim_rect(i)) {
+                        return OptHit::AppTrim(i);
+                    }
+                    if opt_in_r(x, y, opt_app_close_rect(i)) {
+                        return OptHit::AppClose(i);
+                    }
+                }
+            }
+            if opt_in_r(x, y, opt_confirm_rect()) {
+                return OptHit::ConfirmOptimize;
+            }
+            if opt_in_r(x, y, opt_restore_rect()) {
+                return OptHit::RestoreEco;
+            }
+            OptHit::None
+        }
+        OptPage::Settings => {
+            if opt_in_r(x, y, opt_back_rect()) {
+                return OptHit::BackBtn;
+            }
+            let hits = [
+                OptHit::ToggleEco,
+                OptHit::ToggleTimer,
+                OptHit::ToggleTrim,
+                OptHit::ToggleAutoRestore,
+                OptHit::ToggleCleanTemp,
+            ];
+            for (i, h) in hits.iter().enumerate() {
+                if opt_in_r(x, y, opt_setting_row_rect(i)) {
+                    return *h;
+                }
+            }
+            if opt_in_r(x, y, opt_settings_done_rect()) {
+                return OptHit::SettingsDone;
+            }
+            OptHit::None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn render_optimizer_popup(
+    dst: &mut [u8],
+    page: OptPage,
+    cpu_pct: u32,
+    mem: &MemHealth,
+    power_actual: PowerMode,
+    power_effective: PowerMode,
+    energy_saver: bool,
+    sort_by: OptSortBy,
+    top_apps: &[TopAppEntry],
+    throttled_apps: usize,
+    opts: &OptimizeOptions,
+    auto_restore: bool,
+    status_msg: &str,
+    status_is_result: bool,
+    hover: OptHit,
+    text: &TextPainter,
+) {
+    let cw = OPT_W;
+    let ch = OPT_H;
+    let px = OPT_PAD as f32;
+    let py = OPT_PAD as f32;
+    let pw = (cw - OPT_PAD * 2) as f32;
+    let ph = (ch - OPT_PAD * 2) as f32;
+
+    blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.94);
+
+    // Close `x` button (always top-right)
+    let cr = opt_close_rect();
+    let c_hov = hover == OptHit::CloseBtn;
+    fill_rrect(
+        dst,
+        cw,
+        ch,
+        cr[0],
+        cr[1],
+        cr[2],
+        cr[3],
+        8.0,
+        if c_hov { [255, 69, 58, 120] } else { [255, 255, 255, 16] },
+    );
+    let ccx = cr[0] + cr[2] * 0.5;
+    let ccy = cr[1] + cr[3] * 0.5;
+    let xcol = if c_hov { [255, 232, 230, 255] } else { [204, 212, 228, 215] };
+    draw_segment(dst, cw, ch, ccx - 3.6, ccy - 3.6, ccx + 3.6, ccy + 3.6, 0.9, xcol);
+    draw_segment(dst, cw, ch, ccx + 3.6, ccy - 3.6, ccx - 3.6, ccy + 3.6, 0.9, xcol);
+
+    match page {
+        OptPage::Main => {
+            // Header
+            fill_rrect(dst, cw, ch, 24.0, 26.0, 20.0, 20.0, 6.0, [48, 209, 88, 42]);
+            draw_bolt_icon(dst, cw, ch, 34.0, 36.0, [96, 238, 142, 255]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_bold_13,
+                "System Health & Optimizer",
+                50,
+                26,
+                [248, 250, 255, 255],
+            );
+
+            // `Task Mgr` button
+            let tmr = opt_taskmgr_rect();
+            let tm_hov = hover == OptHit::TaskMgrBtn;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                tmr[0],
+                tmr[1],
+                tmr[2],
+                tmr[3],
+                8.0,
+                if tm_hov { [255, 255, 255, 34] } else { [255, 255, 255, 16] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Task Mgr",
+                tmr[0] + tmr[2] * 0.5,
+                tmr[1] as i32 + 5,
+                if tm_hov { [255, 255, 255, 255] } else { [214, 222, 238, 225] },
+            );
+
+            // Settings gear button
+            let sr = opt_settings_rect();
+            let s_hov = hover == OptHit::SettingsBtn;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                sr[0],
+                sr[1],
+                sr[2],
+                sr[3],
+                8.0,
+                if s_hov { [255, 255, 255, 34] } else { [255, 255, 255, 16] },
+            );
+            draw_gear_icon(
+                dst,
+                cw,
+                ch,
+                sr[0] + sr[2] * 0.5,
+                sr[1] + sr[3] * 0.5,
+                if s_hov { [250, 252, 255, 255] } else { [204, 214, 232, 220] },
+            );
+
+            // 1. Live Resource & Power Mode Card (`y = 58..172`)
+            fill_rrect(dst, cw, ch, 24.0, 58.0, 360.0, 114.0, 14.0, [255, 255, 255, 14]);
+            fill_rrect(dst, cw, ch, 34.0, 58.0, 340.0, 1.0, 0.5, [255, 255, 255, 32]);
+
+            // CPU / RAM / Commit bars (`y = 66..98`)
+            let cpu_lbl = format!("CPU {cpu_pct}%");
+            let ram_lbl = format!("RAM {:.1}/{:.0}G ({}%)", mem.phys_used_gb, mem.phys_total_gb, mem.phys_pct);
+            let com_lbl = format!("Commit {:.1}/{:.0}G", mem.commit_used_gb, mem.commit_limit_gb);
+            let stats = [
+                (34.0f32, 86.0f32, cpu_lbl, cpu_pct as f32 / 100.0, status_color(cpu_pct)),
+                (130.0, 122.0, ram_lbl, mem.phys_pct as f32 / 100.0, status_color(mem.phys_pct)),
+                (262.0, 112.0, com_lbl, mem.commit_pct as f32 / 100.0, status_color(mem.commit_pct)),
+            ];
+            for (sx, sw, lbl, frac, col) in stats {
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &lbl,
+                    sx as i32,
+                    68,
+                    sw as i32,
+                    [236, 242, 252, 240],
+                );
+                fill_rrect(dst, cw, ch, sx, 87.0, sw, 5.0, 2.5, [255, 255, 255, 20]);
+                let fw = (sw * frac.clamp(0.03, 1.0)).max(5.0);
+                fill_rrect(dst, cw, ch, sx, 87.0, fw, 5.0, 2.5, col);
+            }
+
+            // Divider
+            fill_rrect(dst, cw, ch, 34.0, 102.0, 340.0, 1.0, 0.5, [255, 255, 255, 18]);
+
+            // Power Mode Header + 3-way segmented pill (`y = 110..162`)
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Windows Power Mode",
+                34,
+                111,
+                [188, 198, 218, 210],
+            );
+            if energy_saver && power_effective == PowerMode::Efficiency && power_actual != PowerMode::Efficiency {
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    "Energy Saver active",
+                    268,
+                    111,
+                    [255, 204, 86, 225],
+                );
+            } else {
+                let p_hint = format!("Active: {}", power_effective.label());
+                let (pw_h, _) = text.measure(text.font_small_10, &p_hint);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &p_hint,
+                    (374 - pw_h).max(200),
+                    111,
+                    [154, 210, 255, 215],
+                );
+            }
+
+            let power_modes: [(PowerMode, [u8; 4]); 3] = [
+                (PowerMode::Efficiency, [46, 168, 118, 185]),
+                (PowerMode::Balanced, [10, 132, 255, 195]),
+                (PowerMode::Performance, [232, 136, 36, 195]),
+            ];
+            for (i, (mode, col_on)) in power_modes.iter().enumerate() {
+                let pr = opt_power_mode_rect(i);
+                let active = power_actual == *mode;
+                let hov = hover == OptHit::PowerMode(*mode);
+                let bg = if active {
+                    if hov {
+                        [col_on[0].saturating_add(16), col_on[1].saturating_add(16), col_on[2].saturating_add(16), 235]
+                    } else {
+                        *col_on
+                    }
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 14]
+                };
+                fill_rrect(dst, cw, ch, pr[0], pr[1], pr[2], pr[3], 9.0, bg);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    mode.label(),
+                    pr[0] + pr[2] * 0.5,
+                    pr[1] as i32 + 7,
+                    if active || hov {
+                        [255, 255, 255, 255]
+                    } else {
+                        [204, 214, 232, 220]
+                    },
+                );
+            }
+
+            // 2. Top 5 Resource Apps Card (`y = 180..366`)
+            fill_rrect(dst, cw, ch, 24.0, 180.0, 360.0, 186.0, 14.0, [255, 255, 255, 14]);
+            fill_rrect(dst, cw, ch, 34.0, 180.0, 340.0, 1.0, 0.5, [255, 255, 255, 32]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Top 5 Resource Apps",
+                34,
+                188,
+                [242, 246, 255, 245],
+            );
+
+            for (hit_k, r, lbl, active) in [
+                (OptHit::SortRam, opt_sort_ram_rect(), "RAM", sort_by == OptSortBy::Ram),
+                (OptHit::SortCpu, opt_sort_cpu_rect(), "CPU", sort_by == OptSortBy::Cpu),
+            ] {
+                let hov = hover == hit_k;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    6.0,
+                    if active {
+                        [10, 132, 255, 165]
+                    } else if hov {
+                        [255, 255, 255, 32]
+                    } else {
+                        [255, 255, 255, 14]
+                    },
+                );
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    r[0] + r[2] * 0.5,
+                    r[1] as i32 + 2,
+                    if active || hov { [255, 255, 255, 255] } else { [186, 198, 220, 200] },
+                );
+            }
+
+            for (i, app) in top_apps.iter().take(5).enumerate() {
+                let ry = 212.0 + (i as f32) * 29.0;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    32.0,
+                    ry,
+                    344.0,
+                    25.0,
+                    7.0,
+                    if app.is_eco {
+                        [48, 209, 88, 24]
+                    } else {
+                        [255, 255, 255, 10]
+                    },
+                );
+                let title = if app.proc_count > 1 {
+                    format!("{} ({})", app.name, app.proc_count)
+                } else {
+                    app.name.clone()
+                };
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &title,
+                    40,
+                    ry as i32 + 5,
+                    142,
+                    [238, 244, 255, 242],
+                );
+                let usage_lbl = if app.private_mb >= 1024.0 {
+                    format!("{:.1}G · {:.0}%", app.private_mb / 1024.0, app.cpu_pct)
+                } else {
+                    format!("{:.0}M · {:.0}%", app.private_mb, app.cpu_pct)
+                };
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &usage_lbl,
+                    186,
+                    ry as i32 + 6,
+                    86,
+                    [172, 192, 224, 225],
+                );
+
+                if app.is_system || app.is_foreground || app.is_audio {
+                    let (badge, bbg, bfg) = if app.is_foreground {
+                        ("Active", [10, 132, 255, 68], [156, 218, 255, 255])
+                    } else if app.is_audio {
+                        ("Audio", [164, 104, 255, 72], [218, 186, 255, 255])
+                    } else {
+                        ("System", [255, 255, 255, 18], [174, 184, 204, 210])
+                    };
+                    fill_rrect(dst, cw, ch, 314.0, ry + 3.0, 56.0, 19.0, 6.0, bbg);
+                    text.draw_centered(dst, cw, ch, text.font_small_10, badge, 342.0, ry as i32 + 5, bfg);
+                } else {
+                    // Eco button
+                    let re = opt_app_eco_rect(i);
+                    let e_hov = hover == OptHit::AppEco(i);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        re[0],
+                        re[1],
+                        re[2],
+                        re[3],
+                        6.0,
+                        if app.is_eco {
+                            if e_hov { [58, 222, 108, 220] } else { [42, 188, 86, 175] }
+                        } else if e_hov {
+                            [48, 209, 88, 92]
+                        } else {
+                            [255, 255, 255, 16]
+                        },
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        "Eco",
+                        re[0] + re[2] * 0.5,
+                        re[1] as i32 + 4,
+                        if app.is_eco || e_hov { [255, 255, 255, 255] } else { [198, 212, 232, 225] },
+                    );
+
+                    // Trim button
+                    let rt = opt_app_trim_rect(i);
+                    let t_hov = hover == OptHit::AppTrim(i);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        rt[0],
+                        rt[1],
+                        rt[2],
+                        rt[3],
+                        6.0,
+                        if t_hov { [10, 132, 255, 130] } else { [255, 255, 255, 16] },
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        "Trim",
+                        rt[0] + rt[2] * 0.5,
+                        rt[1] as i32 + 4,
+                        if t_hov { [255, 255, 255, 255] } else { [198, 212, 232, 225] },
+                    );
+
+                    // Graceful Close `x`
+                    let rx = opt_app_close_rect(i);
+                    let x_hov = hover == OptHit::AppClose(i);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        rx[0],
+                        rx[1],
+                        rx[2],
+                        rx[3],
+                        6.0,
+                        if x_hov { [255, 69, 58, 120] } else { [255, 255, 255, 14] },
+                    );
+                    let rcx = rx[0] + rx[2] * 0.5;
+                    let rcy = rx[1] + rx[3] * 0.5;
+                    let xc = if x_hov { [255, 230, 228, 255] } else { [186, 198, 218, 185] };
+                    draw_segment(dst, cw, ch, rcx - 2.8, rcy - 2.8, rcx + 2.8, rcy + 2.8, 0.8, xc);
+                    draw_segment(dst, cw, ch, rcx + 2.8, rcy - 2.8, rcx - 2.8, rcy + 2.8, 0.8, xc);
+                }
+            }
+
+            // 3. Small-Letter Disclaimer Box (`y = 374..434`)
+            fill_rrect(dst, cw, ch, 24.0, 374.0, 360.0, 62.0, 12.0, [255, 255, 255, 10]);
+            fill_rrect(dst, cw, ch, 32.0, 374.0, 344.0, 1.0, 0.5, [255, 255, 255, 24]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Before you run — what Confirm & Optimize does (safe & reversible):",
+                34,
+                381,
+                [214, 224, 242, 228],
+            );
+            let line2 = if opts.clean_temp {
+                "• Eco Mode (E-cores) + idle RAM trim + cleans >24h %TEMP%."
+            } else {
+                "• Moves idle background apps to Eco Mode (E-cores) & trims cold RAM."
+            };
+            text.draw_clipped(dst, cw, ch, text.font_small_10, line2, 34, 397, 342, [172, 184, 206, 200]);
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "• Active app, audio & OS stay safe; never closes apps, auto-restores.",
+                34,
+                413,
+                342,
+                [172, 184, 206, 200],
+            );
+
+            // 4. Confirmation Action Row (`y = 444..476`) + Status Footer (`y = 484`)
+            let cfr = opt_confirm_rect();
+            let cf_hov = hover == OptHit::ConfirmOptimize;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                cfr[0],
+                cfr[1],
+                cfr[2],
+                cfr[3],
+                10.0,
+                if cf_hov { [32, 152, 255, 245] } else { [10, 132, 255, 215] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Confirm & Optimize",
+                cfr[0] + cfr[2] * 0.5,
+                cfr[1] as i32 + 8,
+                [255, 255, 255, 255],
+            );
+
+            let rsr = opt_restore_rect();
+            let rs_hov = hover == OptHit::RestoreEco;
+            let has_eco = throttled_apps > 0;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rsr[0],
+                rsr[1],
+                rsr[2],
+                rsr[3],
+                10.0,
+                if has_eco {
+                    if rs_hov { [52, 214, 102, 185] } else { [42, 178, 86, 135] }
+                } else if rs_hov {
+                    [255, 255, 255, 26]
+                } else {
+                    [255, 255, 255, 14]
+                },
+            );
+            let rs_lbl = if has_eco {
+                format!("Restore Eco ({throttled_apps})")
+            } else {
+                "Restore Eco".to_string()
+            };
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &rs_lbl,
+                rsr[0] + rsr[2] * 0.5,
+                rsr[1] as i32 + 9,
+                if has_eco { [248, 255, 250, 255] } else { [168, 178, 198, 165] },
+            );
+
+            let footer = if status_msg.is_empty() {
+                "Standard user · Zero UAC · Press Esc or click outside to close"
+            } else {
+                status_msg
+            };
+            text.draw_centered_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                footer,
+                cw as f32 * 0.5,
+                484,
+                364,
+                if status_is_result {
+                    [138, 244, 172, 245]
+                } else {
+                    [156, 168, 192, 175]
+                },
+            );
+        }
+        OptPage::Settings => {
+            // Back button + Title
+            let br = opt_back_rect();
+            let b_hov = hover == OptHit::BackBtn;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                br[0],
+                br[1],
+                br[2],
+                br[3],
+                8.0,
+                if b_hov { [255, 255, 255, 34] } else { [255, 255, 255, 16] },
+            );
+            let bcx = br[0] + br[2] * 0.5;
+            let bcy = br[1] + br[3] * 0.5;
+            draw_segment(dst, cw, ch, bcx + 2.0, bcy - 4.0, bcx - 2.5, bcy, 0.95, [242, 246, 255, 245]);
+            draw_segment(dst, cw, ch, bcx - 2.5, bcy, bcx + 2.0, bcy + 4.0, 0.95, [242, 246, 255, 245]);
+            text.draw(dst, cw, ch, text.font_bold_13, "Optimizer Settings", 60, 26, [248, 250, 255, 255]);
+
+            let rows = [
+                (
+                    OptHit::ToggleEco,
+                    "Background Eco Mode (E-Cores)",
+                    "Schedules idle background apps on efficiency cores",
+                    opts.eco_mode,
+                ),
+                (
+                    OptHit::ToggleTimer,
+                    "Suppress Background Timer Spam",
+                    "Cuts 1ms timer wakeups (respects self-managed audio/GPU)",
+                    opts.timer_throttle,
+                ),
+                (
+                    OptHit::ToggleTrim,
+                    "Selective Idle RAM Trim (60s cooldown)",
+                    "Nudges cold background heaps to compress; never kills apps",
+                    opts.trim_ram,
+                ),
+                (
+                    OptHit::ToggleAutoRestore,
+                    "Auto-Restore on Focus",
+                    "Immediately restores saved speed when switching back",
+                    auto_restore,
+                ),
+                (
+                    OptHit::ToggleCleanTemp,
+                    "Clean Old %TEMP% Files (>24h)",
+                    "Opt-in disk cleanup; skips active or locked temp files",
+                    opts.clean_temp,
+                ),
+            ];
+            for (i, (hit_k, title, desc, on)) in rows.iter().enumerate() {
+                let r = opt_setting_row_rect(i);
+                let hov = hover == *hit_k;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    12.0,
+                    if hov { [255, 255, 255, 24] } else { [255, 255, 255, 14] },
+                );
+                text.draw(dst, cw, ch, text.font_semi_12, title, r[0] as i32 + 12, r[1] as i32 + 9, [244, 248, 255, 248]);
+                text.draw_clipped(dst, cw, ch, text.font_small_10, desc, r[0] as i32 + 12, r[1] as i32 + 30, 286, [172, 184, 206, 205]);
+                // Pill switch on right
+                let sw_x = r[0] + r[2] - 46.0;
+                let sw_y = r[1] + 18.0;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    sw_x,
+                    sw_y,
+                    34.0,
+                    18.0,
+                    9.0,
+                    if *on { [10, 132, 255, 235] } else { [255, 255, 255, 34] },
+                );
+                let kx = if *on { sw_x + 18.0 } else { sw_x + 2.0 };
+                fill_rrect(dst, cw, ch, kx, sw_y + 2.0, 14.0, 14.0, 7.0, [255, 255, 255, 250]);
+            }
+
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "All optimizations run at standard user privilege · Zero UAC",
+                cw as f32 * 0.5,
+                404,
+                [156, 170, 196, 185],
+            );
+
+            let dr = opt_settings_done_rect();
+            let d_hov = hover == OptHit::SettingsDone;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                dr[0],
+                dr[1],
+                dr[2],
+                dr[3],
+                10.0,
+                if d_hov { [32, 152, 255, 245] } else { [10, 132, 255, 205] },
+            );
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Done",
+                dr[0] + dr[2] * 0.5,
+                dr[1] as i32 + 8,
+                [255, 255, 255, 255],
+            );
+        }
     }
 }

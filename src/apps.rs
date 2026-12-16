@@ -2110,6 +2110,11 @@ pub struct DockSettings {
     pub reminder_snooze_mins: u8, // 5, 10, or 15 minutes
     pub floating_media_pill: bool, // Isle-style top-center Dynamic-Island Now Playing pill
     pub show_corner_clock: bool,   // Low-opacity bottom-right clock when dock is auto-hidden
+    pub opt_eco_mode: bool,        // Put eligible idle background apps into Windows EcoQoS (E-cores)
+    pub opt_timer_throttle: bool,  // Suppress background 1ms timer spam (respects self-managed apps)
+    pub opt_trim_ram: bool,        // Selectively trim idle background working sets (60s cooldown)
+    pub opt_auto_restore: bool,    // Automatically restore Eco-throttled apps on foreground focus
+    pub opt_clean_temp: bool,      // Opt-in: remove >24h old unlocked files from %TEMP%
 }
 
 impl Default for DockSettings {
@@ -2131,6 +2136,11 @@ impl Default for DockSettings {
             reminder_snooze_mins: 5,
             floating_media_pill: true,
             show_corner_clock: true,
+            opt_eco_mode: true,
+            opt_timer_throttle: true,
+            opt_trim_ram: true,
+            opt_auto_restore: true,
+            opt_clean_temp: false,
         }
     }
 }
@@ -2193,6 +2203,16 @@ pub fn load_dock_settings() -> DockSettings {
                     s.floating_media_pill = parse_bool_pref(val);
                 } else if let Some(val) = line.strip_prefix("show_corner_clock=") {
                     s.show_corner_clock = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_eco_mode=") {
+                    s.opt_eco_mode = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_timer_throttle=") {
+                    s.opt_timer_throttle = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_trim_ram=") {
+                    s.opt_trim_ram = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_auto_restore=") {
+                    s.opt_auto_restore = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_clean_temp=") {
+                    s.opt_clean_temp = parse_bool_pref(val);
                 }
             }
         }
@@ -2209,7 +2229,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2226,6 +2246,11 @@ pub fn save_dock_settings(s: &DockSettings) {
                 s.reminder_snooze_mins,
                 b(s.floating_media_pill),
                 b(s.show_corner_clock),
+                b(s.opt_eco_mode),
+                b(s.opt_timer_throttle),
+                b(s.opt_trim_ram),
+                b(s.opt_auto_restore),
+                b(s.opt_clean_temp),
             ),
         );
     }

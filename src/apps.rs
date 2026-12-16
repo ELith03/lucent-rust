@@ -10,8 +10,7 @@ use std::sync::OnceLock;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
-    HWND, LPARAM, MAX_PATH,
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, MAX_PATH,
     RPC_E_CHANGED_MODE,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -20,8 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
-    ClosePackageInfo, GetApplicationUserModelId, GetPackageApplicationIds, OpenPackageInfoByFullName,
-    APPLICATION_USER_MODEL_ID_MAX_LENGTH,
+    GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -44,7 +42,7 @@ use windows_sys::Win32::UI::Shell::{
     SIGDN_NORMALDISPLAY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, EnumWindows, FindWindowW, GetClassLongPtrW, GetClassNameW,
+    DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, FindWindowW, GetClassLongPtrW, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
     ShowWindowAsync, SwitchToThisWindow, DI_NORMAL, GCLP_HICON, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
@@ -53,6 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
+mod package_identity;
 mod taskbar_pins;
 mod tray_icons;
 
@@ -332,7 +331,7 @@ unsafe fn get_window_aumid(hwnd: HWND) -> Option<String> {
     let aumid = if hr >= 0 && pv.vt == 31 && !pv.p.is_null() {
         let ptr = pv.p as *const u16;
         let mut len = 0usize;
-        while *ptr.add(len) != 0 && len < 512 {
+        while len < 512 && *ptr.add(len) != 0 {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
@@ -479,53 +478,68 @@ unsafe fn get_process_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn usage_shell_path(exe: &str, hwnd: HWND) -> Option<String> {
+pub fn app_shell_path(exe: &str, hwnd: HWND) -> Option<String> {
     let lower = exe.to_ascii_lowercase();
-    let aumid = unsafe {
-        if lower.ends_with("\\applicationframehost.exe") {
-            get_window_aumid(hwnd)
-        } else if let Some(index) = lower.find("\\windowsapps\\") {
-            let package_path = &exe[index + "\\windowsapps\\".len()..];
-            get_process_aumid(hwnd)
-                .or_else(|| single_package_app_id(package_path.split('\\').next()?))
-        } else {
-            None
-        }
-    }?;
-    Some(format!("shell:AppsFolder\\{aumid}"))
-}
-
-// Historical rows only have the executable path. Recover the identity when the
-// installed package contains a single app, so unrelated apps are never merged.
-unsafe fn single_package_app_id(full_name: &str) -> Option<String> {
-    let name = wide(full_name);
-    let mut package = null_mut();
-    if OpenPackageInfoByFullName(name.as_ptr(), 0, &mut package) != 0 {
+    let hosted = lower.ends_with("\\applicationframehost.exe");
+    let package_exe = lower.find("\\windowsapps\\").map(|index| &exe[index + "\\windowsapps\\".len()..]);
+    if !hosted && package_exe.is_none() {
         return None;
     }
-    let mut size = 0;
-    let mut count = 0;
-    let status = GetPackageApplicationIds(package, &mut size, null_mut(), &mut count);
-    let result = if status == ERROR_INSUFFICIENT_BUFFER && (8..=1_048_576).contains(&size) {
-        // The buffer starts with a pointer to each app ID, followed by the strings.
-        let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
-        if GetPackageApplicationIds(package, &mut size, buffer.as_mut_ptr().cast(), &mut count) == 0
-            && count == 1
-        {
-            let id = buffer[0] as *const u16;
-            let mut len = 0;
-            while len < APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize && *id.add(len) != 0 {
-                len += 1;
-            }
-            Some(String::from_utf16_lossy(std::slice::from_raw_parts(id, len)))
+    let resolve = || {
+        let aumid = if hosted {
+            unsafe { hosted_app_id(hwnd) }
         } else {
-            None
-        }
-    } else {
-        None
+            unsafe { get_process_aumid(hwnd) }
+                .or_else(|| package_identity::manifest_app_id(package_exe?))
+        }?;
+        Some(format!("shell:AppsFolder\\{aumid}"))
     };
-    ClosePackageInfo(package);
-    result
+    if hwnd.is_null() {
+        return resolve();
+    }
+    PACKAGED_WINDOWS.with(|cache| {
+        let cached = cache.borrow().get(&hwnd).filter(|(path, uri)| {
+            path == exe && (!hosted || uri.is_some())
+        }).map(|(_, uri)| uri.clone());
+        if let Some(uri) = cached {
+            return uri;
+        }
+        let uri = resolve();
+        cache.borrow_mut().insert(hwnd, (exe.to_string(), uri.clone()));
+        uri
+    })
+}
+
+unsafe fn hosted_app_id(hwnd: HWND) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
+    }
+    if let Some(aumid) = get_window_aumid(hwnd) {
+        return Some(aumid);
+    }
+    struct HostedApp {
+        host_pid: u32,
+        id: Option<String>,
+    }
+    unsafe extern "system" fn find_app(child: HWND, data: LPARAM) -> BOOL {
+        let app = &mut *(data as *mut HostedApp);
+        let mut pid = 0;
+        GetWindowThreadProcessId(child, &mut pid);
+        if pid != 0 && pid != app.host_pid {
+            if let Some(id) = get_process_aumid(child) {
+                if app.id.as_ref().is_some_and(|previous| !previous.eq_ignore_ascii_case(&id)) {
+                    app.id = None;
+                    return 0;
+                }
+                app.id = Some(id);
+            }
+        }
+        1
+    }
+    let mut app = HostedApp { host_pid: 0, id: None };
+    GetWindowThreadProcessId(hwnd, &mut app.host_pid);
+    EnumChildWindows(hwnd, Some(find_app), &mut app as *mut HostedApp as LPARAM);
+    app.id
 }
 
 pub fn shell_display_name(path: &str) -> Option<String> {
@@ -562,7 +576,7 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
 
         // Prefer the registered app logo over the EXE's generic file icon.
         // This runs on icon cache misses, including the first draw before COM is initialized.
-        if is_shell_uri || ((is_uwp_host || is_packaged_exe) && !hwnd.is_null()) {
+        if is_shell_uri || is_packaged_exe || (is_uwp_host && !hwnd.is_null()) {
             let com_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
             if com_hr >= 0 || com_hr == RPC_E_CHANGED_MODE {
                 let icon = if is_shell_uri {
@@ -571,9 +585,15 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
                     None
                 }
                 .or_else(|| {
-                    let aumid = get_window_aumid(hwnd)
-                        .or_else(|| is_packaged_exe.then(|| get_process_aumid(hwnd)).flatten())?;
-                    extract_uwp_icon_from_uri(&format!("shell:AppsFolder\\{aumid}"))
+                    let live_exe;
+                    let path = if is_shell_uri {
+                        live_exe = get_exe_path(hwnd)?;
+                        live_exe.as_str()
+                    } else {
+                        exe_only
+                    };
+                    let uri = app_shell_path(path, hwnd)?;
+                    extract_uwp_icon_from_uri(&uri)
                 });
                 if com_hr >= 0 {
                     CoUninitialize();
@@ -790,7 +810,11 @@ pub fn load_pinned() -> Vec<(String, String)> {
                     }
                 }
             }
+            let pins_changed = canonicalize_package_pins(&mut list);
             if text.lines().any(|line| line == WINDOWS_PINS_IMPORTED) {
+                if pins_changed {
+                    save_pinned(&list);
+                }
                 return list;
             }
             existing = Some(list);
@@ -816,6 +840,33 @@ pub fn load_pinned() -> Vec<(String, String)> {
     }
     save_pinned(&pinned);
     pinned
+}
+
+fn canonicalize_package_pins(pins: &mut Vec<(String, String)>) -> bool {
+    let mut changed = false;
+    for (_, target) in pins.iter_mut() {
+        if let Some(uri) = packaged_pin_target(target) {
+            *target = uri;
+            changed = true;
+        }
+    }
+    if changed {
+        let mut package_pins = std::collections::HashSet::new();
+        pins.retain(|(_, target)| {
+            let key = target.to_ascii_lowercase();
+            !key.starts_with("shell:appsfolder\\") || package_pins.insert(key)
+        });
+    }
+    changed
+}
+
+pub fn packaged_pin_target(target: &str) -> Option<String> {
+    // Leave explicit command-line arguments and shortcut behavior intact.
+    let (exe, args) = split_exe_and_args(target);
+    if args.is_some() {
+        return None;
+    }
+    app_shell_path(exe, null_mut())
 }
 
 fn default_pins() -> Vec<(String, String)> {
@@ -939,7 +990,7 @@ unsafe fn get_browser_profile_info(hwnd: HWND) -> Option<BrowserProfileInfo> {
         let s = if hr >= 0 && pv.vt == 31 /* VT_LPWSTR */ && !pv.p.is_null() {
             let ptr = pv.p as *const u16;
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 512 {
+            while len < 512 && *ptr.add(len) != 0 {
                 len += 1;
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
@@ -1136,22 +1187,13 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
 
         // Standard app grouping: executable path for normal apps, or real shell:AppsFolder\<AUMID> for UWP apps
         // so pinning, relaunching, "+ New Window", and closed-state icons all work natively!
-        let aumid = if is_uwp_host {
-            unsafe { get_window_aumid(hwnd) }
-        } else if lower_exe.contains("\\windowsapps\\") {
-            PACKAGED_WINDOWS.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let entry = cache.entry(hwnd).or_default();
-                if entry.0 != exe {
-                    *entry = (exe.clone(), unsafe { get_process_aumid(hwnd) });
-                }
-                entry.1.clone()
-            })
+        let shell_path = if is_uwp_host || lower_exe.contains("\\windowsapps\\") {
+            app_shell_path(&exe, hwnd)
         } else {
             None
         };
-        let (key, launch_target) = if let Some(aumid) = aumid {
-            let shell_uri = format!("shell:AppsFolder\\{aumid}");
+        let has_package_identity = shell_path.is_some();
+        let (key, launch_target) = if let Some(shell_uri) = shell_path {
             (shell_uri.to_ascii_lowercase(), shell_uri)
         } else if is_uwp_host || lower_exe.is_empty() {
             (format!("uwp:{}", title.to_ascii_lowercase()), exe.clone())
@@ -1164,6 +1206,7 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
             it.key == key
                 || (!lower_exe.is_empty()
                     && !is_uwp_host
+                    && !has_package_identity
                     && it.profile_aumid.is_none()
                     && Path::new(split_exe_and_args(&it.key).0).file_name()
                         .is_some_and(|name| Some(name) == Path::new(&lower_exe).file_name()))
@@ -2030,7 +2073,7 @@ pub fn resolve_dropped_app(dropped: &str) -> Option<(String, String)> {
             } else {
                 friendly_name_from_path(&target, "App")
             };
-            return Some((label, target));
+            return Some((label, packaged_pin_target(&target).unwrap_or(target)));
         }
         let label = if !lnk_stem.is_empty() {
             lnk_stem
@@ -2041,7 +2084,7 @@ pub fn resolve_dropped_app(dropped: &str) -> Option<(String, String)> {
     }
 
     let label = friendly_name_from_path(dropped, &lnk_stem);
-    Some((label, dropped.to_string()))
+    Some((label, packaged_pin_target(dropped).unwrap_or_else(|| dropped.to_string())))
 }
 
 fn settings_file() -> Option<PathBuf> {

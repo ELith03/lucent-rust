@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::apps::{shell_display_name, usage_shell_path};
+use crate::apps::{app_shell_path, shell_display_name};
 use crate::sysinfo::read_local_datetime;
 
 const IDLE_PAUSE_MS: u32 = 60_000;
@@ -124,7 +124,7 @@ impl ScreenTimeTracker {
                                 if let Ok(secs) = secs_s.trim().parse::<u32>() {
                                     let original = exe_path.trim();
                                     if !original.is_empty() && secs > 0 {
-                                        let path = usage_shell_path(original, std::ptr::null_mut())
+                                        let path = app_shell_path(original, std::ptr::null_mut())
                                             .unwrap_or_else(|| original.to_string());
                                         let label = if path != original {
                                             shell_display_name(&path)
@@ -238,7 +238,7 @@ impl ScreenTimeTracker {
                     self.last_key = None;
                     return;
                 }
-                let path = usage_shell_path(&exe_path, fg);
+                let path = app_shell_path(&exe_path, fg);
                 let key = path.as_ref().map_or_else(|| lower, |path| path.to_ascii_lowercase());
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.2 = entry.2.saturating_add(1);

@@ -7109,11 +7109,9 @@ unsafe extern "system" fn tray_wnd_proc(
             })
             .flatten();
             if let Some(e) = entry {
+                let pin_path = apps::packaged_pin_target(&e.exe_path).unwrap_or_else(|| e.exe_path.clone());
                 let already_pinned = with_app_ref(|app| {
-                    let key = e.exe_path.to_ascii_lowercase();
-                    app.pinned
-                        .iter()
-                        .any(|(_, p)| p.to_ascii_lowercase() == key)
+                    app.pinned.iter().any(|(_, p)| p.eq_ignore_ascii_case(&pin_path))
                 })
                 .unwrap_or(false);
                 let menu = CreatePopupMenu();
@@ -7152,13 +7150,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         apps::activate_tray_entry(&e);
                     } else if cmd == CMD_TRAY_PIN {
                         with_app(|app| {
-                            let key = e.exe_path.to_ascii_lowercase();
                             if already_pinned {
-                                app.pinned.retain(|(_, p)| p.to_ascii_lowercase() != key);
+                                app.pinned.retain(|(_, p)| !p.eq_ignore_ascii_case(&pin_path));
                                 apps::save_pinned(&app.pinned);
                                 app.refresh_data();
                             } else {
-                                app.pin_app_path(e.name.clone(), e.exe_path.clone());
+                                app.pin_app_path(e.name.clone(), pin_path);
                             }
                             app.close_tray();
                         });

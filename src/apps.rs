@@ -1925,6 +1925,7 @@ pub struct DockSettings {
     pub reminder_pos: u8,      // 0=Top Center (Island), 1=Bottom Right, 2=Above Dock
     pub reminder_snooze_mins: u8, // 5, 10, or 15 minutes
     pub floating_media_pill: bool, // Isle-style top-center Dynamic-Island Now Playing pill
+    pub show_corner_clock: bool,   // Low-opacity bottom-right clock when dock is auto-hidden
 }
 
 impl Default for DockSettings {
@@ -1945,6 +1946,7 @@ impl Default for DockSettings {
             reminder_pos: 0,
             reminder_snooze_mins: 5,
             floating_media_pill: true,
+            show_corner_clock: true,
         }
     }
 }
@@ -2005,6 +2007,8 @@ pub fn load_dock_settings() -> DockSettings {
                     }
                 } else if let Some(val) = line.strip_prefix("floating_media_pill=") {
                     s.floating_media_pill = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("show_corner_clock=") {
+                    s.show_corner_clock = parse_bool_pref(val);
                 }
             }
         }
@@ -2021,7 +2025,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2037,6 +2041,7 @@ pub fn save_dock_settings(s: &DockSettings) {
                 s.reminder_pos.min(2),
                 s.reminder_snooze_mins,
                 b(s.floating_media_pill),
+                b(s.show_corner_clock),
             ),
         );
     }

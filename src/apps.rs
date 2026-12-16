@@ -1405,8 +1405,7 @@ pub fn launch_task_manager(performance_tab: bool) {
 }
 
 unsafe fn restore_and_focus_window(h: HWND, launch_path_str: &str) {
-    let was_minimized = IsIconic(h) != 0;
-    if was_minimized {
+    if IsIconic(h) != 0 {
         SetLastError(0);
         let mut res: usize = 0;
         let ok = SendMessageTimeoutW(
@@ -1418,19 +1417,25 @@ unsafe fn restore_and_focus_window(h: HWND, launch_path_str: &str) {
             120,
             &mut res,
         );
-        let err = GetLastError();
-        ShowWindowAsync(h, SW_RESTORE);
-        SwitchToThisWindow(h, 1);
-        SetForegroundWindow(h);
-        // If Windows UIPI blocked restoring an elevated single-instance app (like Task Manager)
-        // while the dock is non-elevated, trigger it via Explorer so its existing window surfaces!
-        if ok == 0 && err == ERROR_ACCESS_DENIED && launch_path_str.to_ascii_lowercase().ends_with("taskmgr.exe") {
-            launch_path(launch_path_str);
+        if ok == 0 {
+            // An elevated Task Manager can reject the message from a standard dock.
+            if GetLastError() == ERROR_ACCESS_DENIED
+                && launch_path_str.to_ascii_lowercase().ends_with("taskmgr.exe")
+            {
+                launch_path(launch_path_str);
+                return;
+            }
+            if IsIconic(h) != 0 {
+                ShowWindowAsync(h, SW_RESTORE);
+                SetForegroundWindow(h);
+                return;
+            }
         }
-    } else {
-        SwitchToThisWindow(h, 1);
-        SetForegroundWindow(h);
+        // SC_RESTORE already restores the pre-minimize state. A second restore
+        // would shrink a window that Windows just restored to maximized.
     }
+    SwitchToThisWindow(h, 1);
+    SetForegroundWindow(h);
 }
 
 pub fn activate_or_launch(item: &DockItem) {

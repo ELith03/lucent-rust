@@ -831,11 +831,117 @@ fn persist_refreshed_codex_auth(
 // 2. Antigravity Dynamic Quota Fetcher (`agy usage --json`)
 // ============================================================================
 
+fn cache_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("lucent-rust").join("ai_cache.txt"))
+}
+
+/// Loads last-known quota bars for instant 0 ms stale-while-revalidate rendering on open.
+/// Leaves `fetched_at = None` so opening AI Limit Monitor still triggers a live background refresh.
+pub fn load_cached_quotas() -> [ProviderQuota; 4] {
+    let mut out = [
+        ProviderQuota::empty(AiProvider::Codex),
+        ProviderQuota::empty(AiProvider::Antigravity),
+        ProviderQuota::empty(AiProvider::Claude),
+        ProviderQuota::empty(AiProvider::Grok),
+    ];
+    let Some(path) = cache_file() else {
+        return out;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '|');
+        let (Some(pid), Some(plan), Some(bars_s)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(p) = AiProvider::from_id(pid.trim()) else {
+            continue;
+        };
+        let mut bars = Vec::new();
+        for b_raw in bars_s.split(';') {
+            let mut bp = b_raw.splitn(4, '~');
+            if let (Some(lbl), Some(pct_s), Some(val_s), Some(rst)) =
+                (bp.next(), bp.next(), bp.next(), bp.next())
+            {
+                let rem_pct = if pct_s.trim().is_empty() {
+                    None
+                } else {
+                    pct_s.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
+                };
+                let lbl_c = lbl.trim();
+                if !lbl_c.is_empty() {
+                    bars.push(QuotaBar {
+                        label: lbl_c.to_string(),
+                        rem_pct,
+                        value_text: val_s.trim().to_string(),
+                        reset_text: rst.trim().to_string(),
+                    });
+                }
+            }
+        }
+        if !bars.is_empty() {
+            let slot = &mut out[p.idx()];
+            slot.connected = true;
+            slot.plan_badge = plan.trim().to_string();
+            slot.bars = bars;
+        }
+    }
+    out
+}
+
+/// Atomically persists successful quota bars to `%APPDATA%\lucent-rust\ai_cache.txt` (~250 B).
+pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
+    let Some(path) = cache_file() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let clean = |s: &str| s.replace(['|', ';', '~', '\r', '\n'], " ");
+    let mut out = String::with_capacity(512);
+    for q in quotas {
+        if !q.connected || q.bars.is_empty() {
+            continue;
+        }
+        out.push_str(q.provider.id_str());
+        out.push('|');
+        out.push_str(&clean(&q.plan_badge));
+        out.push('|');
+        for (i, b) in q.bars.iter().enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
+            out.push_str(&clean(&b.label));
+            out.push('~');
+            if let Some(p) = b.rem_pct {
+                out.push_str(&format!("{:.1}", p.clamp(0.0, 100.0)));
+            }
+            out.push('~');
+            out.push_str(&clean(&b.value_text));
+            out.push('~');
+            out.push_str(&clean(&b.reset_text));
+        }
+        out.push('\n');
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &out);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(&path, &out);
+    }
+}
+
 fn fetch_antigravity() -> ProviderQuota {
     let mut out = ProviderQuota::empty(AiProvider::Antigravity);
     out.fetched_at = Some(Instant::now());
 
-    let Some(agy_bin) = find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]) else {
+    let Some(agy_bin) = find_exe_fast_ui(&["agy.exe", "agy.cmd", "agy.bat"])
+        .or_else(|| find_exe_on_path(&["agy.exe", "agy.cmd", "agy.bat"]))
+    else {
         out.error = Some("Antigravity CLI not installed · click Install".to_string());
         return out;
     };

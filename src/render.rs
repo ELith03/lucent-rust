@@ -7998,7 +7998,7 @@ fn ai_bar_height(has_reset: bool) -> f32 {
 fn ai_card_height(q: &ProviderQuota, collapsed: bool) -> f32 {
     if collapsed {
         34.0
-    } else if q.loading || q.error.is_some() || q.bars.is_empty() {
+    } else if q.bars.is_empty() {
         72.0
     } else {
         let bars_h: f32 = q.bars.iter().map(|b| ai_bar_height(!b.reset_text.is_empty())).sum();
@@ -8284,6 +8284,32 @@ pub unsafe fn render_ai_popup(
                         cy as i32 + 10,
                         [178, 188, 208, 210],
                     );
+                } else if q.loading && !q.bars.is_empty() {
+                    let lbl = "Updating...";
+                    let (bw, _) = text.measure(text.font_small_10, lbl);
+                    let pw_b = (bw as f32 + 12.0).clamp(58.0, 96.0);
+                    let px_b = 326.0 - pw_b;
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        px_b,
+                        cy + 9.0,
+                        pw_b,
+                        16.0,
+                        8.0,
+                        [10, 132, 255, 68],
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        lbl,
+                        px_b + pw_b * 0.5,
+                        cy as i32 + 10,
+                        [162, 220, 255, 255],
+                    );
                 } else if !q.plan_badge.is_empty() {
                     let (bw, _) = text.measure(text.font_small_10, &q.plan_badge);
                     let pw_b = (bw as f32 + 12.0).clamp(36.0, 96.0);
@@ -8312,7 +8338,7 @@ pub unsafe fn render_ai_popup(
                 }
 
                 if !collapsed {
-                    if q.loading {
+                    if q.loading && q.bars.is_empty() {
                         text.draw(
                             dst,
                             cw,
@@ -8323,7 +8349,8 @@ pub unsafe fn render_ai_popup(
                             cy as i32 + 38,
                             [146, 204, 255, 225],
                         );
-                    } else if let Some(ref err) = q.error {
+                    } else if q.bars.is_empty() && q.error.is_some() {
+                        let err = q.error.as_deref().unwrap_or("");
                         text.draw_clipped(
                             dst,
                             cw,

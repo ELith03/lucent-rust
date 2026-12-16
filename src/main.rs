@@ -3287,6 +3287,8 @@ impl DockApp {
             }
             let min_age_secs = if p == AiProvider::Claude {
                 if force { 30 } else { 60 }
+            } else if p == AiProvider::Antigravity {
+                if force { 0 } else { 120 }
             } else if force {
                 0
             } else {
@@ -5256,12 +5258,19 @@ unsafe extern "system" fn ai_wnd_proc(
                 .unwrap_or_default();
             with_app(|app| {
                 let mut changed = false;
+                let mut any_ok = false;
                 for (gen, q) in drained {
                     let idx = q.provider.idx();
                     if gen == app.ai_gen[idx] {
+                        if q.connected && !q.bars.is_empty() {
+                            any_ok = true;
+                        }
                         app.ai_quotas[idx] = q;
                         changed = true;
                     }
+                }
+                if any_ok {
+                    aimonitor::save_cached_quotas(&app.ai_quotas);
                 }
                 if changed {
                     let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
@@ -8956,12 +8965,7 @@ fn main() {
                 ai_cfg: aimonitor::load_config(),
                 ai_auth: [AuthStatus::Missing; 4],
                 ai_cli_installed: [true; 4],
-                ai_quotas: [
-                    ProviderQuota::empty(AiProvider::Codex),
-                    ProviderQuota::empty(AiProvider::Antigravity),
-                    ProviderQuota::empty(AiProvider::Claude),
-                    ProviderQuota::empty(AiProvider::Grok),
-                ],
+                ai_quotas: aimonitor::load_cached_quotas(),
                 grok_field: GrokField::None,
                 grok_team_draft: String::new(),
                 grok_key_draft: String::new(),

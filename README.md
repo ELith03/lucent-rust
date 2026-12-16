@@ -42,7 +42,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 ## Get started
 
 1. **Run:** launch `lucent-rust.exe`. Your native Windows taskbar is hidden automatically without modifying system files.
-2. **Pin & arrange apps:** drag `.exe` / `.lnk` shortcuts onto the dock to pin them, or click-and-hold (or touchpad double-tap-and-hold) any dock icon to reorder it.
+2. **Pin & arrange apps:** on the first launch with Windows taskbar pin import, Lucent copies your Windows pins into the dock and keeps your existing dock pins. After that, manage dock pins directly in Lucent. Drag `.exe` / `.lnk` shortcuts onto the dock to pin them, or click-and-hold (or touchpad double-tap-and-hold) any dock icon to reorder it.
 3. **Pin or auto-hide the dock:** click the small **Yellow / Green pin tab** protruding above the divider between the Clock and Show Desktop — **Yellow** = Auto-Hide (reveals only when your cursor hits the bottommost pixel of the screen), **Green** = Always Visible — or right-click the dock → **Pin Dock (Always Visible)** (you can also hide the top pin tab via **Show Top Pin Tab**).
 4. **Instant auto-start (optional):** right-click the dock → **Instant Auto-Start on Login** to register a zero-delay Windows Scheduled Task (`LucentRustInstantStart`) so the dock appears before the native taskbar can flash on boot.
 5. **Show or restore the Windows taskbar:** press **`Ctrl + Alt + Shift + R`** at any time, right-click the dock → **Windows Taskbar: Visible (Ctrl+Alt+Shift+R)**, or run `lucent-rust.exe --restore-taskbar`.

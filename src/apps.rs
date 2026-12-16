@@ -50,6 +50,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
+mod taskbar_pins;
+
 pub fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
@@ -693,7 +695,10 @@ fn pinned_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("lucent-rust").join("pinned.txt"))
 }
 
+const WINDOWS_PINS_IMPORTED: &str = "# Windows taskbar pins imported";
+
 pub fn load_pinned() -> Vec<(String, String)> {
+    let mut existing = None;
     if let Some(path) = pinned_file() {
         if let Ok(text) = std::fs::read_to_string(&path) {
             let mut list = Vec::new();
@@ -705,12 +710,35 @@ pub fn load_pinned() -> Vec<(String, String)> {
                     }
                 }
             }
-            if !list.is_empty() {
+            if text.lines().any(|line| line == WINDOWS_PINS_IMPORTED) {
                 return list;
             }
+            existing = Some(list);
         }
     }
 
+    let windows_pins = taskbar_pins::load();
+    let mut pinned = existing.unwrap_or_else(|| {
+        if windows_pins.is_empty() {
+            default_pins()
+        } else {
+            Vec::new()
+        }
+    });
+    for pin in windows_pins {
+        if let Some(existing) = pinned.iter_mut().find(|existing| taskbar_pins::matches(existing, &pin)) {
+            if pin.1.starts_with("shell:AppsFolder\\") {
+                existing.1 = pin.1;
+            }
+        } else {
+            pinned.push(pin);
+        }
+    }
+    save_pinned(&pinned);
+    pinned
+}
+
+fn default_pins() -> Vec<(String, String)> {
     // Smart first-run defaults based on what is actually installed on this PC
     let mut defaults: Vec<(String, String)> = Vec::new();
     defaults.push(("File Explorer".into(), "C:\\Windows\\explorer.exe".into()));
@@ -743,7 +771,6 @@ pub fn load_pinned() -> Vec<(String, String)> {
             defaults.push(("Terminal".into(), wt));
         }
     }
-    save_pinned(&defaults);
     defaults
 }
 
@@ -752,11 +779,14 @@ pub fn save_pinned(pinned: &[(String, String)]) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let body: String = pinned
+        let mut body = format!("{WINDOWS_PINS_IMPORTED}\n");
+        body.extend(pinned
             .iter()
-            .map(|(l, p)| format!("{l}|{p}\n"))
-            .collect();
-        let _ = std::fs::write(path, body);
+            .map(|(l, p)| format!("{l}|{p}\n")));
+        let temp = path.with_extension("tmp");
+        if std::fs::write(&temp, body).is_ok() {
+            let _ = std::fs::rename(temp, path);
+        }
     }
 }
 
@@ -945,6 +975,9 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
         }
     });
 
+    PACKAGED_WINDOWS.with(|cache| {
+        cache.borrow_mut().retain(|hwnd, _| unsafe { IsWindow(*hwnd) != 0 });
+    });
     for info in infos {
         let hwnd = info.hwnd;
         let exe = info.exe;
@@ -1023,14 +1056,24 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
 
         // Standard app grouping: executable path for normal apps, or real shell:AppsFolder\<AUMID> for UWP apps
         // so pinning, relaunching, "+ New Window", and closed-state icons all work natively!
-        let (key, launch_target) = if is_uwp_host {
-            if let Some(aumid) = unsafe { get_window_aumid(hwnd) } {
-                let shell_uri = format!("shell:AppsFolder\\{aumid}");
-                (shell_uri.to_ascii_lowercase(), shell_uri)
-            } else {
-                (format!("uwp:{}", title.to_ascii_lowercase()), exe.clone())
-            }
-        } else if lower_exe.is_empty() {
+        let aumid = if is_uwp_host {
+            unsafe { get_window_aumid(hwnd) }
+        } else if lower_exe.contains("\\windowsapps\\") {
+            PACKAGED_WINDOWS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let entry = cache.entry(hwnd).or_default();
+                if entry.0 != exe {
+                    *entry = (exe.clone(), unsafe { get_process_aumid(hwnd) });
+                }
+                entry.1.clone()
+            })
+        } else {
+            None
+        };
+        let (key, launch_target) = if let Some(aumid) = aumid {
+            let shell_uri = format!("shell:AppsFolder\\{aumid}");
+            (shell_uri.to_ascii_lowercase(), shell_uri)
+        } else if is_uwp_host || lower_exe.is_empty() {
             (format!("uwp:{}", title.to_ascii_lowercase()), exe.clone())
         } else {
             (lower_exe.clone(), exe.clone())
@@ -1042,8 +1085,8 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
                 || (!lower_exe.is_empty()
                     && !is_uwp_host
                     && it.profile_aumid.is_none()
-                    && Path::new(&it.key).file_name() == Path::new(&lower_exe).file_name()
-                    && Path::new(&it.key).file_name().is_some())
+                    && Path::new(split_exe_and_args(&it.key).0).file_name()
+                        .is_some_and(|name| Some(name) == Path::new(&lower_exe).file_name()))
         }) {
             existing.hwnds.push(hwnd);
             if hwnd == fg {
@@ -1091,6 +1134,8 @@ pub fn collect_dock_items(pinned: &[(String, String)]) -> Vec<DockItem> {
 }
 
 thread_local! {
+    static PACKAGED_WINDOWS: std::cell::RefCell<HashMap<HWND, (String, Option<String>)>> =
+        std::cell::RefCell::new(HashMap::new());
     static UNPINNED_ORDER: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

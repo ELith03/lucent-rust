@@ -2,7 +2,7 @@
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 
-Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~4 MB Private Working Set RAM** (~3.3–4.5 MB typical), **0.0% idle CPU**, and ships as a single **~925 KB** portable `.exe`.
+Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron, no WebView2, no browser engine, and a single crate (`windows-sys`)**. Runs in **~2–4 MB Private Working Set RAM** (~0.6–2.4 MB typical idle/active), **0.0% idle CPU**, and ships as a single **~955 KB** portable `.exe`.
 
 [![Build Windows Release](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml/badge.svg)](https://github.com/ELith03/lucent-rust/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ELith03/lucent-rust?color=0A84FF)](https://github.com/ELith03/lucent-rust/releases/latest)
@@ -17,7 +17,7 @@ Built directly on Win32, DWM, WASAPI, WinRT, and WinHTTP — with **no Electron,
 
 ### [Download `lucent-rust.exe` — Latest Release](https://github.com/ELith03/lucent-rust/releases/latest)
 
-**Windows 11 (64-bit) · Single portable binary (~925 KB) · ~4 MB RAM · Zero installer required**
+**Windows 11 (64-bit) · Single portable binary (~955 KB) · ~2–4 MB RAM · Zero installer required**
 
 [All releases & SHA-256 checksums](https://github.com/ELith03/lucent-rust/releases)
 
@@ -33,9 +33,9 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 
 | Metric | Lucent Rust |
 | --- | --- |
-| Private Working Set RAM | **~3.3 – 4.5 MB** *(auto-frees popup surfaces & blur caches on close)* |
+| Private Working Set RAM | **~0.6 – 3.5 MB** *(auto-frees popup surfaces, lazy-loads `gdiplus.dll` on-demand, trims cold startup pages)* |
 | Idle CPU usage | **0.0%** *(event-driven hooks, 0 Hz pinned-idle sleep, cached glass surfaces)* |
-| Binary size | **~925 KB** standalone `.exe` |
+| Binary size | **~955 KB** standalone `.exe` |
 | External runtime | **None** (uses built-in Windows APIs only) |
 | Crate dependencies | **1** (`windows-sys`) |
 
@@ -72,11 +72,11 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 | **Multi-Profile Chrome / Edge / Brave** | Detects per-profile `AppUserModelID` and live window `HICON` so separate signed-in browser profiles appear as distinct icons with their real profile picture badges; dragging profile `.lnk` shortcuts preserves `--profile-directory` arguments |
 | **Native UWP & Store App Support** | Resolves `shell:AppsFolder\<AUMID>` for Windows 11 apps (Settings, Calculator, Photos, Store, etc.) for crisp auto-sized icons, pinning, and relaunching |
 | **Multi-Window Picker & Live GPU Previews** | Hovering or clicking grouped apps (e.g., multiple RDP, Explorer, or Chrome windows) opens a stable window list with live DWM GPU thumbnails; single-window apps also show an interactive live preview card with a top-right `×` close button |
-| **Inline Quick Control Center** | Split Wi-Fi and Bluetooth tiles (left toggles radio via WinRT, right `>` opens inline pickers), expandable `More` drawer (Airplane, Accessibility, Live captions, Hotspot, Nearby share, Cast, Project), dynamic **Now Playing** card, interactive WASAPI volume slider, Volume Mixer shortcut, and Settings gear |
+| **Inline Quick Control Center** | Split Wi-Fi and Bluetooth tiles (left toggles radio via WinRT, right `>` opens inline pickers), expandable `More` / subtle sea-green `Less` drawer (Airplane, Accessibility, Live captions, Hotspot, Nearby share, Cast, Project), dynamic **Now Playing** card, interactive WASAPI volume slider, Volume Mixer shortcut, and Settings gear |
 | **Inline Wi-Fi Manager** | Live scan & refresh across active adapters, signal strength bars, one-click connect/disconnect, inline password prompt with `Ctrl+V` paste for unsaved secured networks, and right-click context menu (`Connect` / `Disconnect`, `Properties`, `Forget`) |
 | **Native Bluetooth Audio & Device Battery %** | One-click connect & disconnect for paired Bluetooth audio devices via direct Kernel Streaming `IOCTL_KS_PROPERTY` (`KSPROPSETID_BTAUDIO`) + `IOCTL_BTH_DISCONNECT_DEVICE` (never disables audio drivers), plus live **Bluetooth Battery %** via Windows PnP (`DEVPKEY_Bluetooth_Battery`) |
 | **Built-in Internet Speed Test** | Pure-Rust WinHTTP speed test (single shared session, strict HTTP 2xx validation, adaptive 64 KB–1 MB upload chunks) accessible from the Quick Control Center footer and the Wi-Fi sub-page header — shows a live hero readout plus **Download (`Mbps`)**, **Upload (`Mbps`)**, **Idle Latency (`ms`)**, and **Loaded Latency (`ms`)** |
-| **Custom Calendar, Timed Reminders & Compact Focus** | Interactive Liquid-Glass calendar (mouse-wheel month switching, `Today` jump, exact day countdowns like `"In 11 days"`, and **unlimited scrollable checkable reminders** per date with optional alarm times via smart inline typing like `"14:30 Standup"` / `"2:30pm Call"` or the quick **`+15m` / `+30m` / `+1h`** time chip), **custom non-focus-stealing Liquid-Glass Reminder Alarm Popups** (`Done`, `Snooze +5m/10m/15m`, `Dismiss`, midnight grace window, optional chime, configurable Top Center / Bottom Right / Above Dock placement), native Windows 11 **Do Not Disturb** toggle, quick `Win+N` Notifications button, sleek **custom-time Focus strip** (`-`/`+` ±5m, scroll wheel ±1m up to `180m`, Auto-DND, live dock countdown), and an inline **Clock & Reminders** settings sub-page — toggleable via **Use Custom Calendar & Focus** |
+| **Custom Calendar, Timed Reminders & Compact Focus** | Interactive Liquid-Glass calendar (mouse-wheel month switching, `Today` jump, exact day countdowns like `"In 11 days"`, and **unlimited scrollable checkable reminders** up to 160 chars with a right-edge scrollbar when >3 items). Includes a **Clock icon** flexible inline **Time Picker** (`Off`, `+5m`/`+15m`/`+30m`/`+1h`, exact `HH:MM` steppers + mouse-wheel scroll, plus inline typing like `"14:30 Standup"`), a **`>` Send** / green **`✓` Save** button, **full `Ctrl+A`/`C`/`X`/`V` editing** with tail-scrolling, **click-to-read multi-line viewer** for long notes, **inline pencil Edit**, and **double-click / right-click Copy** with a green **`Copied!`** toast. **Custom non-focus-stealing Liquid-Glass Reminder Alarm Popups** always appear even when DND is ON (`Done`, `Snooze +5m/10m/15m`, `Dismiss`, midnight grace window, optional chime, configurable placement), alongside native Windows 11 **Do Not Disturb**, quick `Win+N` Notifications, sleek **custom-time Focus strip** (`-`/`+` ±5m, scroll ±1m up to `180m`, Auto-DND, live dock countdown), and an inline **Clock & Reminders** settings sub-page |
 | **Battery, Brightness & Power Popup** | Live battery charge meter & ETA, hardware `\\.\LCD` brightness slider (drag or scroll), native **Energy Saver** (PowrProf) and **Night Light** (CloudStore) toggles, plus 5 power actions (Sleep, Lock, Hibernate, double-click-confirm Restart & Shut down) |
 | **Stacked Utility Columns (`^` / `>_` & AI Monitor / Screen Time)** | Left stack opens hidden background tray apps (top) and PowerShell / CMD (bottom: single-click PowerShell, double-click Admin, right-click picker); right stack opens **AI Limit Monitor** (top) and **Screen Time Today** (bottom) |
 | **Live System Telemetry** | Zero-allocation 1 Hz CPU %, RAM %, Battery % (with charging bolt & Energy Saver leaf badges), WASAPI Volume % / Mute, live Wi-Fi & Bluetooth status indicators (**blue** when connected, **grey** when ON but disconnected, hidden when OFF), Clock/Calendar, and far-right Show Desktop sliver |

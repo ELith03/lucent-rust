@@ -446,7 +446,7 @@ impl CalendarNotes {
                         let list = s.map.entry((y, m, d)).or_default();
                         list.push(ReminderItem {
                             id,
-                            text: clean.chars().take(64).collect(),
+                            text: clean.chars().take(160).collect(),
                             done,
                             time_hm,
                             fired,
@@ -523,7 +523,7 @@ impl CalendarNotes {
             .replace(['\r', '\n', '|'], " ")
             .trim()
             .chars()
-            .take(64)
+            .take(160)
             .collect();
         if clean.is_empty() {
             return;
@@ -540,6 +540,37 @@ impl CalendarNotes {
         });
         sort_reminders(list);
         self.save();
+    }
+
+    pub fn update_by_id(
+        &mut self,
+        ymd: Ymd,
+        id: u64,
+        raw_text: &str,
+        explicit_time: Option<(u8, u8)>,
+    ) {
+        let (parsed_tm, clean_body) = parse_inline_time(raw_text);
+        let time_hm = parsed_tm.or(explicit_time);
+        let clean: String = clean_body
+            .replace(['\r', '\n', '|'], " ")
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(list) = self.map.get_mut(&ymd.key()) {
+            if let Some(it) = list.iter_mut().find(|r| r.id == id) {
+                it.text = clean;
+                if it.time_hm != time_hm {
+                    it.time_hm = time_hm;
+                    it.fired = false;
+                }
+                sort_reminders(list);
+                self.save();
+            }
+        }
     }
 
     pub fn toggle_done_by_id(&mut self, ymd: Ymd, id: u64) {

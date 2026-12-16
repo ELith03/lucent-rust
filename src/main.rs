@@ -80,8 +80,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
-    VK_RETURN, VK_RWIN, VK_UP,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU,
+    VK_RBUTTON, VK_RETURN, VK_RWIN, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -164,6 +164,50 @@ unsafe fn read_clipboard_text(owner: HWND) -> Option<String> {
     }
     CloseClipboard();
     out
+}
+
+unsafe fn write_clipboard_text(owner: HWND, text: &str) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: HWND) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let mut wide_buf: Vec<u16> = text.encode_utf16().collect();
+    wide_buf.push(0);
+    let bytes = wide_buf.len() * std::mem::size_of::<u16>();
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if hmem.is_null() {
+        return false;
+    }
+    let ptr = GlobalLock(hmem) as *mut u16;
+    if ptr.is_null() {
+        GlobalFree(hmem);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(wide_buf.as_ptr(), ptr, wide_buf.len());
+    GlobalUnlock(hmem);
+    if OpenClipboard(owner) == 0 {
+        GlobalFree(hmem);
+        return false;
+    }
+    EmptyClipboard();
+    let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+    CloseClipboard();
+    if !ok {
+        GlobalFree(hmem);
+    }
+    ok
 }
 
 static WM_TASKBARCREATED: AtomicU32 = AtomicU32::new(0);
@@ -355,6 +399,17 @@ unsafe fn push_dib_alpha(hwnd: HWND, dib: &DibSurface, pos: Option<(i32, i32)>, 
     );
 }
 
+/// Hints Windows to move cold, untouched initialization pages (e.g. one-time COM / Shell / WIC
+/// icon-extraction pages) out of Private Working Set to the RAM standby list with zero visual impact.
+unsafe fn trim_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(h: *mut c_void, min: usize, max: usize) -> i32;
+    }
+    let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PopupAnimKind {
     None,
@@ -493,9 +548,15 @@ struct DockApp {
     tracking_calendar_mouse: bool,
     calendar_notes: CalendarNotes,
     calendar_rem_scroll: usize,
-    calendar_quick_time: u8, // 0=Off, 1=+15m, 2=+30m, 3=+1h
+    calendar_picked_time: Option<(u8, u8)>,
+    calendar_time_picker_open: bool,
+    calendar_expanded_note_id: Option<u64>,
+    calendar_editing_note_id: Option<u64>,
     calendar_note_editing: bool,
+    calendar_note_select_all: bool,
     calendar_note_draft: String,
+    calendar_copied_until: Option<Instant>,
+    calendar_last_note_click: Option<(u64, Instant)>,
     focus_timer: FocusTimer,
 
     // Floating Liquid-Glass Reminder Alarm Popup state (on-demand DIB, non-focus-stealing)
@@ -842,6 +903,7 @@ impl DockApp {
     fn maybe_clear_popup_cache(&self) {
         if !self.any_popup_open() {
             render::clear_popup_glass_cache();
+            unsafe { trim_working_set(); }
         }
     }
 
@@ -1767,11 +1829,9 @@ impl DockApp {
         }
     }
 
-    unsafe fn activate_popup_window(&mut self, hwnd: HWND) {
-        self.popup_opened_at = Instant::now();
-        ShowWindow(hwnd, SW_SHOW);
+    unsafe fn force_foreground(hwnd: HWND) {
         if SetForegroundWindow(hwnd) == 0 {
-            // Reliable fallback when Windows ForegroundLockTimeout blocks a WS_EX_NOACTIVATE dock click
+            // Reliable fallback when Windows ForegroundLockTimeout blocks activation from another thread
             let fg = GetForegroundWindow();
             if !fg.is_null() && fg != hwnd {
                 let fg_tid = GetWindowThreadProcessId(fg, null_mut());
@@ -1788,16 +1848,14 @@ impl DockApp {
         }
     }
 
+    unsafe fn activate_popup_window(&mut self, hwnd: HWND) {
+        self.popup_opened_at = Instant::now();
+        ShowWindow(hwnd, SW_SHOW);
+        Self::force_foreground(hwnd);
+    }
+
     fn should_ignore_spurious_deactivate(&self, hwnd: HWND, new_active: HWND) -> bool {
-        if self.popup_opened_at.elapsed().as_millis() >= 220 {
-            return false;
-        }
-        // If user actually clicked another window, dismiss immediately!
-        let lbtn = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        let rbtn = unsafe { (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0 };
-        if lbtn || rbtn {
-            return false;
-        }
+        // Switching to another Lucent popup should always close the previous one immediately.
         if !new_active.is_null()
             && (new_active == self.launcher_hwnd
                 || new_active == self.tray_hwnd
@@ -1810,8 +1868,37 @@ impl DockApp {
         {
             return false;
         }
+        // If user actually clicked another window or pressed Alt+Tab / Win key, dismiss immediately!
+        let lbtn = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        let rbtn = unsafe { (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbtn || rbtn {
+            return false;
+        }
+        let win_switch_key = unsafe {
+            ((GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(VK_TAB as i32) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0)
+        };
+        if win_switch_key {
+            return false;
+        }
+
+        let in_open_grace = self.popup_opened_at.elapsed().as_millis() < 220;
+        // While `agy usage --json` is actively spawning/fetching, background CLI / helper / IPC
+        // activity can briefly send a spurious WA_INACTIVE with no user click or Alt+Tab.
+        let ai_cli_fetching = hwnd == self.ai_hwnd
+            && self.ai_quotas[AiProvider::Antigravity.idx()].loading;
+        // Note: Win32 passes lparam == NULL for cross-process activation, so inspect GetForegroundWindow()
+        // to distinguish a real click on another visible app from a hidden background helper window!
+        let fg = unsafe { GetForegroundWindow() };
+        let hidden_fg = fg.is_null() || (fg != hwnd && unsafe { IsWindowVisible(fg) == 0 });
+
+        if !in_open_grace && !ai_cli_fetching && !hidden_fg {
+            return false;
+        }
         unsafe {
-            let _ = SetForegroundWindow(hwnd);
+            Self::force_foreground(hwnd);
         }
         true
     }
@@ -2926,10 +3013,16 @@ impl DockApp {
         self.calendar_view_month = today.month;
         self.calendar_selected = today;
         self.calendar_rem_scroll = 0;
-        self.calendar_quick_time = 0;
+        self.calendar_picked_time = None;
+        self.calendar_time_picker_open = false;
+        self.calendar_expanded_note_id = None;
+        self.calendar_editing_note_id = None;
         self.calendar_hover = CalendarHit::None;
         self.calendar_note_editing = false;
+        self.calendar_note_select_all = false;
         self.calendar_note_draft.clear();
+        self.calendar_copied_until = None;
+        self.calendar_last_note_click = None;
         self.tracking_calendar_mouse = false;
         self.calendar_open = true;
         self.last_dock_active = Instant::now();
@@ -2966,32 +3059,57 @@ impl DockApp {
         self.redraw_dock();
     }
 
+    fn default_picked_time() -> (u8, u8) {
+        let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
+        let today = Ymd { year: ty, month: tm, day: td };
+        // Default to ~15m ahead rounded up to a clean 5-minute mark
+        let rem = 5 - (mm as u32 % 5);
+        let add_m = 10 + rem;
+        let (_, nh, nm) = add_minutes_to_datetime(today, hh as u8, mm as u8, add_m);
+        (nh, nm)
+    }
+
+    fn adjust_picked_time(&mut self, delta_mins: i32) {
+        let (hh, mm) = self.calendar_picked_time.unwrap_or_else(Self::default_picked_time);
+        let total = (hh as i32) * 60 + (mm as i32);
+        let next = (total + delta_mins).rem_euclid(1440);
+        self.calendar_picked_time = Some(((next / 60) as u8, (next % 60) as u8));
+    }
+
+    fn start_editing_note(&mut self, rem: &ReminderItem) {
+        self.calendar_editing_note_id = Some(rem.id);
+        self.calendar_note_draft = rem.text.clone();
+        self.calendar_picked_time = rem.time_hm;
+        self.calendar_note_editing = true;
+        self.calendar_note_select_all = false;
+        self.calendar_expanded_note_id = None;
+        self.calendar_time_picker_open = false;
+    }
+
+    unsafe fn copy_note_text(&mut self, text: &str) {
+        if !text.is_empty() && write_clipboard_text(self.calendar_hwnd, text) {
+            self.calendar_copied_until =
+                Some(Instant::now() + std::time::Duration::from_millis(1600));
+        }
+    }
+
     fn commit_calendar_note_draft(&mut self) {
         let draft = std::mem::take(&mut self.calendar_note_draft);
         self.calendar_note_editing = false;
-        let offset_mins = match self.calendar_quick_time {
-            1 => Some(15u32),
-            2 => Some(30),
-            3 => Some(60),
-            _ => None,
-        };
-        self.calendar_quick_time = 0;
+        self.calendar_note_select_all = false;
+        self.calendar_time_picker_open = false;
+        let explicit_hm = self.calendar_picked_time.take();
+        let edit_id = self.calendar_editing_note_id.take();
         if draft.trim().is_empty() {
             return;
         }
-        let (target_ymd, explicit_hm) = if let Some(add_m) = offset_mins {
-            let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
-            let today = Ymd { year: ty, month: tm, day: td };
-            let (next_ymd, nh, nm) = add_minutes_to_datetime(today, hh as u8, mm as u8, add_m);
-            if self.calendar_selected == today {
-                (next_ymd, Some((nh, nm)))
-            } else {
-                (self.calendar_selected, Some((nh, nm)))
-            }
+        if let Some(id) = edit_id {
+            self.calendar_notes
+                .update_by_id(self.calendar_selected, id, &draft, explicit_hm);
         } else {
-            (self.calendar_selected, None)
-        };
-        self.calendar_notes.add_with_time(target_ymd, &draft, explicit_hm);
+            self.calendar_notes
+                .add_with_time(self.calendar_selected, &draft, explicit_hm);
+        }
     }
 
     unsafe fn close_calendar(&mut self) {
@@ -3006,7 +3124,13 @@ impl DockApp {
         self.calendar_page = CalendarPage::Main;
         self.calendar_hover = CalendarHit::None;
         self.calendar_note_draft.clear();
-        self.calendar_quick_time = 0;
+        self.calendar_note_select_all = false;
+        self.calendar_picked_time = None;
+        self.calendar_time_picker_open = false;
+        self.calendar_expanded_note_id = None;
+        self.calendar_editing_note_id = None;
+        self.calendar_copied_until = None;
+        self.calendar_last_note_click = None;
         self.tracking_calendar_mouse = false;
         self.last_calendar_close = Instant::now();
         ShowWindow(self.calendar_hwnd, SW_HIDE);
@@ -3035,6 +3159,23 @@ impl DockApp {
         if self.calendar_rem_scroll > max_scroll {
             self.calendar_rem_scroll = max_scroll;
         }
+        let copied_toast = self
+            .calendar_copied_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if !copied_toast {
+            self.calendar_copied_until = None;
+        }
+        if let Some(eid) = self.calendar_expanded_note_id {
+            if !self
+                .calendar_notes
+                .list(self.calendar_selected)
+                .iter()
+                .any(|r| r.id == eid)
+            {
+                self.calendar_expanded_note_id = None;
+            }
+        }
         let out = std::slice::from_raw_parts_mut(self.calendar_dib.bits, (cw * ch * 4) as usize);
         render_calendar_popup(
             out,
@@ -3048,9 +3189,14 @@ impl DockApp {
             self.clock_fmt,
             &self.calendar_notes,
             self.calendar_rem_scroll,
-            self.calendar_quick_time,
+            self.calendar_picked_time,
+            self.calendar_time_picker_open,
+            self.calendar_expanded_note_id,
+            self.calendar_editing_note_id,
             self.calendar_note_editing,
+            self.calendar_note_select_all,
             &self.calendar_note_draft,
+            copied_toast,
             &self.focus_timer,
             self.focus_auto_dnd,
             self.reminder_popups,
@@ -4345,9 +4491,14 @@ unsafe extern "system" fn calendar_wnd_proc(
             let vk = wparam as u16;
             with_app(|app| {
                 if app.calendar_note_editing {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                     match vk {
                         VK_ESCAPE => {
                             app.calendar_note_editing = false;
+                            app.calendar_note_select_all = false;
+                            app.calendar_editing_note_id = None;
+                            app.calendar_picked_time = None;
+                            app.calendar_time_picker_open = false;
                             app.calendar_note_draft.clear();
                             app.redraw_calendar(None);
                         }
@@ -4355,16 +4506,42 @@ unsafe extern "system" fn calendar_wnd_proc(
                             app.commit_calendar_note_draft();
                             app.redraw_calendar(None);
                         }
-                        VK_BACK => {
-                            if app.calendar_note_draft.pop().is_some() {
+                        VK_BACK | 0x2E => {
+                            if app.calendar_note_select_all {
+                                app.calendar_note_draft.clear();
+                                app.calendar_note_select_all = false;
+                                app.redraw_calendar(None);
+                            } else if vk == VK_BACK && app.calendar_note_draft.pop().is_some() {
                                 app.redraw_calendar(None);
                             }
                         }
-                        0x56 if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
-                            // Ctrl+V: paste single-line note text from clipboard
+                        0x41 if ctrl => {
+                            // Ctrl+A: select all text in the note input box
+                            app.calendar_note_select_all = !app.calendar_note_draft.is_empty();
+                            app.redraw_calendar(None);
+                        }
+                        0x43 if ctrl => {
+                            // Ctrl+C: copy note draft to clipboard
+                            let txt = app.calendar_note_draft.clone();
+                            app.copy_note_text(&txt);
+                            app.redraw_calendar(None);
+                        }
+                        0x58 if ctrl => {
+                            // Ctrl+X: cut note draft to clipboard
+                            let txt = std::mem::take(&mut app.calendar_note_draft);
+                            app.calendar_note_select_all = false;
+                            app.copy_note_text(&txt);
+                            app.redraw_calendar(None);
+                        }
+                        0x56 if ctrl => {
+                            // Ctrl+V: paste single-line note text from clipboard (replaces if selected all)
                             if let Some(clip) = read_clipboard_text(hwnd) {
+                                if app.calendar_note_select_all {
+                                    app.calendar_note_draft.clear();
+                                    app.calendar_note_select_all = false;
+                                }
                                 for c in clip.chars() {
-                                    if app.calendar_note_draft.chars().count() >= 64 {
+                                    if app.calendar_note_draft.chars().count() >= 160 {
                                         break;
                                     }
                                     if c >= ' ' && c != '\x7F' && c != '|' {
@@ -4377,7 +4554,13 @@ unsafe extern "system" fn calendar_wnd_proc(
                         _ => {}
                     }
                 } else if vk == VK_ESCAPE {
-                    if app.calendar_page == CalendarPage::Format {
+                    if app.calendar_time_picker_open {
+                        app.calendar_time_picker_open = false;
+                        app.redraw_calendar(None);
+                    } else if app.calendar_expanded_note_id.is_some() {
+                        app.calendar_expanded_note_id = None;
+                        app.redraw_calendar(None);
+                    } else if app.calendar_page == CalendarPage::Format {
                         app.calendar_page = CalendarPage::Main;
                         app.calendar_hover = CalendarHit::None;
                         app.redraw_calendar(None);
@@ -4395,11 +4578,15 @@ unsafe extern "system" fn calendar_wnd_proc(
                 if let Some(c) = char::from_u32(ch) {
                     if c != '|' {
                         with_app(|app| {
-                            if app.calendar_note_editing
-                                && app.calendar_note_draft.chars().count() < 64
-                            {
-                                app.calendar_note_draft.push(c);
-                                app.redraw_calendar(None);
+                            if app.calendar_note_editing {
+                                if app.calendar_note_select_all {
+                                    app.calendar_note_draft.clear();
+                                    app.calendar_note_select_all = false;
+                                }
+                                if app.calendar_note_draft.chars().count() < 160 {
+                                    app.calendar_note_draft.push(c);
+                                    app.redraw_calendar(None);
+                                }
                             }
                         });
                     }
@@ -4410,6 +4597,7 @@ unsafe extern "system" fn calendar_wnd_proc(
 
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as u16 as i16) as i32;
+            let sx = (lparam as i32 & 0xFFFF) as i16 as i32;
             let sy = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
             let mut wr = RECT {
                 left: 0,
@@ -4417,16 +4605,25 @@ unsafe extern "system" fn calendar_wnd_proc(
                 right: 0,
                 bottom: 0,
             };
-            let local_y = if GetWindowRect(hwnd, &mut wr) != 0 {
-                to_logical_i32(sy - wr.top)
+            let (local_x, local_y) = if GetWindowRect(hwnd, &mut wr) != 0 {
+                (to_logical_i32(sx - wr.left), to_logical_i32(sy - wr.top))
             } else {
-                0
+                (0, 0)
             };
             with_app(|app| {
                 if app.calendar_page != CalendarPage::Main {
                     return;
                 }
-                if (324..=456).contains(&local_y) {
+                if (424..=450).contains(&local_y) && (240..=292).contains(&local_x) {
+                    // Quick ±5 min scroll right on the Clock icon button!
+                    app.adjust_picked_time(if delta > 0 { 5 } else { -5 });
+                    app.redraw_calendar(None);
+                } else if app.calendar_time_picker_open && (350..=422).contains(&local_y) {
+                    // Scroll Hour (±1h on left) or Minute (±1m on right) inside the inline time picker!
+                    let step = if local_x < 135 { 60 } else { 1 };
+                    app.adjust_picked_time(if delta > 0 { step } else { -step });
+                    app.redraw_calendar(None);
+                } else if (324..=456).contains(&local_y) {
                     // Scroll unlimited reminders list
                     let max_scroll = app
                         .calendar_notes
@@ -4482,6 +4679,8 @@ unsafe extern "system" fn calendar_wnd_proc(
                     app.calendar_page,
                     rem_count,
                     app.calendar_rem_scroll,
+                    app.calendar_time_picker_open,
+                    app.calendar_expanded_note_id.is_some(),
                 );
                 if h != app.calendar_hover {
                     app.calendar_hover = h;
@@ -4523,12 +4722,42 @@ unsafe extern "system" fn calendar_wnd_proc(
                     app.calendar_page,
                     rem_count,
                     app.calendar_rem_scroll,
+                    app.calendar_time_picker_open,
+                    app.calendar_expanded_note_id.is_some(),
                 );
-                if matches!(h, CalendarHit::DndToggle | CalendarHit::NotificationsBtn) {
-                    app.close_calendar();
-                    true
-                } else {
-                    false
+                match h {
+                    CalendarHit::DndToggle | CalendarHit::NotificationsBtn => {
+                        app.close_calendar();
+                        true
+                    }
+                    CalendarHit::ReminderView(idx) => {
+                        if let Some(txt) = app
+                            .calendar_notes
+                            .list(app.calendar_selected)
+                            .get(idx)
+                            .map(|r| r.text.clone())
+                        {
+                            app.copy_note_text(&txt);
+                            app.redraw_calendar(None);
+                        }
+                        false
+                    }
+                    CalendarHit::NoteViewBody => {
+                        if let Some(eid) = app.calendar_expanded_note_id {
+                            if let Some(txt) = app
+                                .calendar_notes
+                                .list(app.calendar_selected)
+                                .iter()
+                                .find(|r| r.id == eid)
+                                .map(|r| r.text.clone())
+                            {
+                                app.copy_note_text(&txt);
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
                 }
             })
             .unwrap_or(false);
@@ -4554,23 +4783,43 @@ unsafe extern "system" fn calendar_wnd_proc(
                     app.calendar_page,
                     rem_count,
                     app.calendar_rem_scroll,
+                    app.calendar_time_picker_open,
+                    app.calendar_expanded_note_id.is_some(),
                 );
-                // Resolve clicked reminder's stable ID BEFORE committing any draft (which re-sorts the list!)
-                let clicked_rem_id = match hit {
-                    CalendarHit::ReminderToggle(idx) | CalendarHit::ReminderDelete(idx) => app
+                // Resolve clicked reminder's stable item BEFORE committing any draft (which re-sorts the list!)
+                let clicked_rem = match hit {
+                    CalendarHit::ReminderToggle(idx)
+                    | CalendarHit::ReminderView(idx)
+                    | CalendarHit::ReminderEdit(idx)
+                    | CalendarHit::ReminderDelete(idx) => app
                         .calendar_notes
                         .list(app.calendar_selected)
                         .get(idx)
-                        .map(|r| r.id),
+                        .cloned(),
                     _ => None,
                 };
+                let clicked_rem_id = clicked_rem.as_ref().map(|r| r.id);
 
-                // Clicking anywhere outside the reminder box & quick time chip commits an in-progress draft cleanly
-                if app.calendar_note_editing
-                    && hit != CalendarHit::NoteBox
-                    && hit != CalendarHit::ReminderTimeChip
-                {
-                    app.commit_calendar_note_draft();
+                let is_note_or_time_hit = matches!(
+                    hit,
+                    CalendarHit::NoteBox
+                        | CalendarHit::ReminderTimeChip
+                        | CalendarHit::NoteSend
+                        | CalendarHit::TimeClear
+                        | CalendarHit::TimeQuick(_)
+                        | CalendarHit::TimeHourMinus
+                        | CalendarHit::TimeHourPlus
+                        | CalendarHit::TimeMinMinus
+                        | CalendarHit::TimeMinPlus
+                        | CalendarHit::TimeDone
+                );
+
+                // Clicking anywhere outside the reminder box & inline time picker commits an in-progress draft cleanly
+                if !is_note_or_time_hit {
+                    app.calendar_time_picker_open = false;
+                    if app.calendar_note_editing && !matches!(hit, CalendarHit::ReminderEdit(_)) {
+                        app.commit_calendar_note_draft();
+                    }
                 }
 
                 match hit {
@@ -4647,24 +4896,176 @@ unsafe extern "system" fn calendar_wnd_proc(
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
+                    CalendarHit::ReminderView(_) => {
+                        if let Some(rem) = clicked_rem {
+                            let is_dbl = app
+                                .calendar_last_note_click
+                                .map(|(lid, t)| lid == rem.id && t.elapsed().as_millis() <= 400)
+                                .unwrap_or(false);
+                            if is_dbl {
+                                app.copy_note_text(&rem.text);
+                                app.calendar_last_note_click = None;
+                            } else {
+                                app.calendar_expanded_note_id = Some(rem.id);
+                                app.calendar_last_note_click = Some((rem.id, Instant::now()));
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::ReminderEdit(_) => {
+                        if let Some(rem) = clicked_rem {
+                            app.start_editing_note(&rem);
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
                     CalendarHit::ReminderDelete(_) => {
                         if let Some(id) = clicked_rem_id {
+                            if app.calendar_expanded_note_id == Some(id) {
+                                app.calendar_expanded_note_id = None;
+                            }
+                            if app.calendar_editing_note_id == Some(id) {
+                                app.calendar_editing_note_id = None;
+                                app.calendar_note_editing = false;
+                                app.calendar_note_draft.clear();
+                            }
                             app.calendar_notes.remove_by_id(app.calendar_selected, id);
                         }
                         app.calendar_hover = CalendarHit::None;
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
+                    CalendarHit::NoteViewBody => {
+                        if let Some(eid) = app.calendar_expanded_note_id {
+                            let is_dbl = app
+                                .calendar_last_note_click
+                                .map(|(lid, t)| lid == eid && t.elapsed().as_millis() <= 420)
+                                .unwrap_or(false);
+                            if is_dbl {
+                                if let Some(txt) = app
+                                    .calendar_notes
+                                    .list(app.calendar_selected)
+                                    .iter()
+                                    .find(|r| r.id == eid)
+                                    .map(|r| r.text.clone())
+                                {
+                                    app.copy_note_text(&txt);
+                                }
+                                app.calendar_last_note_click = None;
+                            } else {
+                                app.calendar_last_note_click = Some((eid, Instant::now()));
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteViewCopy => {
+                        if let Some(eid) = app.calendar_expanded_note_id {
+                            if let Some(txt) = app
+                                .calendar_notes
+                                .list(app.calendar_selected)
+                                .iter()
+                                .find(|r| r.id == eid)
+                                .map(|r| r.text.clone())
+                            {
+                                app.copy_note_text(&txt);
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteViewEdit => {
+                        if let Some(eid) = app.calendar_expanded_note_id {
+                            if let Some(rem) = app
+                                .calendar_notes
+                                .list(app.calendar_selected)
+                                .iter()
+                                .find(|r| r.id == eid)
+                                .cloned()
+                            {
+                                app.start_editing_note(&rem);
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteViewBack => {
+                        app.calendar_expanded_note_id = None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
                     CalendarHit::NoteBox => {
                         if !app.calendar_note_editing {
                             app.calendar_note_draft.clear();
+                            app.calendar_editing_note_id = None;
                             app.calendar_note_editing = true;
-                            app.redraw_calendar(None);
                         }
+                        app.calendar_note_select_all = false;
+                        app.redraw_calendar(None);
                         CalPostAction::None
                     }
                     CalendarHit::ReminderTimeChip => {
-                        app.calendar_quick_time = (app.calendar_quick_time + 1) % 4;
+                        app.calendar_time_picker_open = !app.calendar_time_picker_open;
+                        if app.calendar_time_picker_open && app.calendar_picked_time.is_none() {
+                            app.calendar_picked_time = Some(DockApp::default_picked_time());
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::NoteSend => {
+                        if !app.calendar_note_draft.trim().is_empty() {
+                            app.commit_calendar_note_draft();
+                            app.calendar_rem_scroll = 0;
+                        } else if !app.calendar_note_editing {
+                            app.calendar_note_editing = true;
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeClear => {
+                        app.calendar_picked_time = None;
+                        app.calendar_time_picker_open = false;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeQuick(mins) => {
+                        let (ty, tm, td, _, hh, mm, _) = sysinfo::read_local_datetime();
+                        let today = Ymd { year: ty, month: tm, day: td };
+                        let (next_ymd, nh, nm) =
+                            add_minutes_to_datetime(today, hh as u8, mm as u8, mins);
+                        if app.calendar_selected == today && next_ymd != today {
+                            app.calendar_selected = next_ymd;
+                        }
+                        app.calendar_picked_time = Some((nh, nm));
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeHourMinus => {
+                        app.adjust_picked_time(-60);
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeHourPlus => {
+                        app.adjust_picked_time(60);
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeMinMinus => {
+                        app.adjust_picked_time(-5);
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeMinPlus => {
+                        app.adjust_picked_time(5);
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::TimeDone => {
+                        app.calendar_time_picker_open = false;
+                        if !app.calendar_note_editing {
+                            app.calendar_note_editing = true;
+                        }
                         app.redraw_calendar(None);
                         CalPostAction::None
                     }
@@ -8515,9 +8916,15 @@ fn main() {
                 tracking_calendar_mouse: false,
                 calendar_notes: CalendarNotes::load(),
                 calendar_rem_scroll: 0,
-                calendar_quick_time: 0,
+                calendar_picked_time: None,
+                calendar_time_picker_open: false,
+                calendar_expanded_note_id: None,
+                calendar_editing_note_id: None,
                 calendar_note_editing: false,
+                calendar_note_select_all: false,
                 calendar_note_draft: String::new(),
+                calendar_copied_until: None,
+                calendar_last_note_click: None,
                 focus_timer: FocusTimer::new(),
                 rem_open: false,
                 rem_item: None,
@@ -8616,6 +9023,8 @@ fn main() {
         });
 
         with_app(|app| app.redraw_dock());
+        // Release one-time COM / Shell / icon-extraction startup pages back to OS standby list
+        trim_working_set();
 
         // Gentle 1 Hz poll for live clock/stats/apps + adaptive edge-peek timer (0 Hz when pinned & idle!)
         SetTimer(dock_hwnd, TIMER_POLL, 1000, None);
@@ -9114,9 +9523,14 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             demo_fmt,
             &demo_notes,
             0,
-            1, // +15m quick chip preview
+            Some((14, 30)),
+            false,
+            None,
+            None,
+            false,
             false,
             "",
+            false,
             &demo_focus,
             true,
             true,
@@ -9138,9 +9552,14 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             demo_fmt,
             &demo_notes,
             0,
-            0,
+            None,
+            false,
+            None,
+            None,
+            false,
             false,
             "",
+            false,
             &demo_focus,
             true,
             true,

@@ -5255,7 +5255,8 @@ pub unsafe fn render_control_popup(
     let mr = ctrl_more_rect();
     let m_hov = hover == ControlHit::More;
     let m_bg = if expanded {
-        if m_hov { [52, 134, 196, 118] } else { [52, 126, 196, 88] }
+        // Subtle sea-green tint (same depth as the blue "on" tiles) so "Less" reads as distinct
+        if m_hov { [50, 164, 128, 118] } else { [48, 154, 120, 88] }
     } else if m_hov {
         [226, 230, 237, 30]
     } else {
@@ -5272,7 +5273,7 @@ pub unsafe fn render_control_popup(
         1.0,
         0.5,
         if expanded {
-            [159, 197, 227, 140]
+            [160, 226, 200, 140]
         } else {
             [226, 230, 237, if m_hov { 64 } else { 36 }]
         },
@@ -5700,9 +5701,23 @@ pub enum CalendarHit {
     NextMonth,
     DayCell(usize), // 0..42
     ReminderToggle(usize),
+    ReminderView(usize),
+    ReminderEdit(usize),
     ReminderDelete(usize),
+    NoteViewBody,
+    NoteViewCopy,
+    NoteViewEdit,
+    NoteViewBack,
     NoteBox,
     ReminderTimeChip,
+    NoteSend,
+    TimeClear,
+    TimeQuick(u32),
+    TimeHourMinus,
+    TimeHourPlus,
+    TimeMinMinus,
+    TimeMinPlus,
+    TimeDone,
     FocusAutoDnd,
     FocusMinus,
     FocusPlus,
@@ -5752,17 +5767,72 @@ fn cal_cell_rect(idx: usize) -> [f32; 4] {
     let row = (idx / 7) as f32;
     [24.0 + col * 44.0 + 4.0, 138.0 + row * 30.0 + 2.0, 36.0, 26.0]
 }
-fn cal_rem_row_rect(vis_row: usize) -> [f32; 4] {
-    [34.0, 350.0 + (vis_row as f32) * 24.0, 288.0, 22.0]
+fn cal_rem_row_rect(vis_row: usize, has_scroll: bool) -> [f32; 4] {
+    [
+        34.0,
+        350.0 + (vis_row as f32) * 24.0,
+        if has_scroll { 280.0 } else { 288.0 },
+        22.0,
+    ]
 }
-fn cal_rem_del_rect(vis_row: usize) -> [f32; 4] {
-    [300.0, 350.0 + (vis_row as f32) * 24.0, 22.0, 22.0]
+fn cal_rem_check_rect(vis_row: usize) -> [f32; 4] {
+    [34.0, 350.0 + (vis_row as f32) * 24.0, 22.0, 22.0]
+}
+fn cal_rem_edit_rect(vis_row: usize, has_scroll: bool) -> [f32; 4] {
+    [
+        if has_scroll { 272.0 } else { 280.0 },
+        350.0 + (vis_row as f32) * 24.0,
+        20.0,
+        22.0,
+    ]
+}
+fn cal_rem_del_rect(vis_row: usize, has_scroll: bool) -> [f32; 4] {
+    [
+        if has_scroll { 292.0 } else { 300.0 },
+        350.0 + (vis_row as f32) * 24.0,
+        22.0,
+        22.0,
+    ]
+}
+fn cal_note_view_body_rect() -> [f32; 4] {
+    [34.0, 350.0, 288.0, 48.0]
+}
+fn cal_note_view_copy_rect() -> [f32; 4] {
+    [186.0, 399.0, 42.0, 17.0]
+}
+fn cal_note_view_edit_rect() -> [f32; 4] {
+    [232.0, 399.0, 40.0, 17.0]
+}
+fn cal_note_view_back_rect() -> [f32; 4] {
+    [276.0, 399.0, 42.0, 17.0]
 }
 fn cal_add_box_rect() -> [f32; 4] {
-    [34.0, 424.0, 232.0, 24.0]
+    [34.0, 424.0, 204.0, 24.0]
 }
 fn cal_time_chip_rect() -> [f32; 4] {
-    [270.0, 424.0, 52.0, 24.0]
+    [242.0, 424.0, 48.0, 24.0]
+}
+fn cal_note_send_rect() -> [f32; 4] {
+    [294.0, 424.0, 28.0, 24.0]
+}
+fn cal_tp_quick_rect(idx: usize) -> [f32; 4] {
+    // 5 equal chips across x = 34..322 (total 288px: 5 * 54 + 4 * 4.5 = 288)
+    [34.0 + (idx as f32) * 58.5, 353.0, 54.0, 22.0]
+}
+fn cal_tp_h_minus_rect() -> [f32; 4] {
+    [34.0, 385.0, 24.0, 26.0]
+}
+fn cal_tp_h_plus_rect() -> [f32; 4] {
+    [104.0, 385.0, 24.0, 26.0]
+}
+fn cal_tp_m_minus_rect() -> [f32; 4] {
+    [142.0, 385.0, 24.0, 26.0]
+}
+fn cal_tp_m_plus_rect() -> [f32; 4] {
+    [212.0, 385.0, 24.0, 26.0]
+}
+fn cal_tp_done_rect() -> [f32; 4] {
+    [276.0, 385.0, 46.0, 26.0]
 }
 fn cal_focus_autodnd_rect() -> [f32; 4] {
     [254.0, 470.0, 68.0, 18.0]
@@ -5823,6 +5893,8 @@ pub fn calendar_popup_hit_test(
     page: CalendarPage,
     rem_count: usize,
     rem_scroll: usize,
+    time_picker_open: bool,
+    note_view_open: bool,
 ) -> CalendarHit {
     match page {
         CalendarPage::Main => {
@@ -5849,16 +5921,62 @@ pub fn calendar_popup_hit_test(
                     return CalendarHit::DayCell(i);
                 }
             }
-            let max_scroll = rem_count.saturating_sub(3);
-            let scroll = rem_scroll.min(max_scroll);
-            let visible = rem_count.saturating_sub(scroll).min(3);
-            for vi in 0..visible {
-                let real_idx = scroll + vi;
-                if cal_hit_rect(x, y, cal_rem_del_rect(vi)) {
-                    return CalendarHit::ReminderDelete(real_idx);
+            if time_picker_open {
+                if cal_hit_rect(x, y, cal_tp_quick_rect(0)) {
+                    return CalendarHit::TimeClear;
                 }
-                if cal_hit_rect(x, y, cal_rem_row_rect(vi)) {
-                    return CalendarHit::ReminderToggle(real_idx);
+                for (i, mins) in [5u32, 15, 30, 60].iter().enumerate() {
+                    if cal_hit_rect(x, y, cal_tp_quick_rect(i + 1)) {
+                        return CalendarHit::TimeQuick(*mins);
+                    }
+                }
+                if cal_hit_rect(x, y, cal_tp_h_minus_rect()) {
+                    return CalendarHit::TimeHourMinus;
+                }
+                if cal_hit_rect(x, y, cal_tp_h_plus_rect()) {
+                    return CalendarHit::TimeHourPlus;
+                }
+                if cal_hit_rect(x, y, cal_tp_m_minus_rect()) {
+                    return CalendarHit::TimeMinMinus;
+                }
+                if cal_hit_rect(x, y, cal_tp_m_plus_rect()) {
+                    return CalendarHit::TimeMinPlus;
+                }
+                if cal_hit_rect(x, y, cal_tp_done_rect()) {
+                    return CalendarHit::TimeDone;
+                }
+            } else if note_view_open {
+                if cal_hit_rect(x, y, cal_note_view_copy_rect()) {
+                    return CalendarHit::NoteViewCopy;
+                }
+                if cal_hit_rect(x, y, cal_note_view_edit_rect()) {
+                    return CalendarHit::NoteViewEdit;
+                }
+                if cal_hit_rect(x, y, cal_note_view_back_rect()) {
+                    return CalendarHit::NoteViewBack;
+                }
+                if cal_hit_rect(x, y, cal_note_view_body_rect()) {
+                    return CalendarHit::NoteViewBody;
+                }
+            } else {
+                let has_scroll = rem_count > 3;
+                let max_scroll = rem_count.saturating_sub(3);
+                let scroll = rem_scroll.min(max_scroll);
+                let visible = rem_count.saturating_sub(scroll).min(3);
+                for vi in 0..visible {
+                    let real_idx = scroll + vi;
+                    if cal_hit_rect(x, y, cal_rem_del_rect(vi, has_scroll)) {
+                        return CalendarHit::ReminderDelete(real_idx);
+                    }
+                    if cal_hit_rect(x, y, cal_rem_edit_rect(vi, has_scroll)) {
+                        return CalendarHit::ReminderEdit(real_idx);
+                    }
+                    if cal_hit_rect(x, y, cal_rem_check_rect(vi)) {
+                        return CalendarHit::ReminderToggle(real_idx);
+                    }
+                    if cal_hit_rect(x, y, cal_rem_row_rect(vi, has_scroll)) {
+                        return CalendarHit::ReminderView(real_idx);
+                    }
                 }
             }
             if cal_hit_rect(x, y, cal_add_box_rect()) {
@@ -5866,6 +5984,9 @@ pub fn calendar_popup_hit_test(
             }
             if cal_hit_rect(x, y, cal_time_chip_rect()) {
                 return CalendarHit::ReminderTimeChip;
+            }
+            if cal_hit_rect(x, y, cal_note_send_rect()) {
+                return CalendarHit::NoteSend;
             }
             if cal_hit_rect(x, y, cal_focus_autodnd_rect()) {
                 return CalendarHit::FocusAutoDnd;
@@ -5956,9 +6077,14 @@ pub unsafe fn render_calendar_popup(
     clock_fmt: ClockFormat,
     notes: &CalendarNotes,
     rem_scroll: usize,
-    quick_time_chip: u8,
+    picked_time: Option<(u8, u8)>,
+    time_picker_open: bool,
+    expanded_note_id: Option<u64>,
+    editing_note_id: Option<u64>,
     note_editing: bool,
+    note_select_all: bool,
     note_draft: &str,
+    copied_toast: bool,
     focus: &FocusTimer,
     focus_auto_dnd: bool,
     rem_popups: bool,
@@ -6359,8 +6485,22 @@ pub unsafe fn render_calendar_popup(
                 },
             );
 
-            // Scroll indicator pill when more than 3 reminders exist for this date
-            if rems.len() > 3 {
+            // Green "Copied!" toast badge OR scroll indicator pill (`1-3/5`)
+            if copied_toast {
+                let c_w = 52.0f32;
+                let c_x = pill_x - c_w - 6.0;
+                fill_rrect(dst, cw, ch, c_x, 330.0, c_w, 16.0, 8.0, [48, 209, 88, 92]);
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    "Copied!",
+                    c_x + c_w * 0.5,
+                    331,
+                    [170, 250, 192, 255],
+                );
+            } else if !time_picker_open && expanded_note_id.is_none() && rems.len() > 3 {
                 let end_i = (scroll + 3).min(rems.len());
                 let sc_lbl = format!("{}-{}/{}", scroll + 1, end_i, rems.len());
                 let (sw, _) = text.measure(text.font_small_10, &sc_lbl);
@@ -6377,22 +6517,291 @@ pub unsafe fn render_calendar_popup(
                 );
             }
 
-            if rems.is_empty() {
+            if time_picker_open {
+                // Flexible Inline Time Picker (`y = 350..418`): quick presets + exact Hour:Min steppers
+                let quick_labels = ["Off", "+5m", "+15m", "+30m", "+1h"];
+                let quick_hits = [
+                    CalendarHit::TimeClear,
+                    CalendarHit::TimeQuick(5),
+                    CalendarHit::TimeQuick(15),
+                    CalendarHit::TimeQuick(30),
+                    CalendarHit::TimeQuick(60),
+                ];
+                for i in 0..5 {
+                    let qr = cal_tp_quick_rect(i);
+                    let is_hov = hover == quick_hits[i];
+                    let is_off = i == 0 && picked_time.is_none();
+                    let qbg = if is_off {
+                        [255, 255, 255, if is_hov { 36 } else { 26 }]
+                    } else if is_hov {
+                        [10, 132, 255, 110]
+                    } else {
+                        [255, 255, 255, 14]
+                    };
+                    fill_rrect(dst, cw, ch, qr[0], qr[1], qr[2], qr[3], 7.0, qbg);
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        quick_labels[i],
+                        qr[0] + qr[2] * 0.5,
+                        qr[1] as i32 + 4,
+                        if is_hov || is_off {
+                            [248, 250, 255, 250]
+                        } else {
+                            [204, 214, 232, 225]
+                        },
+                    );
+                }
+
+                // Exact Hour & Minute stepper row (`y = 385..411`)
+                let (hh, mm) = picked_time.unwrap_or((9, 0));
+                let step_btn = |dst: &mut [u8], r: [f32; 4], sym: &str, hov: bool| {
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                        7.0,
+                        if hov {
+                            [255, 255, 255, 34]
+                        } else {
+                            [255, 255, 255, 16]
+                        },
+                    );
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_semi_12,
+                        sym,
+                        r[0] + r[2] * 0.5,
+                        r[1] as i32 + 5,
+                        [242, 246, 255, 245],
+                    );
+                };
+                step_btn(dst, cal_tp_h_minus_rect(), "-", hover == CalendarHit::TimeHourMinus);
+                step_btn(dst, cal_tp_h_plus_rect(), "+", hover == CalendarHit::TimeHourPlus);
+                step_btn(dst, cal_tp_m_minus_rect(), "-", hover == CalendarHit::TimeMinMinus);
+                step_btn(dst, cal_tp_m_plus_rect(), "+", hover == CalendarHit::TimeMinPlus);
+
+                // Hour value readout box (`x = 61..101`)
+                fill_rrect(dst, cw, ch, 61.0, 385.0, 40.0, 26.0, 7.0, [255, 255, 255, 11]);
+                let h_disp = if clock_fmt.use_24h {
+                    format!("{hh:02}")
+                } else {
+                    let h12 = match hh % 12 {
+                        0 => 12,
+                        v => v,
+                    };
+                    format!("{h12:02}")
+                };
+                text.draw_centered(dst, cw, ch, text.font_semi_12, &h_disp, 81.0, 390, [248, 250, 255, 255]);
+                // Colon separator
+                text.draw_centered(dst, cw, ch, text.font_semi_12, ":", 135.0, 389, [196, 208, 228, 215]);
+                // Minute value readout box (`x = 169..209`)
+                fill_rrect(dst, cw, ch, 169.0, 385.0, 40.0, 26.0, 7.0, [255, 255, 255, 11]);
+                let m_disp = format!("{mm:02}");
+                text.draw_centered(dst, cw, ch, text.font_semi_12, &m_disp, 189.0, 390, [248, 250, 255, 255]);
+
+                // AM/PM indicator when in 12h mode (`x = 240..272`)
+                if !clock_fmt.use_24h {
+                    let ampm = if hh >= 12 { "PM" } else { "AM" };
+                    text.draw_centered(dst, cw, ch, text.font_small_10, ampm, 256.0, 392, [154, 212, 255, 235]);
+                } else {
+                    text.draw_centered(dst, cw, ch, text.font_small_10, "24h", 256.0, 392, [156, 174, 206, 185]);
+                }
+
+                // `OK` button (`x = 276..322`)
+                let dr = cal_tp_done_rect();
+                let d_hov = hover == CalendarHit::TimeDone;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    dr[0],
+                    dr[1],
+                    dr[2],
+                    dr[3],
+                    7.0,
+                    if d_hov {
+                        [32, 152, 255, 245]
+                    } else {
+                        [10, 132, 255, 205]
+                    },
+                );
                 text.draw_centered(
                     dst,
                     cw,
                     ch,
                     text.font_small_10,
-                    "No reminders yet · type \"14:30 Standup\" below",
+                    "OK",
+                    dr[0] + dr[2] * 0.5,
+                    dr[1] as i32 + 6,
+                    [255, 255, 255, 255],
+                );
+            } else if let Some(exp_rem) =
+                expanded_note_id.and_then(|eid| rems.iter().find(|r| r.id == eid))
+            {
+                // Expanded Multi-Line Full-Text Note Reader (`y = 350..418`)
+                fill_rrect(dst, cw, ch, 34.0, 350.0, 288.0, 68.0, 9.0, [255, 255, 255, 14]);
+                fill_rrect(dst, cw, ch, 42.0, 350.0, 272.0, 1.0, 0.5, [255, 255, 255, 30]);
+
+                // Word-wrap full note cleanly onto up to 3 lines (`max_w = 272 px`)
+                let mut lines: Vec<String> = Vec::with_capacity(3);
+                let mut cur = String::new();
+                for word in exp_rem.text.split_whitespace() {
+                    if lines.len() >= 3 {
+                        break;
+                    }
+                    let cand = if cur.is_empty() {
+                        word.to_string()
+                    } else {
+                        format!("{cur} {word}")
+                    };
+                    if text.measure(text.font_reg_11, &cand).0 <= 272 {
+                        cur = cand;
+                    } else if !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                        if lines.len() >= 3 {
+                            break;
+                        }
+                        if text.measure(text.font_reg_11, word).0 <= 272 {
+                            cur = word.to_string();
+                        } else {
+                            // Break very long continuous token character-by-character
+                            for ch_c in word.chars() {
+                                let mut next = cur.clone();
+                                next.push(ch_c);
+                                if text.measure(text.font_reg_11, &next).0 > 272 && !cur.is_empty() {
+                                    lines.push(std::mem::take(&mut cur));
+                                    if lines.len() >= 3 {
+                                        break;
+                                    }
+                                    cur.push(ch_c);
+                                } else {
+                                    cur = next;
+                                }
+                            }
+                        }
+                    } else {
+                        for ch_c in word.chars() {
+                            let mut next = cur.clone();
+                            next.push(ch_c);
+                            if text.measure(text.font_reg_11, &next).0 > 272 && !cur.is_empty() {
+                                lines.push(std::mem::take(&mut cur));
+                                if lines.len() >= 3 {
+                                    break;
+                                }
+                                cur.push(ch_c);
+                            } else {
+                                cur = next;
+                            }
+                        }
+                    }
+                }
+                if !cur.is_empty() && lines.len() < 3 {
+                    lines.push(cur);
+                }
+                for (li, ln) in lines.iter().take(3).enumerate() {
+                    text.draw_clipped(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_reg_11,
+                        ln,
+                        42,
+                        353 + (li as i32) * 14,
+                        272,
+                        if exp_rem.done {
+                            [168, 178, 196, 175]
+                        } else {
+                            [244, 248, 255, 250]
+                        },
+                    );
+                }
+
+                // Bottom action strip inside reader: optional time pill on left + Copy / Edit / Back on right
+                if let Some(hm) = exp_rem.time_hm {
+                    let tm_lbl = format_hm(hm, clock_fmt.use_24h);
+                    let (tw, _) = text.measure(text.font_small_10, &tm_lbl);
+                    let bw = (tw as f32 + 12.0).clamp(40.0, 74.0);
+                    fill_rrect(dst, cw, ch, 40.0, 399.0, bw, 16.0, 6.0, [10, 132, 255, 76]);
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        &tm_lbl,
+                        40.0 + bw * 0.5,
+                        400,
+                        [154, 218, 255, 255],
+                    );
+                } else {
+                    text.draw(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        "Double-click to copy",
+                        42,
+                        401,
+                        [146, 160, 184, 155],
+                    );
+                }
+
+                for (hit_k, r, lbl, accent) in [
+                    (CalendarHit::NoteViewCopy, cal_note_view_copy_rect(), "Copy", false),
+                    (CalendarHit::NoteViewEdit, cal_note_view_edit_rect(), "Edit", true),
+                    (CalendarHit::NoteViewBack, cal_note_view_back_rect(), "Back", false),
+                ] {
+                    let hov = hover == hit_k;
+                    let bg = if accent {
+                        if hov { [32, 152, 255, 230] } else { [10, 132, 255, 165] }
+                    } else if hov {
+                        [255, 255, 255, 36]
+                    } else {
+                        [255, 255, 255, 18]
+                    };
+                    fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 6.0, bg);
+                    text.draw_centered(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        lbl,
+                        r[0] + r[2] * 0.5,
+                        r[1] as i32 + 2,
+                        if accent || hov {
+                            [255, 255, 255, 255]
+                        } else {
+                            [214, 224, 240, 230]
+                        },
+                    );
+                }
+            } else if rems.is_empty() {
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    "No reminders yet · type below or pick a time",
                     cw as f32 * 0.5,
                     379,
                     [168, 178, 198, 145],
                 );
             } else {
+                let has_scroll = rems.len() > 3;
                 for (vi, rem) in rems.iter().skip(scroll).take(3).enumerate() {
                     let real_idx = scroll + vi;
-                    let rr = cal_rem_row_rect(vi);
-                    let is_hov = hover == CalendarHit::ReminderToggle(real_idx);
+                    let rr = cal_rem_row_rect(vi, has_scroll);
+                    let is_editing_this = editing_note_id == Some(rem.id);
+                    let is_hov = hover == CalendarHit::ReminderToggle(real_idx)
+                        || hover == CalendarHit::ReminderView(real_idx);
                     fill_rrect(
                         dst,
                         cw,
@@ -6402,7 +6811,9 @@ pub unsafe fn render_calendar_popup(
                         rr[2],
                         rr[3],
                         7.0,
-                        if is_hov {
+                        if is_editing_this {
+                            [48, 209, 88, 36]
+                        } else if is_hov {
                             [255, 255, 255, 24]
                         } else {
                             [255, 255, 255, 11]
@@ -6460,7 +6871,8 @@ pub unsafe fn render_calendar_popup(
                         text_x = (bx + bw + 6.0) as i32;
                     }
 
-                    let max_text_w = (296 - text_x).max(40);
+                    let edit_left = if has_scroll { 269 } else { 277 };
+                    let max_text_w = (edit_left - text_x).max(40);
                     text.draw_clipped(
                         dst,
                         cw,
@@ -6477,8 +6889,42 @@ pub unsafe fn render_calendar_popup(
                         },
                     );
 
+                    // Pencil Edit button right next to `x`
+                    let re = cal_rem_edit_rect(vi, has_scroll);
+                    let e_hov = hover == CalendarHit::ReminderEdit(real_idx);
+                    if e_hov || is_editing_this {
+                        fill_rrect(
+                            dst,
+                            cw,
+                            ch,
+                            re[0],
+                            re[1],
+                            re[2],
+                            re[3],
+                            6.0,
+                            if is_editing_this {
+                                [48, 209, 88, 86]
+                            } else {
+                                [10, 132, 255, 86]
+                            },
+                        );
+                    }
+                    let ecx = re[0] + re[2] * 0.5;
+                    let ecy = re[1] + re[3] * 0.5;
+                    let ecol = if is_editing_this {
+                        [165, 250, 190, 255]
+                    } else if e_hov {
+                        [224, 240, 255, 255]
+                    } else {
+                        [186, 196, 214, 150]
+                    };
+                    // Crisp diagonal pencil stroke + nib
+                    draw_segment(dst, cw, ch, ecx - 3.2, ecy + 3.2, ecx + 2.6, ecy - 2.6, 0.85, ecol);
+                    draw_segment(dst, cw, ch, ecx + 1.4, ecy - 3.4, ecx + 3.4, ecy - 1.4, 0.75, ecol);
+                    draw_segment(dst, cw, ch, ecx - 3.6, ecy + 3.6, ecx - 1.8, ecy + 3.2, 0.75, ecol);
+
                     // Delete `x` button on right
-                    let rd = cal_rem_del_rect(vi);
+                    let rd = cal_rem_del_rect(vi, has_scroll);
                     let d_hov = hover == CalendarHit::ReminderDelete(real_idx);
                     if d_hov {
                         fill_rrect(dst, cw, ch, rd[0], rd[1], rd[2], rd[3], 6.0, [255, 69, 58, 96]);
@@ -6493,12 +6939,33 @@ pub unsafe fn render_calendar_popup(
                     draw_segment(dst, cw, ch, dcx - 3.0, dcy - 3.0, dcx + 3.0, dcy + 3.0, 0.8, xcol);
                     draw_segment(dst, cw, ch, dcx + 3.0, dcy - 3.0, dcx - 3.0, dcy + 3.0, 0.8, xcol);
                 }
+
+                // Sleek right-edge scrollbar track + proportional thumb when > 3 notes
+                if has_scroll {
+                    let track_x = 318.0f32;
+                    let track_y = 351.0f32;
+                    let track_h = 68.0f32;
+                    fill_rrect(dst, cw, ch, track_x, track_y, 4.0, track_h, 2.0, [255, 255, 255, 18]);
+                    let thumb_h = ((3.0 / rems.len() as f32) * track_h).clamp(16.0, track_h);
+                    let frac = if max_scroll > 0 {
+                        scroll as f32 / max_scroll as f32
+                    } else {
+                        0.0
+                    };
+                    let thumb_y = track_y + frac * (track_h - thumb_h);
+                    fill_rrect(dst, cw, ch, track_x, thumb_y, 4.0, thumb_h, 2.0, [172, 198, 236, 175]);
+                }
             }
 
-            // Always-visible Add Reminder bar + Quick Time Offset Chip (`y = 424..448`)
+            // Always-visible Add/Edit Reminder bar + Clock Time Picker button + `>`/`✓` Send button (`y = 424..448`)
             let nb = cal_add_box_rect();
+            let editing_existing = editing_note_id.is_some();
             let nb_bg = if note_editing {
-                [10, 132, 255, 42]
+                if editing_existing {
+                    [48, 209, 88, 38]
+                } else {
+                    [10, 132, 255, 42]
+                }
             } else if hover == CalendarHit::NoteBox {
                 [255, 255, 255, 24]
             } else {
@@ -6515,18 +6982,53 @@ pub unsafe fn render_calendar_popup(
                     nb[2] - 12.0,
                     1.5,
                     0.75,
-                    [48, 168, 255, 235],
+                    if editing_existing {
+                        [58, 222, 108, 235]
+                    } else {
+                        [48, 168, 255, 235]
+                    },
                 );
-                let display = format!("{note_draft}|");
+                let max_in_w = nb[2] as i32 - 16;
+                let full_disp = if note_select_all {
+                    note_draft.to_string()
+                } else {
+                    format!("{note_draft}|")
+                };
+                // Slide tail into view when typing long text so the caret `|` is always visible!
+                let mut visible_disp = full_disp.as_str();
+                if text.measure(text.font_reg_11, visible_disp).0 > max_in_w {
+                    for (byte_i, _) in full_disp.char_indices() {
+                        let tail = &full_disp[byte_i..];
+                        if text.measure(text.font_reg_11, tail).0 <= max_in_w {
+                            visible_disp = tail;
+                            break;
+                        }
+                    }
+                }
+                if note_select_all && !visible_disp.is_empty() {
+                    let sel_w = (text.measure(text.font_reg_11, visible_disp).0 as f32 + 4.0)
+                        .min(nb[2] - 12.0);
+                    fill_rrect(
+                        dst,
+                        cw,
+                        ch,
+                        nb[0] + 6.0,
+                        nb[1] + 3.0,
+                        sel_w,
+                        nb[3] - 7.0,
+                        4.0,
+                        [10, 132, 255, 135],
+                    );
+                }
                 text.draw_clipped(
                     dst,
                     cw,
                     ch,
                     text.font_reg_11,
-                    &display,
+                    visible_disp,
                     nb[0] as i32 + 8,
                     nb[1] as i32 + 4,
-                    nb[2] as i32 - 16,
+                    max_in_w,
                     [248, 250, 255, 255],
                 );
             } else {
@@ -6535,7 +7037,7 @@ pub unsafe fn render_calendar_popup(
                     cw,
                     ch,
                     text.font_reg_11,
-                    "+ Add reminder (e.g. 2:30pm Call)...",
+                    "+ Add reminder...",
                     nb[0] as i32 + 8,
                     nb[1] as i32 + 4,
                     nb[2] as i32 - 14,
@@ -6543,9 +7045,10 @@ pub unsafe fn render_calendar_popup(
                 );
             }
 
+            // Clock Icon / Chosen Time button (`x = 242..290`)
             let tc = cal_time_chip_rect();
             let tc_hov = hover == CalendarHit::ReminderTimeChip;
-            let tc_active = quick_time_chip > 0;
+            let tc_active = picked_time.is_some() || time_picker_open;
             let tc_bg = if tc_active {
                 if tc_hov {
                     [30, 148, 255, 235]
@@ -6558,26 +7061,75 @@ pub unsafe fn render_calendar_popup(
                 [255, 255, 255, 15]
             };
             fill_rrect(dst, cw, ch, tc[0], tc[1], tc[2], tc[3], 7.0, tc_bg);
-            let tc_lbl = match quick_time_chip {
-                1 => "+15m",
-                2 => "+30m",
-                3 => "+1h",
-                _ => "Time",
-            };
-            text.draw_centered(
-                dst,
-                cw,
-                ch,
-                text.font_small_10,
-                tc_lbl,
-                tc[0] + tc[2] * 0.5,
-                tc[1] as i32 + 5,
-                if tc_active {
-                    [255, 255, 255, 255]
+            if let Some((hh, mm)) = picked_time {
+                let lbl = if clock_fmt.use_24h {
+                    format!("{hh:02}:{mm:02}")
                 } else {
-                    [194, 206, 226, 210]
-                },
-            );
+                    let h12 = match hh % 12 {
+                        0 => 12,
+                        v => v,
+                    };
+                    let suf = if hh >= 12 { "p" } else { "a" };
+                    format!("{h12}:{mm:02}{suf}")
+                };
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &lbl,
+                    tc[0] + tc[2] * 0.5,
+                    tc[1] as i32 + 5,
+                    [255, 255, 255, 255],
+                );
+            } else {
+                // Crisp vector Clock icon (ring + 12-to-3 hands)
+                let ccx = tc[0] + tc[2] * 0.5;
+                let ccy = tc[1] + tc[3] * 0.5;
+                let ccol = if tc_active || tc_hov {
+                    [248, 251, 255, 245]
+                } else {
+                    [196, 208, 228, 215]
+                };
+                draw_arc(dst, cw, ch, ccx, ccy, 5.2, 0.72, 0.0, 2.0 * PI, ccol);
+                draw_segment(dst, cw, ch, ccx, ccy, ccx, ccy - 3.0, 0.72, ccol);
+                draw_segment(dst, cw, ch, ccx, ccy, ccx + 2.4, ccy + 1.0, 0.72, ccol);
+            }
+
+            // Small `>` Send button (or green `✓` Save when editing an existing note, `x = 294..322`)
+            let sb = cal_note_send_rect();
+            let sb_hov = hover == CalendarHit::NoteSend;
+            let has_draft = !note_draft.trim().is_empty();
+            let sb_bg = if has_draft {
+                if editing_existing {
+                    if sb_hov { [58, 222, 108, 245] } else { [42, 188, 86, 215] }
+                } else if sb_hov {
+                    [38, 158, 255, 245]
+                } else {
+                    [10, 132, 255, 205]
+                }
+            } else if sb_hov {
+                [255, 255, 255, 30]
+            } else {
+                [255, 255, 255, 14]
+            };
+            fill_rrect(dst, cw, ch, sb[0], sb[1], sb[2], sb[3], 7.0, sb_bg);
+            let scx = sb[0] + sb[2] * 0.5;
+            let scy = sb[1] + sb[3] * 0.5;
+            let scol = if has_draft {
+                [255, 255, 255, 255]
+            } else if sb_hov {
+                [235, 242, 252, 225]
+            } else {
+                [186, 198, 218, 175]
+            };
+            if editing_existing {
+                draw_segment(dst, cw, ch, scx - 3.4, scy + 0.2, scx - 0.8, scy + 3.0, 0.95, scol);
+                draw_segment(dst, cw, ch, scx - 0.8, scy + 3.0, scx + 3.8, scy - 2.8, 0.95, scol);
+            } else {
+                draw_segment(dst, cw, ch, scx - 2.0, scy - 3.8, scx + 2.4, scy, 0.9, scol);
+                draw_segment(dst, cw, ch, scx + 2.4, scy, scx - 2.0, scy + 3.8, 0.9, scol);
+            }
 
             // 7. Compact Custom-Time Focus Strip (`y = 464..524`, height 60 — down from 102!)
             fill_rrect(dst, cw, ch, 24.0, 464.0, 308.0, 60.0, 14.0, [255, 255, 255, 16]);

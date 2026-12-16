@@ -1,4 +1,4 @@
-# Lucent Rust
+# <img src="assets/lucent.png" width="48" height="48" align="center" alt=""> Lucent Rust
 
 An ultra-lightweight, pure-Rust **Liquid Glass** floating dock and Quick Control Center for Windows 11.
 

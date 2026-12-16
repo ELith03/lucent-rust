@@ -5807,10 +5807,10 @@ fn cal_note_view_back_rect() -> [f32; 4] {
     [276.0, 399.0, 42.0, 17.0]
 }
 fn cal_add_box_rect() -> [f32; 4] {
-    [34.0, 424.0, 204.0, 24.0]
+    [34.0, 424.0, 192.0, 24.0]
 }
 fn cal_time_chip_rect() -> [f32; 4] {
-    [242.0, 424.0, 48.0, 24.0]
+    [230.0, 424.0, 60.0, 24.0]
 }
 fn cal_note_send_rect() -> [f32; 4] {
     [294.0, 424.0, 28.0, 24.0]
@@ -6836,7 +6836,7 @@ pub unsafe fn render_calendar_popup(
                     if let Some(hm) = rem.time_hm {
                         let tm_lbl = format_hm(hm, clock_fmt.use_24h);
                         let (tw, _) = text.measure(text.font_small_10, &tm_lbl);
-                        let bw = (tw as f32 + 10.0).clamp(36.0, 62.0);
+                        let bw = (tw as f32 + 10.0).clamp(36.0, 68.0);
                         let bx = rr[0] + 22.0;
                         let by = rr[1] + 3.0;
                         fill_rrect(
@@ -7045,7 +7045,7 @@ pub unsafe fn render_calendar_popup(
                 );
             }
 
-            // Clock Icon / Chosen Time button (`x = 242..290`)
+            // Clock Icon / Chosen Time button (`x = 230..290`, fits full "12:48 PM" cleanly!)
             let tc = cal_time_chip_rect();
             let tc_hov = hover == CalendarHit::ReminderTimeChip;
             let tc_active = picked_time.is_some() || time_picker_open;
@@ -7061,17 +7061,8 @@ pub unsafe fn render_calendar_popup(
                 [255, 255, 255, 15]
             };
             fill_rrect(dst, cw, ch, tc[0], tc[1], tc[2], tc[3], 7.0, tc_bg);
-            if let Some((hh, mm)) = picked_time {
-                let lbl = if clock_fmt.use_24h {
-                    format!("{hh:02}:{mm:02}")
-                } else {
-                    let h12 = match hh % 12 {
-                        0 => 12,
-                        v => v,
-                    };
-                    let suf = if hh >= 12 { "p" } else { "a" };
-                    format!("{h12}:{mm:02}{suf}")
-                };
+            if let Some(hm) = picked_time {
+                let lbl = format_hm(hm, clock_fmt.use_24h);
                 text.draw_centered(
                     dst,
                     cw,

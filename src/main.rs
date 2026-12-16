@@ -4616,7 +4616,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                 if app.calendar_page != CalendarPage::Main {
                     return;
                 }
-                if (424..=450).contains(&local_y) && (240..=292).contains(&local_x) {
+                if (424..=450).contains(&local_y) && (228..=292).contains(&local_x) {
                     // Quick ±5 min scroll right on the Clock icon button!
                     app.adjust_picked_time(if delta > 0 { 5 } else { -5 });
                     app.redraw_calendar(None);

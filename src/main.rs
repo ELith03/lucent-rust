@@ -2401,6 +2401,7 @@ impl DockApp {
         self.last_tray_close = Instant::now();
         ShowWindow(self.tray_hwnd, SW_HIDE);
         self.tray_dib.destroy();
+        self.tray_entries.clear();
         self.maybe_clear_popup_cache();
         self.redraw_dock();
     }

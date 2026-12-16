@@ -2548,10 +2548,20 @@ pub unsafe fn render_tray_popup(
             );
         }
 
-        if let Some(icon) = icons.get_or_extract(&entry.exe_path, &entry.exe_path, null_mut()) {
+        let icon = entry.icon.as_ref().or_else(|| {
+            icons.get_or_extract(&entry.exe_path, &entry.exe_path, null_mut())
+        });
+        if let Some(icon) = icon {
             blit_icon_scaled(dst, cw, ch, icon, cx + 9.0, cy + 9.0, 24.0);
         } else {
-            fill_rrect(dst, cw, ch, cx + 9.0, cy + 9.0, 24.0, 24.0, 6.0, [95, 140, 220, 200]);
+            fill_rrect(dst, cw, ch, cx + 9.0, cy + 9.0, 24.0, 24.0, 6.0, [120, 132, 150, 100]);
+            if let Some(initial) = entry.name.chars().find(|c| c.is_alphanumeric()) {
+                let mut label = [0; 4];
+                text.draw_centered(
+                    dst, cw, ch, text.font_small_10, initial.encode_utf8(&mut label),
+                    cx + 21.0, (cy + 15.0) as i32, [245, 246, 250, 230],
+                );
+            }
         }
     }
 
@@ -5245,11 +5255,11 @@ pub unsafe fn render_control_popup(
     let mr = ctrl_more_rect();
     let m_hov = hover == ControlHit::More;
     let m_bg = if expanded {
-        if m_hov { [10, 140, 255, 118] } else { [10, 132, 255, 88] }
+        if m_hov { [52, 134, 196, 118] } else { [52, 126, 196, 88] }
     } else if m_hov {
-        [255, 255, 255, 30]
+        [226, 230, 237, 30]
     } else {
-        [255, 255, 255, 16]
+        [226, 230, 237, 16]
     };
     fill_rrect(dst, cw, ch, mr[0], mr[1], mr[2], mr[3], 13.0, m_bg);
     fill_rrect(
@@ -5262,9 +5272,9 @@ pub unsafe fn render_control_popup(
         1.0,
         0.5,
         if expanded {
-            [140, 208, 255, 140]
+            [159, 197, 227, 140]
         } else {
-            [255, 255, 255, if m_hov { 64 } else { 36 }]
+            [226, 230, 237, if m_hov { 64 } else { 36 }]
         },
     );
     let mcol = if expanded {

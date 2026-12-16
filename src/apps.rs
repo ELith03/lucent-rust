@@ -54,6 +54,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod taskbar_pins;
+mod tray_icons;
 
 pub fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -1686,6 +1687,7 @@ pub fn filter_search<'a>(index: &'a [SearchEntry], query: &str, max_results: usi
 pub struct TrayEntry {
     pub name: String,
     pub exe_path: String,
+    pub icon: Option<IconRgba>,
     pub pids: Vec<u32>,
 }
 
@@ -1761,7 +1763,8 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
 
     // 2. Match against HKCU\Control Panel\NotifyIconSettings
     let mut out: Vec<TrayEntry> = Vec::new();
-    let mut seen_leaf: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_leaf: HashMap<String, usize> = HashMap::new();
+    let decoder = tray_icons::Decoder::new();
     unsafe {
         let root_path = wide(r"Control Panel\NotifyIconSettings");
         let mut root: HKEY = null_mut();
@@ -1804,7 +1807,12 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                         continue;
                     }
                     if let Some(pids) = running.get(&leaf) {
-                        if seen_leaf.insert(leaf.clone()) {
+                        if let Some(&slot) = seen_leaf.get(&leaf) {
+                            if out[slot].icon.is_none() {
+                                out[slot].icon = decoder.as_ref()
+                                    .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()));
+                            }
+                        } else {
                             let mut resolved = String::new();
                             for &pid in pids {
                                 let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -1832,9 +1840,13 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                                 .filter(|t| t.len() >= 3)
                                 .map(|t| t.lines().next().unwrap_or(&t).trim().to_string())
                                 .unwrap_or_else(|| friendly_name_from_path(&exe_path, &leaf));
+                            let icon = decoder.as_ref()
+                                .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()));
+                            seen_leaf.insert(leaf, out.len());
                             out.push(TrayEntry {
                                 name: tip,
                                 exe_path,
+                                icon,
                                 pids: pids.clone(),
                             });
                         }

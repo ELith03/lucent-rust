@@ -2115,6 +2115,10 @@ pub struct DockSettings {
     pub opt_trim_ram: bool,        // Selectively trim idle background working sets (60s cooldown)
     pub opt_auto_restore: bool,    // Automatically restore Eco-throttled apps on foreground focus
     pub opt_clean_temp: bool,      // Opt-in: remove >24h old unlocked files from %TEMP%
+    pub opt_auto_eco_battery: bool, // Opt-in: auto Eco-throttle idle background apps when on battery
+    pub opt_auto_boost_fullscreen: bool, // Opt-in: auto Eco-throttle idle background apps in fullscreen
+    pub glass_theme: u8,           // 0=Obsidian, 1=Midnight, 2=Emerald, 3=Frosted Graphite, 4=Windows Accent
+    pub monitor_mode: u8,          // 0=Primary, 1=Follow Cursor, 2+=Fixed Monitor (idx = mode - 2)
 }
 
 impl Default for DockSettings {
@@ -2141,6 +2145,10 @@ impl Default for DockSettings {
             opt_trim_ram: true,
             opt_auto_restore: true,
             opt_clean_temp: false,
+            opt_auto_eco_battery: false,
+            opt_auto_boost_fullscreen: false,
+            glass_theme: 0,
+            monitor_mode: 0,
         }
     }
 }
@@ -2213,6 +2221,22 @@ pub fn load_dock_settings() -> DockSettings {
                     s.opt_auto_restore = parse_bool_pref(val);
                 } else if let Some(val) = line.strip_prefix("opt_clean_temp=") {
                     s.opt_clean_temp = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_auto_eco_battery=") {
+                    s.opt_auto_eco_battery = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("opt_auto_boost_fullscreen=") {
+                    s.opt_auto_boost_fullscreen = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("glass_theme=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if n <= 4 {
+                            s.glass_theme = n;
+                        }
+                    }
+                } else if let Some(val) = line.strip_prefix("monitor_mode=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if n <= 17 {
+                            s.monitor_mode = n;
+                        }
+                    }
                 }
             }
         }
@@ -2229,7 +2253,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2251,6 +2275,10 @@ pub fn save_dock_settings(s: &DockSettings) {
                 b(s.opt_trim_ram),
                 b(s.opt_auto_restore),
                 b(s.opt_clean_temp),
+                b(s.opt_auto_eco_battery),
+                b(s.opt_auto_boost_fullscreen),
+                s.glass_theme.min(4),
+                s.monitor_mode.min(17),
             ),
         );
     }

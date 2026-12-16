@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -21,6 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 
 use crate::aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota};
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
+use crate::audio_mixer::AudioMixerSnapshot;
 use crate::calendar::{
     build_month_grid, date_diff_label, format_hm, month_full_name, month_short_name,
     weekday_full_name, CalendarNotes, FocusTimer, ReminderItem, Ymd,
@@ -30,7 +32,7 @@ use crate::optimizer::{MemHealth, OptSortBy, OptimizeOptions, PowerMode, TopAppE
 use crate::osd::OsdKind;
 use crate::screentime::{format_duration_short, AppUsageRow};
 use crate::speedtest::{SpeedPhase, SpeedTestSnapshot};
-use crate::sysinfo::{BtDevice, ClockFormat, SysSnapshot, WifiNetwork};
+use crate::sysinfo::{BtDevice, ClockFormat, NetSpeedSample, SysSnapshot, WifiNetwork};
 
 // Lucent design constants (96 DPI logical pixels)
 pub const PILL_HEIGHT: i32 = 50;
@@ -918,7 +920,34 @@ fn fill_rrect(
     }
 }
 
-type GlassCacheKey = (i32, i32, u32, u32, u32, u32, u32, u32, u32);
+static GLASS_THEME_PACKED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the global Liquid-Glass theme (`0=Obsidian`, `1=Midnight`, `2=Emerald`,
+/// `3=Frosted Graphite`, `4=Windows Accent`) and invalidates cached glass panels on change.
+pub fn set_glass_theme(theme: u8, accent_rgb: [u8; 3]) {
+    let packed = ((theme.min(4) as u32) << 24)
+        | ((accent_rgb[0] as u32) << 16)
+        | ((accent_rgb[1] as u32) << 8)
+        | (accent_rgb[2] as u32);
+    let prev = GLASS_THEME_PACKED.swap(packed, Ordering::Relaxed);
+    if prev != packed {
+        DOCK_GLASS_CACHE.with(|c| *c.borrow_mut() = None);
+        clear_popup_glass_cache();
+        clear_osd_glass_cache();
+        clear_media_glass_cache();
+    }
+}
+
+fn current_glass_theme() -> (u8, [u8; 3], u32) {
+    let p = GLASS_THEME_PACKED.load(Ordering::Relaxed);
+    (
+        ((p >> 24) & 0xFF) as u8,
+        [((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8],
+        p,
+    )
+}
+
+type GlassCacheKey = (i32, i32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 struct GlassPanelCache {
     key: GlassCacheKey,
@@ -977,6 +1006,7 @@ fn blit_cached_liquid_glass_panel(
     if need == 0 || dst.len() < need {
         return;
     }
+    let (_, _, theme_packed) = current_glass_theme();
     let key: GlassCacheKey = (
         pw,
         ph,
@@ -987,6 +1017,7 @@ fn blit_cached_liquid_glass_panel(
         radius.to_bits(),
         surface_alpha.to_bits(),
         s.to_bits(),
+        theme_packed,
     );
     cache_slot.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -1054,15 +1085,59 @@ fn draw_liquid_glass_panel(
     let rim_hi = 1.9 * scale;
     let rim_lo = 0.4 * scale;
 
+    let (theme_id, acc_rgb, _) = current_glass_theme();
+    let (top_rgb, bot_rgb, rim_mid, rim_end) = match theme_id {
+        1 => (
+            // Midnight Blue
+            [22.0f32, 36.0, 62.0],
+            [11.0f32, 18.0, 34.0],
+            [120.0f32, 200.0, 255.0],
+            [168.0f32, 224.0, 255.0],
+        ),
+        2 => (
+            // Emerald Slate
+            [19.0f32, 44.0, 40.0],
+            [10.0f32, 23.0, 21.0],
+            [112.0f32, 240.0, 198.0],
+            [188.0f32, 252.0, 222.0],
+        ),
+        3 => (
+            // Frosted Graphite (lighter frosted silver-slate; preserves crisp light-text contrast)
+            [64.0f32, 70.0, 82.0],
+            [40.0f32, 45.0, 54.0],
+            [215.0f32, 230.0, 255.0],
+            [255.0f32, 244.0, 220.0],
+        ),
+        4 => {
+            // Windows DWM Accent Tint
+            let ar = acc_rgb[0] as f32;
+            let ag = acc_rgb[1] as f32;
+            let ab = acc_rgb[2] as f32;
+            (
+                [lerp(30.0, ar, 0.28), lerp(32.0, ag, 0.28), lerp(38.0, ab, 0.28)],
+                [lerp(16.0, ar, 0.19), lerp(18.0, ag, 0.19), lerp(22.0, ab, 0.19)],
+                [lerp(180.0, ar, 0.55), lerp(200.0, ag, 0.55), lerp(220.0, ab, 0.55)],
+                [lerp(220.0, ar, 0.45), lerp(225.0, ag, 0.45), lerp(235.0, ab, 0.45)],
+            )
+        }
+        _ => (
+            // Obsidian Dark (default)
+            [34.0f32, 36.0, 44.0],
+            [18.0f32, 19.0, 24.0],
+            [155.0f32, 215.0, 255.0],
+            [255.0f32, 215.0, 155.0],
+        ),
+    };
+
     for py in y0..=y1 {
         let row = (py * cw * 4) as usize;
         let yf = py as f32 + 0.5;
         let dy = yf - cy;
         let dy_sh = dy - sh_off;
         let vt = clamp01((yf - y) * inv_h);
-        let base_r = lerp(34.0, 18.0, vt);
-        let base_g = lerp(36.0, 19.0, vt);
-        let base_b = lerp(44.0, 24.0, vt);
+        let base_r = lerp(top_rgb[0], bot_rgb[0], vt);
+        let base_g = lerp(top_rgb[1], bot_rgb[1], vt);
+        let base_b = lerp(top_rgb[2], bot_rgb[2], vt);
         let top_gloss = smoothstep(0.42, 0.0, vt) * 0.09;
         let gloss_r = lerp(base_r, 255.0, top_gloss);
         let gloss_g = lerp(base_g, 255.0, top_gloss);
@@ -1111,9 +1186,9 @@ fn draw_liquid_glass_panel(
                 } else {
                     let t = (diag - 0.45) / 0.55;
                     (
-                        lerp(155.0, 255.0, t),
-                        lerp(215.0, 215.0, t),
-                        lerp(255.0, 155.0, t),
+                        lerp(rim_mid[0], rim_end[0], t),
+                        lerp(rim_mid[1], rim_end[1], t),
+                        lerp(rim_mid[2], rim_end[2], t),
                         lerp(0.24, 0.30, t),
                     )
                 };
@@ -2614,6 +2689,7 @@ pub enum PowerHit {
     Brightness,
     EnergySaver,
     NightLight,
+    KeepAwake,
     Sleep,
     Lock,
     Hibernate,
@@ -2634,17 +2710,18 @@ fn power_brightness_track_rect() -> [f32; 4] {
     [c[0] + 38.0, c[1] + 15.0, c[2] - 84.0, 8.0]
 }
 
-fn power_quick_toggle_rects() -> [(PowerHit, [f32; 4]); 2] {
+fn power_quick_toggle_rects() -> [(PowerHit, [f32; 4]); 3] {
     let px = POWER_PAD as f32;
     let py = POWER_PAD as f32;
     let pw = (POWER_W - POWER_PAD * 2) as f32;
-    let gap = 8.0;
-    let w = (pw - 28.0 - gap) * 0.5;
+    let gap = 6.0;
+    let w = (pw - 28.0 - gap * 2.0) / 3.0;
     let y = py + 144.0;
     let h = 40.0;
     [
         (PowerHit::EnergySaver, [px + 14.0, y, w, h]),
         (PowerHit::NightLight, [px + 14.0 + w + gap, y, w, h]),
+        (PowerHit::KeepAwake, [px + 14.0 + (w + gap) * 2.0, y, w, h]),
     ]
 }
 
@@ -2942,6 +3019,8 @@ pub unsafe fn render_power_popup(
     sys: &SysSnapshot,
     hover: PowerHit,
     confirm: Option<PowerHit>,
+    keep_awake_active: bool,
+    keep_awake_label: &str,
     text: &TextPainter,
 ) {
     let cw = POWER_W;
@@ -3144,12 +3223,13 @@ pub unsafe fn render_power_popup(
         [236, 240, 248, 225],
     );
 
-    // 2c. Energy Saver & Night Light Quick Toggle Pills
+    // 2c. Energy Saver, Night Light & Keep Awake ("Caffeine") Quick Toggle Pills
     for (hit, r) in power_quick_toggle_rects() {
         let is_hov = hover == hit;
         let active = match hit {
             PowerHit::EnergySaver => sys.energy_saver,
             PowerHit::NightLight => sys.night_light,
+            PowerHit::KeepAwake => keep_awake_active,
             _ => false,
         };
         let (bg, border, icon_col, label) = match hit {
@@ -3163,7 +3243,7 @@ pub unsafe fn render_power_popup(
                 },
                 if active { [112, 242, 146, 130] } else { [255, 255, 255, if is_hov { 62 } else { 34 }] },
                 if active { [130, 248, 160, 255] } else { [224, 232, 244, 225] },
-                "Energy saver",
+                "Eco Saver",
             ),
             PowerHit::NightLight => (
                 if active {
@@ -3175,44 +3255,64 @@ pub unsafe fn render_power_popup(
                 },
                 if active { [255, 212, 120, 140] } else { [255, 255, 255, if is_hov { 62 } else { 34 }] },
                 if active { [255, 214, 108, 255] } else { [224, 232, 244, 225] },
-                "Night light",
+                "Night Light",
+            ),
+            PowerHit::KeepAwake => (
+                if active {
+                    if is_hov { [255, 204, 48, 96] } else { [245, 186, 36, 72] }
+                } else if is_hov {
+                    [255, 255, 255, 28]
+                } else {
+                    [255, 255, 255, 16]
+                },
+                if active { [255, 226, 118, 145] } else { [255, 255, 255, if is_hov { 62 } else { 34 }] },
+                if active { [255, 222, 96, 255] } else { [224, 232, 244, 225] },
+                "Keep Awake",
             ),
             _ => ([255, 255, 255, 16], [255, 255, 255, 34], [235, 238, 245, 225], ""),
         };
 
-        fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 12.0, bg);
-        fill_rrect(dst, cw, ch, r[0] + 8.0, r[1], r[2] - 16.0, 1.0, 0.5, border);
+        fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 11.0, bg);
+        fill_rrect(dst, cw, ch, r[0] + 6.0, r[1], r[2] - 12.0, 1.0, 0.5, border);
 
-        let icx = r[0] + 22.0;
+        let icx = r[0] + 15.0;
         let icy = r[1] + r[3] * 0.5;
         match hit {
             PowerHit::EnergySaver => draw_energy_leaf_icon(dst, cw, ch, icx, icy, icon_col),
             PowerHit::NightLight => draw_night_light_icon(dst, cw, ch, icx, icy, icon_col),
+            PowerHit::KeepAwake => draw_keep_awake_icon(dst, cw, ch, icx, icy, icon_col),
             _ => {}
         }
 
-        text.draw(
+        text.draw_clipped(
             dst,
             cw,
             ch,
-            text.font_reg_11,
+            text.font_small_10,
             label,
-            (r[0] + 38.0) as i32,
+            (r[0] + 28.0) as i32,
             (r[1] + 8.0) as i32,
+            (r[2] - 32.0) as i32,
             if active {
                 [252, 253, 255, 255]
             } else {
                 [232, 236, 246, 225]
             },
         );
-        let st_txt = if active { "On" } else { "Off" };
+        let st_txt = if hit == PowerHit::KeepAwake {
+            keep_awake_label
+        } else if active {
+            "On"
+        } else {
+            "Off"
+        };
         text.draw(
             dst,
             cw,
             ch,
             text.font_small_10,
             st_txt,
-            (r[0] + 38.0) as i32,
+            (r[0] + 28.0) as i32,
             (r[1] + 22.0) as i32,
             if active { icon_col } else { [180, 188, 206, 175] },
         );
@@ -3754,6 +3854,7 @@ pub enum ControlPage {
     Wifi,
     Bluetooth,
     SpeedTest,
+    Audio,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3779,7 +3880,7 @@ pub enum ControlHit {
     MediaNext,
     SpeedTest,
     Settings,
-    // Inline Wi-Fi / Bluetooth / Speed Test Sub-Page hits
+    // Inline Wi-Fi / Bluetooth / Speed Test / Audio Mixer Sub-Page hits
     SubBack,
     SubRefresh,
     SubToggle,
@@ -3788,6 +3889,10 @@ pub enum ControlHit {
     WifiPwConnect,
     WifiPwCancel,
     SpeedAction,
+    AudioMicMute,
+    AudioOutput(usize),
+    AudioAppMute(usize),
+    AudioAppSlider(usize),
 }
 
 const CTRL_MEDIA_EXTRA_H: i32 = 64;
@@ -3802,7 +3907,9 @@ pub fn control_popup_size(page: ControlPage, expanded: bool, has_media: bool) ->
             };
             (CTRL_W, base + if has_media { CTRL_MEDIA_EXTRA_H } else { 0 })
         }
-        ControlPage::Wifi | ControlPage::Bluetooth | ControlPage::SpeedTest => (CTRL_W, CTRL_H_SUBPAGE),
+        ControlPage::Wifi | ControlPage::Bluetooth | ControlPage::SpeedTest | ControlPage::Audio => {
+            (CTRL_W, CTRL_H_SUBPAGE)
+        }
     }
 }
 
@@ -3986,6 +4093,43 @@ pub fn control_volume_pct_from_x(x: i32, expanded: bool, has_media: bool) -> u32
     (t * 100.0).round() as u32
 }
 
+fn ctrl_audio_mic_rect() -> [f32; 4] {
+    let px = CTRL_PAD as f32;
+    let py = CTRL_PAD as f32;
+    let pw = (CTRL_W - CTRL_PAD * 2) as f32;
+    [px + pw - 96.0, py + 13.0, 82.0, 26.0]
+}
+
+fn ctrl_audio_out_row_rect(i: usize) -> [f32; 4] {
+    let px = CTRL_PAD as f32;
+    let py = CTRL_PAD as f32;
+    let pw = (CTRL_W - CTRL_PAD * 2) as f32;
+    [px + 14.0, py + 66.0 + (i as f32) * 30.0, pw - 28.0, 27.0]
+}
+
+fn ctrl_audio_app_row_rect(i: usize, out_rows: usize) -> [f32; 4] {
+    let px = CTRL_PAD as f32;
+    let py = CTRL_PAD as f32;
+    let pw = (CTRL_W - CTRL_PAD * 2) as f32;
+    let base_y = py + 66.0 + (out_rows.clamp(1, 3) as f32) * 30.0 + 20.0;
+    [px + 14.0, base_y + (i as f32) * 38.0, pw - 28.0, 34.0]
+}
+
+fn ctrl_audio_app_mute_rect(row: [f32; 4]) -> [f32; 4] {
+    [row[0] + 4.0, row[1] + 12.0, 24.0, 20.0]
+}
+
+fn ctrl_audio_app_track_rect(row: [f32; 4]) -> [f32; 4] {
+    [row[0] + 32.0, row[1] + 20.0, row[2] - 74.0, 6.0]
+}
+
+pub fn audio_app_pct_from_x(x: i32) -> u32 {
+    let dummy_row = [CTRL_PAD as f32 + 14.0, 0.0, (CTRL_W - CTRL_PAD * 2) as f32 - 28.0, 34.0];
+    let tr = ctrl_audio_app_track_rect(dummy_row);
+    let t = ((x as f32 - tr[0]) / tr[2].max(1.0)).clamp(0.0, 1.0);
+    (t * 100.0).round() as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn control_popup_hit_test(
     x: i32,
@@ -3997,10 +4141,42 @@ pub fn control_popup_hit_test(
     item_count: usize,
     scroll: usize,
     wifi_pw_active: bool,
+    audio_out_count: usize,
+    audio_app_count: usize,
 ) -> ControlHit {
     let fx = x as f32;
     let fy = y as f32;
     let in_r = |r: [f32; 4]| fx >= r[0] && fx <= r[0] + r[2] && fy >= r[1] && fy <= r[1] + r[3];
+
+    if page == ControlPage::Audio {
+        if in_r(ctrl_sub_back_rect()) {
+            return ControlHit::SubBack;
+        }
+        if in_r(ctrl_audio_mic_rect()) {
+            return ControlHit::AudioMicMute;
+        }
+        if in_r(ctrl_sub_more_rect()) {
+            return ControlHit::SubMoreSettings;
+        }
+        let n_out = audio_out_count.min(3);
+        for i in 0..n_out {
+            if in_r(ctrl_audio_out_row_rect(i)) {
+                return ControlHit::AudioOutput(i);
+            }
+        }
+        let max_apps = if n_out <= 2 { 4 } else { 3 };
+        let n_app = audio_app_count.min(max_apps);
+        for i in 0..n_app {
+            let row = ctrl_audio_app_row_rect(i, n_out);
+            if in_r(row) {
+                if in_r(ctrl_audio_app_mute_rect(row)) {
+                    return ControlHit::AudioAppMute(i);
+                }
+                return ControlHit::AudioAppSlider(i);
+            }
+        }
+        return ControlHit::None;
+    }
 
     if page == ControlPage::SpeedTest {
         if in_r(ctrl_sub_back_rect()) {
@@ -4115,6 +4291,26 @@ fn draw_energy_leaf_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col
     draw_arc(dst, cw, ch, cx + 0.5, cy + 1.0, 5.2, 0.85, -PI * 0.92, -0.1, col);
     draw_arc(dst, cw, ch, cx - 1.5, cy - 1.5, 5.2, 0.85, 0.12, PI * 0.88, col);
     draw_segment(dst, cw, ch, cx - 4.2, cy + 4.4, cx + 3.0, cy - 2.6, 0.8, col);
+}
+
+fn draw_keep_awake_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
+    // Crisp glowing sun/awake beacon icon
+    draw_arc(dst, cw, ch, cx, cy, 2.8, 0.9, 0.0, PI * 2.0, col);
+    for k in 0..8 {
+        let a = (k as f32) * (PI * 0.25);
+        let (sa, ca) = a.sin_cos();
+        draw_segment(
+            dst,
+            cw,
+            ch,
+            cx + ca * 4.4,
+            cy + sa * 4.4,
+            cx + ca * 6.0,
+            cy + sa * 6.0,
+            0.75,
+            col,
+        );
+    }
 }
 
 fn draw_night_light_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
@@ -4341,6 +4537,8 @@ pub unsafe fn render_control_popup(
     wifi_pw_len: usize,
     speed: &SpeedTestSnapshot,
     media: &MediaSnapshot,
+    audio_mixer: &AudioMixerSnapshot,
+    net_speed: &NetSpeedSample,
     text: &TextPainter,
 ) {
     let has_media = media.has_session;
@@ -4352,6 +4550,267 @@ pub unsafe fn render_control_popup(
 
     // 1. Cached obsidian Liquid-Glass card matching Battery & Power popup
     blit_cached_liquid_glass_panel(&POPUP_GLASS_CACHE, dst, cw, ch, px, py, pw, ph, 20.0, 0.91);
+
+    // 1a-0. Inline Audio Output Switcher, Per-App Volume Mixer & Mic Mute Sub-Page!
+    if page == ControlPage::Audio {
+        let br = ctrl_sub_back_rect();
+        if hover == ControlHit::SubBack {
+            fill_rrect(dst, cw, ch, br[0], br[1], br[2], br[3], 9.0, [255, 255, 255, 28]);
+        }
+        draw_back_arrow_icon(
+            dst,
+            cw,
+            ch,
+            br[0] + br[2] * 0.5,
+            br[1] + br[3] * 0.5,
+            [240, 244, 252, 235],
+        );
+        text.draw(
+            dst,
+            cw,
+            ch,
+            text.font_bold_13,
+            "Audio & Mixer",
+            (br[0] + br[2] + 6.0) as i32,
+            (br[1] + 5.0) as i32,
+            [248, 250, 255, 255],
+        );
+
+        // Mic Mute toggle pill
+        let mr = ctrl_audio_mic_rect();
+        let m_hov = hover == ControlHit::AudioMicMute;
+        let (m_bg, m_fg, m_lbl) = if !audio_mixer.mic_available {
+            ([255, 255, 255, 12], [160, 170, 190, 150], "No Mic")
+        } else if audio_mixer.mic_muted {
+            (
+                if m_hov { [255, 78, 68, 170] } else { [235, 64, 54, 125] },
+                [255, 236, 234, 255],
+                "Mic Muted",
+            )
+        } else {
+            (
+                if m_hov { [54, 214, 102, 130] } else { [46, 184, 88, 86] },
+                [224, 255, 234, 255],
+                "Mic Live",
+            )
+        };
+        fill_rrect(dst, cw, ch, mr[0], mr[1], mr[2], mr[3], 9.0, m_bg);
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            m_lbl,
+            mr[0] + mr[2] * 0.5,
+            (mr[1] + 6.0) as i32,
+            m_fg,
+        );
+        fill_rrect(dst, cw, ch, px + 14.0, py + 45.0, pw - 28.0, 1.0, 0.5, [255, 255, 255, 22]);
+
+        // Output Devices section
+        text.draw(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            "OUTPUT DEVICE",
+            (px + 16.0) as i32,
+            (py + 51.0) as i32,
+            [168, 182, 206, 185],
+        );
+        let n_out = audio_mixer.outputs.len().min(3);
+        if n_out == 0 {
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "No active playback devices detected",
+                (px + 18.0) as i32,
+                (py + 72.0) as i32,
+                [172, 182, 202, 175],
+            );
+        } else {
+            for (i, dev) in audio_mixer.outputs.iter().take(n_out).enumerate() {
+                let r = ctrl_audio_out_row_rect(i);
+                let hov = hover == ControlHit::AudioOutput(i);
+                let bg = if dev.is_default {
+                    if hov { [18, 142, 255, 115] } else { [10, 132, 255, 78] }
+                } else if hov {
+                    [255, 255, 255, 28]
+                } else {
+                    [255, 255, 255, 12]
+                };
+                fill_rrect(dst, cw, ch, r[0], r[1], r[2], r[3], 9.0, bg);
+                // Radio dot
+                let dcx = r[0] + 13.0;
+                let dcy = r[1] + r[3] * 0.5;
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    dcx - 4.0,
+                    dcy - 4.0,
+                    8.0,
+                    8.0,
+                    4.0,
+                    if dev.is_default { [94, 212, 255, 255] } else { [255, 255, 255, 42] },
+                );
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    &dev.name,
+                    (r[0] + 24.0) as i32,
+                    (r[1] + 6.0) as i32,
+                    (r[2] - 74.0) as i32,
+                    if dev.is_default { [252, 254, 255, 255] } else { [218, 226, 240, 225] },
+                );
+                if dev.is_default {
+                    text.draw(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        "Active",
+                        (r[0] + r[2] - 42.0) as i32,
+                        (r[1] + 7.0) as i32,
+                        [142, 218, 255, 240],
+                    );
+                }
+            }
+        }
+
+        // Per-App Volume Mixer section
+        let app_hdr_y = py + 66.0 + (n_out.clamp(1, 3) as f32) * 30.0 + 4.0;
+        text.draw(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            "APP VOLUME MIXER",
+            (px + 16.0) as i32,
+            app_hdr_y as i32,
+            [168, 182, 206, 185],
+        );
+        let max_apps = if n_out <= 2 { 4 } else { 3 };
+        if audio_mixer.apps.is_empty() {
+            text.draw_centered(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "No apps with active audio streams right now",
+                px + pw * 0.5,
+                (app_hdr_y + 28.0) as i32,
+                [168, 178, 198, 175],
+            );
+        } else {
+            for (i, app_s) in audio_mixer.apps.iter().take(max_apps).enumerate() {
+                let r = ctrl_audio_app_row_rect(i, n_out);
+                let hov_m = hover == ControlHit::AudioAppMute(i);
+                let hov_s = hover == ControlHit::AudioAppSlider(i);
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    9.0,
+                    if hov_m || hov_s { [255, 255, 255, 22] } else { [255, 255, 255, 11] },
+                );
+                // App name
+                text.draw_clipped(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &app_s.name,
+                    (r[0] + 32.0) as i32,
+                    (r[1] + 3.0) as i32,
+                    (r[2] - 80.0) as i32,
+                    if app_s.muted { [164, 174, 194, 175] } else { [238, 244, 254, 240] },
+                );
+                // Mute button
+                let mr = ctrl_audio_app_mute_rect(r);
+                if hov_m {
+                    fill_rrect(dst, cw, ch, mr[0], mr[1], mr[2], mr[3], 6.0, [255, 255, 255, 28]);
+                }
+                draw_speaker_icon(
+                    dst,
+                    cw,
+                    ch,
+                    mr[0] + mr[2] * 0.5,
+                    mr[1] + mr[3] * 0.5,
+                    app_s.muted || app_s.volume_pct == 0,
+                    if app_s.muted {
+                        [255, 92, 82, 235]
+                    } else if hov_m {
+                        [255, 255, 255, 255]
+                    } else {
+                        [210, 222, 242, 225]
+                    },
+                );
+                // Slider track
+                let tr = ctrl_audio_app_track_rect(r);
+                fill_rrect(dst, cw, ch, tr[0], tr[1], tr[2], tr[3], 3.0, [255, 255, 255, 26]);
+                let frac = if app_s.muted { 0.0 } else { app_s.volume_pct as f32 / 100.0 };
+                let fw = (tr[2] * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
+                if fw > 0.0 {
+                    fill_rrect(dst, cw, ch, tr[0], tr[1], fw, tr[3], 3.0, [10, 132, 255, 230]);
+                }
+                let kx = tr[0] + tr[2] * frac;
+                let ky = tr[1] + tr[3] * 0.5;
+                let kr = if hov_s { 5.5 } else { 4.5 };
+                fill_rrect(dst, cw, ch, kx - kr, ky - kr, kr * 2.0, kr * 2.0, kr, [248, 250, 255, 255]);
+                // Percentage text
+                let pct_s = if app_s.muted {
+                    "Mute".to_string()
+                } else {
+                    format!("{}%", app_s.volume_pct)
+                };
+                text.draw_centered(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &pct_s,
+                    r[0] + r[2] - 20.0,
+                    (r[1] + 14.0) as i32,
+                    if app_s.muted { [255, 118, 110, 220] } else { [196, 210, 232, 220] },
+                );
+            }
+        }
+
+        // Footer button -> Windows Sound Settings
+        let fm = ctrl_sub_more_rect();
+        let fm_hov = hover == ControlHit::SubMoreSettings;
+        fill_rrect(
+            dst,
+            cw,
+            ch,
+            fm[0],
+            fm[1],
+            fm[2],
+            fm[3],
+            8.0,
+            if fm_hov { [255, 255, 255, 28] } else { [255, 255, 255, 14] },
+        );
+        text.draw_centered(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            "More sound settings",
+            fm[0] + fm[2] * 0.5,
+            (fm[1] + 6.0) as i32,
+            if fm_hov { [255, 255, 255, 255] } else { [204, 214, 232, 220] },
+        );
+        return;
+    }
 
     // 1a. Inline Fast.com-style Pure-Rust Internet Speed Test Page!
     if page == ControlPage::SpeedTest {
@@ -4648,6 +5107,22 @@ pub unsafe fn render_control_popup(
         );
 
         if is_wifi {
+            let net_lbl = format!(
+                "↓{} ↑{}",
+                NetSpeedSample::fmt_rate(net_speed.rx_bytes_per_sec),
+                NetSpeedSample::fmt_rate(net_speed.tx_bytes_per_sec)
+            );
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &net_lbl,
+                (br[0] + br[2] + 54.0) as i32,
+                (br[1] + 8.0) as i32,
+                96,
+                [142, 216, 238, 215],
+            );
             let sp = ctrl_sub_speed_rect();
             if hover == ControlHit::SpeedTest {
                 fill_rrect(dst, cw, ch, sp[0], sp[1], sp[2], sp[3], 9.0, [255, 255, 255, 28]);
@@ -7907,6 +8382,28 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
                 if on { [255, 212, 140, 255] } else { [218, 224, 238, 225] },
             );
         }
+        OsdKind::KeepAwake { ref label } => {
+            let on = !label.ends_with("OFF");
+            draw_keep_awake_icon(
+                dst,
+                cw,
+                ch,
+                icx,
+                icy,
+                if on { [255, 218, 92, 255] } else { [204, 212, 228, 215] },
+            );
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                label,
+                bar_x as i32,
+                icy as i32 - 8,
+                (cw - bar_x as i32 - 14).max(80),
+                if on { [255, 228, 128, 255] } else { [218, 224, 238, 225] },
+            );
+        }
     }
 }
 
@@ -9737,6 +10234,8 @@ pub enum OptHit {
     ToggleTimer,
     ToggleTrim,
     ToggleAutoRestore,
+    ToggleAutoEcoBat,
+    ToggleAutoBoostFs,
     ToggleCleanTemp,
     SettingsDone,
 }
@@ -9784,10 +10283,10 @@ fn opt_restore_rect() -> [f32; 4] {
     [258.0, 444.0, 126.0, 32.0]
 }
 fn opt_setting_row_rect(i: usize) -> [f32; 4] {
-    [24.0, 68.0 + (i as f32) * 64.0, 360.0, 56.0]
+    [24.0, 62.0 + (i as f32) * 53.0, 360.0, 48.0]
 }
 fn opt_settings_done_rect() -> [f32; 4] {
-    [24.0, 456.0, 360.0, 32.0]
+    [24.0, 460.0, 360.0, 32.0]
 }
 
 pub fn optimizer_popup_hit_test(
@@ -9852,6 +10351,8 @@ pub fn optimizer_popup_hit_test(
                 OptHit::ToggleTimer,
                 OptHit::ToggleTrim,
                 OptHit::ToggleAutoRestore,
+                OptHit::ToggleAutoEcoBat,
+                OptHit::ToggleAutoBoostFs,
                 OptHit::ToggleCleanTemp,
             ];
             for (i, h) in hits.iter().enumerate() {
@@ -9873,6 +10374,7 @@ pub unsafe fn render_optimizer_popup(
     page: OptPage,
     cpu_pct: u32,
     mem: &MemHealth,
+    net: &NetSpeedSample,
     power_actual: PowerMode,
     power_effective: PowerMode,
     energy_saver: bool,
@@ -9881,6 +10383,8 @@ pub unsafe fn render_optimizer_popup(
     throttled_apps: usize,
     opts: &OptimizeOptions,
     auto_restore: bool,
+    auto_eco_battery: bool,
+    auto_boost_fullscreen: bool,
     status_msg: &str,
     status_is_result: bool,
     hover: OptHit,
@@ -10098,6 +10602,23 @@ pub unsafe fn render_optimizer_popup(
                 34,
                 188,
                 [242, 246, 255, 245],
+            );
+
+            let net_txt = format!(
+                "Net ↓{} ↑{}",
+                NetSpeedSample::fmt_rate(net.rx_bytes_per_sec),
+                NetSpeedSample::fmt_rate(net.tx_bytes_per_sec)
+            );
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &net_txt,
+                174,
+                189,
+                130,
+                [142, 218, 240, 215],
             );
 
             for (hit_k, r, lbl, active) in [
@@ -10417,25 +10938,37 @@ pub unsafe fn render_optimizer_popup(
                 (
                     OptHit::ToggleTimer,
                     "Suppress Background Timer Spam",
-                    "Cuts 1ms timer wakeups (respects self-managed audio/GPU)",
+                    "Cuts 1ms timer wakeups (respects audio/GPU apps)",
                     opts.timer_throttle,
                 ),
                 (
                     OptHit::ToggleTrim,
                     "Selective Idle RAM Trim (60s cooldown)",
-                    "Nudges cold background heaps to compress; never kills apps",
+                    "Compresses cold background heaps; never kills apps",
                     opts.trim_ram,
                 ),
                 (
                     OptHit::ToggleAutoRestore,
                     "Auto-Restore on Focus",
-                    "Immediately restores saved speed when switching back",
+                    "Restores saved speed the instant you switch back",
                     auto_restore,
+                ),
+                (
+                    OptHit::ToggleAutoEcoBat,
+                    "Auto-Eco on Battery (Smart)",
+                    "Eco-throttles idle bg apps on battery; restores on AC",
+                    auto_eco_battery,
+                ),
+                (
+                    OptHit::ToggleAutoBoostFs,
+                    "Auto-Boost in Fullscreen (Smart)",
+                    "Eco-throttles idle bg apps in fullscreen games/apps",
+                    auto_boost_fullscreen,
                 ),
                 (
                     OptHit::ToggleCleanTemp,
                     "Clean Old %TEMP% Files (>24h)",
-                    "Opt-in disk cleanup; skips active or locked temp files",
+                    "Opt-in disk cleanup; skips active or locked files",
                     opts.clean_temp,
                 ),
             ];
@@ -10450,14 +10983,14 @@ pub unsafe fn render_optimizer_popup(
                     r[1],
                     r[2],
                     r[3],
-                    12.0,
+                    11.0,
                     if hov { [255, 255, 255, 24] } else { [255, 255, 255, 14] },
                 );
-                text.draw(dst, cw, ch, text.font_semi_12, title, r[0] as i32 + 12, r[1] as i32 + 9, [244, 248, 255, 248]);
-                text.draw_clipped(dst, cw, ch, text.font_small_10, desc, r[0] as i32 + 12, r[1] as i32 + 30, 286, [172, 184, 206, 205]);
+                text.draw(dst, cw, ch, text.font_semi_12, title, r[0] as i32 + 12, r[1] as i32 + 6, [244, 248, 255, 248]);
+                text.draw_clipped(dst, cw, ch, text.font_small_10, desc, r[0] as i32 + 12, r[1] as i32 + 25, 286, [172, 184, 206, 205]);
                 // Pill switch on right
                 let sw_x = r[0] + r[2] - 46.0;
-                let sw_y = r[1] + 18.0;
+                let sw_y = r[1] + 15.0;
                 fill_rrect(
                     dst,
                     cw,
@@ -10480,7 +11013,7 @@ pub unsafe fn render_optimizer_popup(
                 text.font_small_10,
                 "All optimizations run at standard user privilege · Zero UAC",
                 cw as f32 * 0.5,
-                404,
+                439,
                 [156, 170, 196, 185],
             );
 

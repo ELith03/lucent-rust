@@ -2,6 +2,7 @@
 
 mod aimonitor;
 mod apps;
+mod audio_mixer;
 mod autostart;
 mod calendar;
 mod media;
@@ -13,6 +14,7 @@ mod speedtest;
 mod spring;
 mod sysinfo;
 mod taskbar;
+mod updater;
 mod winkey;
 
 use std::cell::RefCell;
@@ -25,6 +27,7 @@ use std::time::Instant;
 
 use aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota, QuotaBar};
 use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
+use audio_mixer::AudioMixerSnapshot;
 use calendar::{
     add_minutes_to_datetime, build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer,
     ReminderItem, Ymd,
@@ -35,27 +38,30 @@ use optimizer::{
 };
 use osd::{OsdKind, OsdState};
 use render::{
-    ai_max_scroll, ai_popup_hit_test, brightness_pct_from_x, calendar_popup_hit_test,
-    clock_w_for_format, corner_clock_size,
-    control_popup_hit_test, control_popup_size, control_volume_pct_from_x, launcher_hit_test,
-    magnify_scale, media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x,
-    optimizer_popup_hit_test, power_popup_hit_test,
-    preview_close_hit, reminder_popup_hit_test, render_ai_popup, render_calendar_popup,
-    render_control_popup, render_corner_clock, render_dock, render_launcher, render_media_pill,
-    render_optimizer_popup, render_osd_popup, render_power_popup, render_preview_header,
-    render_reminder_popup, render_scale, render_tray_popup, render_usage_popup,
-    render_winlist_popup, scale_px, set_render_scale, tray_popup_hit_test, tray_popup_size,
-    usage_popup_hit_test, winlist_popup_hit_test, winlist_popup_size, AiHit, AiPage, CalendarHit,
-    CalendarPage, ControlHit, ControlPage, DockHit, DockMetrics, GrokField, LauncherHit,
-    MediaPillHit, OptHit, OptPage, PowerHit, ReminderPopupHit, TextPainter, UsageHit, WinListHit,
-    AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT, CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H,
-    LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OPT_H, OPT_W, OSD_H, OSD_W, POWER_H, POWER_W,
-    PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W, WINLIST_W,
+    ai_max_scroll, ai_popup_hit_test, audio_app_pct_from_x, brightness_pct_from_x,
+    calendar_popup_hit_test, clock_w_for_format, corner_clock_size, control_popup_hit_test,
+    control_popup_size, control_volume_pct_from_x, launcher_hit_test, magnify_scale,
+    media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x, optimizer_popup_hit_test,
+    power_popup_hit_test, preview_close_hit, reminder_popup_hit_test, render_ai_popup,
+    render_calendar_popup, render_control_popup, render_corner_clock, render_dock, render_launcher,
+    render_media_pill, render_optimizer_popup, render_osd_popup, render_power_popup,
+    render_preview_header, render_reminder_popup, render_scale, render_tray_popup,
+    render_usage_popup, render_winlist_popup, scale_px, set_glass_theme, set_render_scale,
+    tray_popup_hit_test, tray_popup_size, usage_popup_hit_test, winlist_popup_hit_test,
+    winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage, ControlHit, ControlPage, DockHit,
+    DockMetrics, GrokField, LauncherHit, MediaPillHit, OptHit, OptPage, PowerHit, ReminderPopupHit,
+    TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
+    CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OPT_H,
+    OPT_W, OSD_H, OSD_W, POWER_H, POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W,
+    WINLIST_W,
 };
 use screentime::ScreenTimeTracker;
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
 use spring::Spring;
-use sysinfo::{BtDevice, ClockFormat, SysSnapshot, Telemetry, WifiNetwork};
+use sysinfo::{
+    BtDevice, ClockFormat, KeepAwakeMode, KeepAwakeState, NetSpeedMeter, NetSpeedSample,
+    SysSnapshot, Telemetry, WifiNetwork,
+};
 use taskbar::TaskbarMode;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
@@ -69,10 +75,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    PAINTSTRUCT, SRCCOPY,
+    DeleteObject, EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::SetSuspendState;
@@ -246,6 +252,11 @@ const CMD_TOGGLE_SHOW_PIN_TAB: usize = 2013;
 const CMD_TOGGLE_CUSTOM_CALENDAR: usize = 2014;
 const CMD_TOGGLE_MEDIA_PILL: usize = 2015;
 const CMD_TOGGLE_CORNER_CLOCK: usize = 2016;
+const CMD_CHECK_UPDATES: usize = 2017;
+const CMD_THEME_BASE: usize = 2100; // 2100..=2104 (Obsidian, Midnight, Emerald, Graphite, Accent)
+const CMD_MON_PRIMARY: usize = 2200;
+const CMD_MON_FOLLOW: usize = 2201;
+const CMD_MON_INDEX_BASE: usize = 2202; // 2202..=2217
 const CORNER_CLOCK_MAX_ALPHA: u8 = 148;
 
 const CMD_APP_NEW: usize = 3001;
@@ -489,6 +500,17 @@ struct DockApp {
     opt_trim_ram: bool,
     opt_auto_restore: bool,
     opt_clean_temp: bool,
+    opt_auto_eco_battery: bool,
+    opt_auto_boost_fullscreen: bool,
+    auto_eco_battery_applied: bool,
+    auto_boost_fs_applied: bool,
+    glass_theme: u8,
+    monitor_mode: u8,
+    keep_awake: KeepAwakeState,
+    net_meter: NetSpeedMeter,
+    net_speed: NetSpeedSample,
+    audio_mixer: AudioMixerSnapshot,
+    audio_drag_app_idx: Option<usize>,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -718,7 +740,7 @@ fn with_app_ref<R>(f: impl FnOnce(&DockApp) -> R) -> Option<R> {
     })
 }
 
-unsafe fn primary_monitor_dpi() -> u32 {
+unsafe fn monitor_dpi_for_rect(r: &RECT) -> u32 {
     type FnGetDpiForMonitor = extern "system" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32;
     static PROC: OnceLock<Option<FnGetDpiForMonitor>> = OnceLock::new();
     let get_dpi = PROC.get_or_init(|| {
@@ -730,7 +752,11 @@ unsafe fn primary_monitor_dpi() -> u32 {
         GetProcAddress(h, b"GetDpiForMonitor\0".as_ptr()).map(|p| std::mem::transmute(p))
     });
     if let Some(func) = get_dpi {
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let pt = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut dx: u32 = 96;
         let mut dy: u32 = 96;
         if func(mon as *mut c_void, 0 /* MDT_EFFECTIVE_DPI */, &mut dx, &mut dy) == 0 && dx >= 72 {
@@ -738,6 +764,86 @@ unsafe fn primary_monitor_dpi() -> u32 {
         }
     }
     96
+}
+
+#[derive(Copy, Clone)]
+struct MonitorEntry {
+    rect: RECT,
+    is_primary: bool,
+}
+
+unsafe fn enumerate_monitors() -> Vec<MonitorEntry> {
+    unsafe extern "system" fn enum_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprc: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        let out = &mut *(lparam as *mut Vec<MonitorEntry>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            out.push(MonitorEntry {
+                rect: mi.rcMonitor,
+                is_primary: (mi.dwFlags & 1 /* MONITORINFOF_PRIMARY */) != 0,
+            });
+        }
+        1
+    }
+    let mut list: Vec<MonitorEntry> = Vec::new();
+    EnumDisplayMonitors(
+        null_mut(),
+        null(),
+        Some(enum_cb),
+        &mut list as *mut Vec<MonitorEntry> as LPARAM,
+    );
+    if list.is_empty() {
+        list.push(MonitorEntry {
+            rect: primary_monitor_rect(),
+            is_primary: true,
+        });
+    } else {
+        // Stable deterministic ordering: Primary first, then left-to-right
+        list.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then_with(|| a.rect.left.cmp(&b.rect.left))
+                .then_with(|| a.rect.top.cmp(&b.rect.top))
+        });
+    }
+    list
+}
+
+unsafe fn monitor_rect_for_point(pt: POINT) -> RECT {
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) != 0 {
+        mi.rcMonitor
+    } else {
+        primary_monitor_rect()
+    }
+}
+
+unsafe fn resolve_target_monitor_rect(mode: u8) -> RECT {
+    match mode {
+        0 => primary_monitor_rect(),
+        1 => {
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                monitor_rect_for_point(pt)
+            } else {
+                primary_monitor_rect()
+            }
+        }
+        n => {
+            let idx = (n - 2) as usize;
+            let mons = enumerate_monitors();
+            mons.get(idx)
+                .map(|m| m.rect)
+                .unwrap_or_else(|| primary_monitor_rect())
+        }
+    }
 }
 
 #[inline(always)]
@@ -823,7 +929,7 @@ unsafe fn is_fullscreen_active(&mon: &RECT, own: &[HWND]) -> bool {
 
 impl DockApp {
     unsafe fn sync_ui_scale(&mut self) {
-        let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
+        let dpi_scale = monitor_dpi_for_rect(&self.screen_rect) as f32 / 96.0;
         let next = (dpi_scale * (self.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
         if (self.ui_scale - next).abs() > 0.004 || (render_scale() - next).abs() > 0.004 {
             self.ui_scale = next;
@@ -838,7 +944,7 @@ impl DockApp {
             || (self.auto_hide_dock && self.dock_slide >= 0.995 && self.dock_slide_target >= 0.995)
     }
 
-    fn dock_origin(&self) -> (i32, i32) {
+    fn dock_rest_origin(&self) -> (i32, i32) {
         let sw = self.screen_rect.right - self.screen_rect.left;
         let cw_p = scale_px(self.metrics.canvas_w);
         let pill_h_p = scale_px(self.metrics.pill_h);
@@ -846,6 +952,13 @@ impl DockApp {
         let margin_p = scale_px(DOCK_BOTTOM_MARGIN);
         let x = self.screen_rect.left + (sw - cw_p) / 2;
         let base_y = self.screen_rect.bottom - margin_p - pill_h_p - pill_y_p;
+        (x, base_y)
+    }
+
+    fn dock_origin(&self) -> (i32, i32) {
+        let (x, base_y) = self.dock_rest_origin();
+        let pill_h_p = scale_px(self.metrics.pill_h);
+        let margin_p = scale_px(DOCK_BOTTOM_MARGIN);
         let slide_px = (self.dock_slide * (pill_h_p + margin_p + scale_px(22)) as f32).round() as i32;
         (x, base_y + slide_px)
     }
@@ -1011,6 +1124,25 @@ impl DockApp {
 
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
+        // Multi-monitor Follow Active Cursor: if cursor hits the bottommost pixel edge of another display,
+        // glide the dock cleanly over to that monitor and sync its native DPI!
+        if self.monitor_mode == 1 && !self.any_popup_open() && !self.menu_open && self.drag.is_none() {
+            let cur_mon = monitor_rect_for_point(pt);
+            let same = cur_mon.left == self.screen_rect.left
+                && cur_mon.top == self.screen_rect.top
+                && cur_mon.right == self.screen_rect.right
+                && cur_mon.bottom == self.screen_rect.bottom;
+            if !same && pt.y >= cur_mon.bottom - 1 && pt.y <= cur_mon.bottom {
+                self.screen_rect = cur_mon;
+                self.sync_ui_scale();
+                self.recompute_metrics();
+                self.last_dock_rect = (0, 0, 0, 0);
+                if self.dock_shown {
+                    self.redraw_dock();
+                    self.sync_dock_window(true);
+                }
+            }
+        }
         // Only reveal a hidden/hiding dock when the cursor touches the very bottommost pixel row of the screen!
         let at_bottom_edge = pt.y >= self.screen_rect.bottom - 1
             && pt.y <= self.screen_rect.bottom
@@ -1179,6 +1311,10 @@ impl DockApp {
             opt_trim_ram: self.opt_trim_ram,
             opt_auto_restore: self.opt_auto_restore,
             opt_clean_temp: self.opt_clean_temp,
+            opt_auto_eco_battery: self.opt_auto_eco_battery,
+            opt_auto_boost_fullscreen: self.opt_auto_boost_fullscreen,
+            glass_theme: self.glass_theme,
+            monitor_mode: self.monitor_mode,
         }
     }
 
@@ -1452,6 +1588,14 @@ impl DockApp {
             }
         }
 
+        // Tick Keep Awake timed countdown (auto-clears SetThreadExecutionState when 15m/1h expires!)
+        if self.keep_awake.tick() {
+            self.show_osd(OsdKind::KeepAwake { label: "Keep Awake OFF".to_string() }, 1500);
+            if self.power_open {
+                self.redraw_power(None);
+            }
+        }
+
         // Track Today's active foreground app Screen Time (1 Hz, auto-pauses when AFK >= 60s)
         self.screentime.tick_1s(&own);
 
@@ -1459,6 +1603,20 @@ impl DockApp {
         if fs != self.dock_hidden_for_fullscreen {
             self.dock_hidden_for_fullscreen = fs;
             if fs {
+                // Smart Auto-Boost in Fullscreen: silently move idle background apps to EcoQoS (no RAM trim!)
+                if self.opt_auto_boost_fullscreen && !self.auto_boost_fs_applied {
+                    let fg = GetForegroundWindow();
+                    let _ = self.optimizer.optimize_all(
+                        fg,
+                        &OptimizeOptions {
+                            eco_mode: true,
+                            timer_throttle: self.opt_timer_throttle,
+                            trim_ram: false,
+                            clean_temp: false,
+                        },
+                    );
+                    self.auto_boost_fs_applied = true;
+                }
                 self.close_launcher();
                 self.close_tray();
                 self.close_power();
@@ -1487,6 +1645,11 @@ impl DockApp {
                 self.dock_shown = false;
                 ShowWindow(self.dock_hwnd, SW_HIDE);
                 return;
+            } else if self.auto_boost_fs_applied {
+                self.auto_boost_fs_applied = false;
+                if !self.auto_eco_battery_applied {
+                    let _ = self.optimizer.restore_all();
+                }
             }
         }
         if fs {
@@ -1543,6 +1706,27 @@ impl DockApp {
             self.osd.last_vol = (self.sys.volume_pct, self.sys.muted);
         }
 
+        // Smart Auto-Eco on Battery: quietly Eco-throttles idle background apps when unplugged, restores on AC
+        if self.opt_auto_eco_battery && self.sys.battery_pct.is_some() {
+            if !self.sys.charging && !self.auto_eco_battery_applied {
+                let _ = self.optimizer.optimize_all(
+                    self.last_external_fg_hwnd,
+                    &OptimizeOptions {
+                        eco_mode: true,
+                        timer_throttle: self.opt_timer_throttle,
+                        trim_ram: false,
+                        clean_temp: false,
+                    },
+                );
+                self.auto_eco_battery_applied = true;
+            } else if self.sys.charging && self.auto_eco_battery_applied {
+                self.auto_eco_battery_applied = false;
+                if !self.auto_boost_fs_applied {
+                    let _ = self.optimizer.restore_all();
+                }
+            }
+        }
+
         // Check auto-hide cursor state cleanly
         self.check_auto_hide();
 
@@ -1554,6 +1738,11 @@ impl DockApp {
             self.redraw_power(None);
         }
         if self.control_open {
+            if self.control_page == ControlPage::Wifi {
+                self.net_speed = self.net_meter.sample();
+            } else if self.control_page == ControlPage::Audio && self.audio_drag_app_idx.is_none() {
+                self.audio_mixer = audio_mixer::read_audio_mixer_snapshot();
+            }
             self.redraw_control(None);
             if self.control_page == ControlPage::Main {
                 self.refresh_media_async();
@@ -1566,6 +1755,7 @@ impl DockApp {
             self.redraw_usage(None);
         }
         if self.opt_open {
+            self.net_speed = self.net_meter.sample();
             self.refresh_optimizer_data();
             self.redraw_optimizer(None);
         }
@@ -1644,7 +1834,7 @@ impl DockApp {
         self.close_usage();
         self.close_optimizer();
         self.close_winlist();
-        self.screen_rect = primary_monitor_rect();
+        self.screen_rect = resolve_target_monitor_rect(self.monitor_mode);
         self.sync_ui_scale();
         self.recompute_metrics();
         self.last_dock_rect = (0, 0, 0, 0);
@@ -2678,6 +2868,8 @@ impl DockApp {
             &self.sys,
             self.power_hover,
             self.power_confirm,
+            self.keep_awake.is_active(),
+            &self.keep_awake.short_label(),
             &self.text,
         );
         push_dib(self.power_hwnd, &self.power_dib, pos);
@@ -2773,7 +2965,7 @@ impl DockApp {
                     self.sys.bt_connected = false;
                 }
             }
-            ControlPage::Main | ControlPage::SpeedTest => {
+            ControlPage::Main | ControlPage::SpeedTest | ControlPage::Audio => {
                 self.sys.bt_connected = self.sys.bt_on && sysinfo::has_any_bluetooth_connected();
             }
         }
@@ -2783,7 +2975,7 @@ impl DockApp {
         match self.control_page {
             ControlPage::Wifi => self.sys.wifi_on,
             ControlPage::Bluetooth => self.sys.bt_on,
-            ControlPage::Main | ControlPage::SpeedTest => true,
+            ControlPage::Main | ControlPage::SpeedTest | ControlPage::Audio => true,
         }
     }
 
@@ -2791,7 +2983,7 @@ impl DockApp {
         match self.control_page {
             ControlPage::Wifi => self.wifi_networks.len(),
             ControlPage::Bluetooth => self.bt_devices.len(),
-            ControlPage::Main | ControlPage::SpeedTest => 0,
+            ControlPage::Main | ControlPage::SpeedTest | ControlPage::Audio => 0,
         }
     }
 
@@ -2833,14 +3025,18 @@ impl DockApp {
             control_popup_size(self.control_page, self.control_expanded, self.media.has_session);
         let cw = scale_px(cw_l);
         let ch = scale_px(ch_l);
-        let (dx, dy) = self.dock_origin();
+        let (dx, dy) = self.dock_rest_origin();
         let anchor_cx =
             dx + ((self.metrics.vol_rect[0] + self.metrics.vol_rect[2] * 0.5) * self.ui_scale).round() as i32;
         let cx = (anchor_cx - cw / 2).clamp(
             self.screen_rect.left + 8,
             (self.screen_rect.right - cw - 8).max(self.screen_rect.left + 8),
         );
-        let cy = (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6)).max(self.screen_rect.top + 8);
+        let cy = (dy + scale_px(self.metrics.pill_y) - ch - scale_px(6))
+            .clamp(self.screen_rect.top + 8, (self.screen_rect.bottom - ch - 8).max(self.screen_rect.top + 8));
+        if self.popup_anim_kind == PopupAnimKind::Control {
+            self.popup_anim_pos = (cx, cy);
+        }
         SetWindowPos(self.control_hwnd, HWND_TOPMOST, cx, cy, cw, ch, SWP_NOACTIVATE);
         self.redraw_control(Some((cx, cy)));
         (cx, cy)
@@ -2864,6 +3060,11 @@ impl DockApp {
             ReleaseCapture();
         }
         self.tracking_control_mouse = false;
+        self.audio_drag_app_idx = None;
+        self.audio_mixer = AudioMixerSnapshot::default();
+        if !self.opt_open {
+            self.net_meter.release_buffer();
+        }
         self.last_control_close = Instant::now();
         ShowWindow(self.control_hwnd, SW_HIDE);
         self.control_dib.destroy();
@@ -2895,6 +3096,8 @@ impl DockApp {
             self.wifi_pw_text.chars().count(),
             &self.speed_snapshot,
             &self.media,
+            &self.audio_mixer,
+            &self.net_speed,
             &self.text,
         );
         push_dib(self.control_hwnd, &self.control_dib, pos);
@@ -3674,6 +3877,9 @@ impl DockApp {
         self.opt_top_apps.clear();
         self.opt_top_apps.shrink_to_fit();
         self.optimizer.clear_popup_samples();
+        if !self.control_open {
+            self.net_meter.release_buffer();
+        }
         self.maybe_clear_popup_cache();
     }
 
@@ -3692,6 +3898,7 @@ impl DockApp {
             self.opt_page,
             self.sys.cpu_pct,
             &self.opt_mem,
+            &self.net_speed,
             self.opt_power_actual,
             self.opt_power_effective,
             self.sys.energy_saver,
@@ -3700,6 +3907,8 @@ impl DockApp {
             throttled_apps,
             &opts,
             self.opt_auto_restore,
+            self.opt_auto_eco_battery,
+            self.opt_auto_boost_fullscreen,
             &self.opt_status_msg,
             self.opt_status_is_result,
             self.opt_hover,
@@ -4156,12 +4365,78 @@ impl DockApp {
             let sz_lbl = wide("Dock Size");
             AppendMenuW(menu, MF_POPUP, size_menu as usize, sz_lbl.as_ptr());
         }
+        let theme_menu = CreatePopupMenu();
+        if !theme_menu.is_null() {
+            for (idx, label) in [
+                "Obsidian Dark (Default)",
+                "Midnight Blue",
+                "Emerald Slate",
+                "Frosted Graphite",
+                "Windows Accent Tint",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let w = wide(label);
+                let flags = MF_STRING
+                    | if self.glass_theme == idx as u8 {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                AppendMenuW(theme_menu, flags, CMD_THEME_BASE + idx, w.as_ptr());
+            }
+            let th_lbl = wide("Glass Theme");
+            AppendMenuW(menu, MF_POPUP, theme_menu as usize, th_lbl.as_ptr());
+        }
+        let mon_menu = CreatePopupMenu();
+        if !mon_menu.is_null() {
+            let w_pri = wide("Primary Monitor");
+            AppendMenuW(
+                mon_menu,
+                MF_STRING | if self.monitor_mode == 0 { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_MON_PRIMARY,
+                w_pri.as_ptr(),
+            );
+            let w_fol = wide("Follow Active Cursor");
+            AppendMenuW(
+                mon_menu,
+                MF_STRING | if self.monitor_mode == 1 { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_MON_FOLLOW,
+                w_fol.as_ptr(),
+            );
+            let mons = enumerate_monitors();
+            if mons.len() > 1 {
+                AppendMenuW(mon_menu, MF_SEPARATOR, 0, null());
+                for (i, m) in mons.iter().take(16).enumerate() {
+                    let mw = m.rect.right - m.rect.left;
+                    let mh = m.rect.bottom - m.rect.top;
+                    let lbl = if m.is_primary {
+                        format!("Monitor {} ({}x{}, Primary)", i + 1, mw, mh)
+                    } else {
+                        format!("Monitor {} ({}x{})", i + 1, mw, mh)
+                    };
+                    let wl = wide(&lbl);
+                    let flags = MF_STRING
+                        | if self.monitor_mode == (i as u8 + 2) {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    AppendMenuW(mon_menu, flags, CMD_MON_INDEX_BASE + i, wl.as_ptr());
+                }
+            }
+            let mn_lbl = wide("Display Monitor");
+            AppendMenuW(menu, MF_POPUP, mon_menu as usize, mn_lbl.as_ptr());
+        }
         add(
             CMD_TOGGLE_AUTOSTART,
             "Instant Auto-Start on Login",
             autostart::is_enabled(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let upd_lbl = format!("Check for Updates... (v{})", updater::CURRENT_VERSION);
+        add(CMD_CHECK_UPDATES, &upd_lbl, false);
         add(CMD_EXIT, "Exit Lucent Rust", false);
         menu
     }
@@ -4264,6 +4539,36 @@ impl DockApp {
                 self.save_settings();
             }
             CMD_TOGGLE_AUTOSTART => return MenuPostAction::ToggleAutostart,
+            CMD_CHECK_UPDATES => {
+                updater::check_for_updates_async(self.dock_hwnd);
+            }
+            c if (CMD_THEME_BASE..CMD_THEME_BASE + 5).contains(&c) => {
+                let theme = (c - CMD_THEME_BASE) as u8;
+                self.glass_theme = theme;
+                let accent = sysinfo::read_windows_accent_rgb();
+                set_glass_theme(theme, accent);
+                self.save_settings();
+                self.redraw_dock();
+                if self.corner_clock_shown {
+                    self.sync_corner_clock(true);
+                }
+            }
+            CMD_MON_PRIMARY | CMD_MON_FOLLOW => {
+                let next = if cmd == CMD_MON_PRIMARY { 0 } else { 1 };
+                if self.monitor_mode != next {
+                    self.monitor_mode = next;
+                    self.save_settings();
+                    self.handle_display_change();
+                }
+            }
+            c if (CMD_MON_INDEX_BASE..CMD_MON_INDEX_BASE + 16).contains(&c) => {
+                let next = (c - CMD_MON_INDEX_BASE + 2) as u8;
+                if self.monitor_mode != next {
+                    self.monitor_mode = next;
+                    self.save_settings();
+                    self.handle_display_change();
+                }
+            }
             CMD_EXIT => return MenuPostAction::Exit(self.dock_hwnd),
             _ => {}
         }
@@ -4285,6 +4590,7 @@ impl DockApp {
         KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
         KillTimer(self.dock_hwnd, TIMER_OSD_HIDE);
         let _ = self.optimizer.restore_all();
+        self.keep_awake.set_mode(KeepAwakeMode::Off);
         media::stop_media_watcher();
         self.screentime.save();
         self.stop_speed_test();
@@ -6112,6 +6418,28 @@ unsafe extern "system" fn opt_wnd_proc(
                         app.save_settings();
                         app.redraw_optimizer(None);
                     }
+                    OptHit::ToggleAutoEcoBat => {
+                        app.opt_auto_eco_battery = !app.opt_auto_eco_battery;
+                        if !app.opt_auto_eco_battery && app.auto_eco_battery_applied {
+                            app.auto_eco_battery_applied = false;
+                            if !app.auto_boost_fs_applied {
+                                let _ = app.optimizer.restore_all();
+                            }
+                        }
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
+                    OptHit::ToggleAutoBoostFs => {
+                        app.opt_auto_boost_fullscreen = !app.opt_auto_boost_fullscreen;
+                        if !app.opt_auto_boost_fullscreen && app.auto_boost_fs_applied {
+                            app.auto_boost_fs_applied = false;
+                            if !app.auto_eco_battery_applied {
+                                let _ = app.optimizer.restore_all();
+                            }
+                        }
+                        app.save_settings();
+                        app.redraw_optimizer(None);
+                    }
                     OptHit::ToggleCleanTemp => {
                         app.opt_clean_temp = !app.opt_clean_temp;
                         app.save_settings();
@@ -6679,6 +7007,13 @@ unsafe extern "system" fn power_wnd_proc(
                     app.show_osd(OsdKind::NightLight { on: app.sys.night_light }, 1400);
                     PowerAction::None
                 }
+                PowerHit::KeepAwake => {
+                    let next = app.keep_awake.mode.next();
+                    app.keep_awake.set_mode(next);
+                    app.redraw_power(None);
+                    app.show_osd(OsdKind::KeepAwake { label: app.keep_awake.osd_label() }, 1500);
+                    PowerAction::None
+                }
                 PowerHit::Sleep => {
                     app.close_power();
                     PowerAction::Sleep
@@ -6931,6 +7266,8 @@ unsafe extern "system" fn control_wnd_proc(
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
                     app.wifi_pw_ssid.is_some(),
+                    app.audio_mixer.outputs.len(),
+                    app.audio_mixer.apps.len(),
                 );
                 if hit == ControlHit::VolSlider {
                     app.volume_dragging = true;
@@ -6944,6 +7281,23 @@ unsafe extern "system" fn control_wnd_proc(
                         app.redraw_dock();
                     }
                     true
+                } else if let ControlHit::AudioAppSlider(idx) = hit {
+                    if let Some(a) = app.audio_mixer.apps.get_mut(idx) {
+                        let target = audio_app_pct_from_x(x);
+                        let pid = a.pid;
+                        if audio_mixer::set_app_audio(pid, Some(target), Some(false)) {
+                            a.volume_pct = target;
+                            a.muted = false;
+                            app.audio_drag_app_idx = Some(idx);
+                            app.control_hover = ControlHit::AudioAppSlider(idx);
+                            app.redraw_control(None);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -6958,6 +7312,7 @@ unsafe extern "system" fn control_wnd_proc(
         WM_CAPTURECHANGED => {
             with_app(|app| {
                 app.volume_dragging = false;
+                app.audio_drag_app_idx = None;
             });
             return 0;
         }
@@ -6972,6 +7327,20 @@ unsafe extern "system" fn control_wnd_proc(
                         app.sys.muted = muted;
                         app.redraw_control(None);
                         app.redraw_dock();
+                    }
+                } else if app.control_page == ControlPage::Audio {
+                    if let ControlHit::AudioAppSlider(idx) | ControlHit::AudioAppMute(idx) =
+                        app.control_hover
+                    {
+                        if let Some(a) = app.audio_mixer.apps.get_mut(idx) {
+                            let step: i32 = if delta > 0 { 5 } else { -5 };
+                            let next = (a.volume_pct as i32 + step).clamp(0, 100) as u32;
+                            if audio_mixer::set_app_audio(a.pid, Some(next), Some(false)) {
+                                a.volume_pct = next;
+                                a.muted = false;
+                                app.redraw_control(None);
+                            }
+                        }
                     }
                 } else if app.wifi_pw_ssid.is_none() {
                     let max_sc = app.control_sub_item_count().saturating_sub(CTRL_SUB_MAX_ROWS);
@@ -7016,6 +7385,19 @@ unsafe extern "system" fn control_wnd_proc(
                     }
                     return;
                 }
+                if let Some(idx) = app.audio_drag_app_idx {
+                    let target = audio_app_pct_from_x(x);
+                    if let Some(a) = app.audio_mixer.apps.get_mut(idx) {
+                        if a.volume_pct != target || a.muted {
+                            if audio_mixer::set_app_audio(a.pid, Some(target), Some(false)) {
+                                a.volume_pct = target;
+                                a.muted = false;
+                                app.redraw_control(None);
+                            }
+                        }
+                    }
+                    return;
+                }
                 let h = control_popup_hit_test(
                     x,
                     y,
@@ -7026,6 +7408,8 @@ unsafe extern "system" fn control_wnd_proc(
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
                     app.wifi_pw_ssid.is_some(),
+                    app.audio_mixer.outputs.len(),
+                    app.audio_mixer.apps.len(),
                 );
                 if h != app.control_hover {
                     app.control_hover = h;
@@ -7062,8 +7446,9 @@ unsafe extern "system" fn control_wnd_proc(
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let was_vol = with_app(|app| {
-                if app.volume_dragging {
+                if app.volume_dragging || app.audio_drag_app_idx.is_some() {
                     app.volume_dragging = false;
+                    app.audio_drag_app_idx = None;
                     true
                 } else {
                     false
@@ -7094,6 +7479,8 @@ unsafe extern "system" fn control_wnd_proc(
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
                     app.wifi_pw_ssid.is_some(),
+                    app.audio_mixer.outputs.len(),
+                    app.audio_mixer.apps.len(),
                 );
                 match hit {
                     ControlHit::WifiToggle => {
@@ -7202,7 +7589,7 @@ unsafe extern "system" fn control_wnd_proc(
                                 let target = !app.sys.bt_on;
                                 app.spawn_radio_toggle(3, target);
                             }
-                            ControlPage::Main | ControlPage::SpeedTest => {}
+                            ControlPage::Main | ControlPage::SpeedTest | ControlPage::Audio => {}
                         }
                         CtrlAction::None
                     }
@@ -7258,7 +7645,7 @@ unsafe extern "system" fn control_wnd_proc(
                                     });
                                 }
                             }
-                            ControlPage::Main | ControlPage::SpeedTest => {}
+                            ControlPage::Main | ControlPage::SpeedTest | ControlPage::Audio => {}
                         }
                         CtrlAction::None
                     }
@@ -7274,10 +7661,10 @@ unsafe extern "system" fn control_wnd_proc(
                         CtrlAction::None
                     }
                     ControlHit::SubMoreSettings => {
-                        let uri = if app.control_page == ControlPage::Wifi {
-                            "ms-settings:network-wifi"
-                        } else {
-                            "ms-settings:bluetooth"
+                        let uri = match app.control_page {
+                            ControlPage::Wifi => "ms-settings:network-wifi",
+                            ControlPage::Audio => "ms-settings:apps-volume",
+                            _ => "ms-settings:bluetooth",
                         };
                         app.close_control();
                         CtrlAction::Uri(uri)
@@ -7341,9 +7728,42 @@ unsafe extern "system" fn control_wnd_proc(
                         CtrlAction::None
                     }
                     ControlHit::VolMixer => {
-                        app.close_control();
-                        CtrlAction::Uri("ms-settings:apps-volume")
+                        app.control_page = ControlPage::Audio;
+                        app.control_hover = ControlHit::None;
+                        app.audio_mixer = audio_mixer::read_audio_mixer_snapshot();
+                        app.reposition_and_redraw_control();
+                        CtrlAction::None
                     }
+                    ControlHit::AudioMicMute => {
+                        if let Some(m) = audio_mixer::toggle_mic_mute() {
+                            app.audio_mixer.mic_available = true;
+                            app.audio_mixer.mic_muted = m;
+                            app.redraw_control(None);
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::AudioOutput(idx) => {
+                        if let Some(dev) = app.audio_mixer.outputs.get(idx).cloned() {
+                            if audio_mixer::set_default_output_device(&dev.id) {
+                                app.audio_mixer = audio_mixer::read_audio_mixer_snapshot();
+                                app.sys = app.telemetry.read_with_format(app.clock_fmt, false);
+                                app.redraw_control(None);
+                                app.redraw_dock();
+                            }
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::AudioAppMute(idx) => {
+                        if let Some(a) = app.audio_mixer.apps.get_mut(idx) {
+                            let next = !a.muted;
+                            if audio_mixer::set_app_audio(a.pid, None, Some(next)) {
+                                a.muted = next;
+                                app.redraw_control(None);
+                            }
+                        }
+                        CtrlAction::None
+                    }
+                    ControlHit::AudioAppSlider(_) => CtrlAction::None,
                     ControlHit::Settings => {
                         app.close_control();
                         CtrlAction::Uri("ms-settings:")
@@ -7379,6 +7799,8 @@ unsafe extern "system" fn control_wnd_proc(
                     app.control_sub_item_count(),
                     app.control_sub_scroll,
                     false,
+                    0,
+                    0,
                 ) {
                     app.wifi_networks.get(idx).cloned()
                 } else {
@@ -8689,6 +9111,7 @@ unsafe extern "system" fn launcher_wnd_proc(
 }
 
 fn main() {
+    updater::cleanup_stale_old_exe();
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 {
         match args[1].as_str() {
@@ -9297,13 +9720,14 @@ fn main() {
         if sys.bt_on {
             sys.bt_connected = sysinfo::has_any_bluetooth_connected();
         }
-        let dpi_scale = primary_monitor_dpi() as f32 / 96.0;
+        let screen_rect = resolve_target_monitor_rect(dock_settings.monitor_mode);
+        let dpi_scale = monitor_dpi_for_rect(&screen_rect) as f32 / 96.0;
         let ui_scale = (dpi_scale * (dock_settings.dock_size_pct as f32 / 100.0)).clamp(0.75, 3.0);
         set_render_scale(ui_scale);
+        set_glass_theme(dock_settings.glass_theme, sysinfo::read_windows_accent_rgb());
 
         let pinned = apps::load_pinned();
         let items = apps::collect_dock_items(&pinned);
-        let screen_rect = primary_monitor_rect();
         let sw_logical = ((screen_rect.right - screen_rect.left) as f32 / ui_scale).floor() as i32;
         let metrics = DockMetrics::compute(
             items.len(),
@@ -9377,6 +9801,17 @@ fn main() {
                 opt_trim_ram: dock_settings.opt_trim_ram,
                 opt_auto_restore: dock_settings.opt_auto_restore,
                 opt_clean_temp: dock_settings.opt_clean_temp,
+                opt_auto_eco_battery: dock_settings.opt_auto_eco_battery,
+                opt_auto_boost_fullscreen: dock_settings.opt_auto_boost_fullscreen,
+                auto_eco_battery_applied: false,
+                auto_boost_fs_applied: false,
+                glass_theme: dock_settings.glass_theme,
+                monitor_mode: dock_settings.monitor_mode,
+                keep_awake: KeepAwakeState::new(),
+                net_meter: NetSpeedMeter::new(),
+                net_speed: NetSpeedSample::default(),
+                audio_mixer: AudioMixerSnapshot::default(),
+                audio_drag_app_idx: None,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -9856,6 +10291,11 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             &text,
         );
+        let demo_audio = AudioMixerSnapshot::default();
+        let demo_net = NetSpeedSample {
+            rx_bytes_per_sec: 14.2 * 1024.0 * 1024.0,
+            tx_bytes_per_sec: 1.8 * 1024.0 * 1024.0,
+        };
         render_control_popup(
             &mut ctrl_main,
             &sys_demo,
@@ -9870,6 +10310,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             0,
             &demo_speed,
             &demo_media,
+            &demo_audio,
+            &demo_net,
             &text,
         );
         render_control_popup(
@@ -9886,6 +10328,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             0,
             &demo_speed,
             &no_media,
+            &demo_audio,
+            &demo_net,
             &text,
         );
         render_control_popup(
@@ -9902,6 +10346,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             0,
             &demo_speed,
             &no_media,
+            &demo_audio,
+            &demo_net,
             &text,
         );
 
@@ -9936,7 +10382,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             &text,
         );
-        render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, &text);
+        render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, true, "15m", &text);
         render_control_popup(
             &mut ctrl_exp,
             &sys_demo,
@@ -9951,6 +10397,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             0,
             &demo_speed,
             &no_media,
+            &demo_audio,
+            &demo_net,
             &text,
         );
         render_control_popup(
@@ -9967,6 +10415,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             0,
             &demo_speed,
             &no_media,
+            &demo_audio,
+            &demo_net,
             &text,
         );
 

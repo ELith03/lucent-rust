@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Power::{
     PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, KEY_WRITE, REG_BINARY,
+    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -2430,5 +2430,289 @@ pub fn set_bluetooth_audio_connected(address: u64, connect: bool) -> bool {
             }
             !is_bluetooth_device_connected(address)
         }
+    }
+}
+
+// ============================================================================
+// Keep Awake ("Caffeine") Mode — zero-overhead native SetThreadExecutionState
+// ============================================================================
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(esFlags: u32) -> u32;
+}
+
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeepAwakeMode {
+    Off,
+    Mins15,
+    Mins60,
+    Always,
+}
+
+impl KeepAwakeMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Mins15,
+            Self::Mins15 => Self::Mins60,
+            Self::Mins60 => Self::Always,
+            Self::Always => Self::Off,
+        }
+    }
+}
+
+pub struct KeepAwakeState {
+    pub mode: KeepAwakeMode,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+impl KeepAwakeState {
+    pub fn new() -> Self {
+        Self {
+            mode: KeepAwakeMode::Off,
+            expires_at: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.mode != KeepAwakeMode::Off
+    }
+
+    pub fn set_mode(&mut self, mode: KeepAwakeMode) {
+        self.mode = mode;
+        let now = std::time::Instant::now();
+        self.expires_at = match mode {
+            KeepAwakeMode::Off => None,
+            KeepAwakeMode::Mins15 => Some(now + std::time::Duration::from_secs(15 * 60)),
+            KeepAwakeMode::Mins60 => Some(now + std::time::Duration::from_secs(60 * 60)),
+            KeepAwakeMode::Always => None,
+        };
+        unsafe {
+            if mode == KeepAwakeMode::Off {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            } else {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            }
+        }
+    }
+
+    /// Returns `true` if a timed Keep Awake session just expired and was cleared.
+    pub fn tick(&mut self) -> bool {
+        if let Some(exp) = self.expires_at {
+            if std::time::Instant::now() >= exp {
+                self.set_mode(KeepAwakeMode::Off);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn short_label(&self) -> String {
+        match self.mode {
+            KeepAwakeMode::Off => "Off".to_string(),
+            KeepAwakeMode::Always => "On".to_string(),
+            KeepAwakeMode::Mins15 | KeepAwakeMode::Mins60 => {
+                if let Some(exp) = self.expires_at {
+                    let rem = exp.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    let mins = rem.div_ceil(60).max(1);
+                    format!("{}m", mins)
+                } else {
+                    "On".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn osd_label(&self) -> String {
+        match self.mode {
+            KeepAwakeMode::Off => "Keep Awake OFF".to_string(),
+            KeepAwakeMode::Mins15 => "Keep Awake · 15m".to_string(),
+            KeepAwakeMode::Mins60 => "Keep Awake · 1h".to_string(),
+            KeepAwakeMode::Always => "Keep Awake · Always".to_string(),
+        }
+    }
+}
+
+// ============================================================================
+// Live Network Throughput (GetIfTable — pure-Rust, zero extra crates)
+// ============================================================================
+
+#[repr(C)]
+struct MibIfRow {
+    wsz_name: [u16; 256],
+    dw_index: u32,
+    dw_type: u32,
+    dw_mtu: u32,
+    dw_speed: u32,
+    dw_phys_addr_len: u32,
+    b_phys_addr: [u8; 8],
+    dw_admin_status: u32,
+    dw_oper_status: u32,
+    dw_last_change: u32,
+    dw_in_octets: u32,
+    dw_in_ucast_pkts: u32,
+    dw_in_nucast_pkts: u32,
+    dw_in_discards: u32,
+    dw_in_errors: u32,
+    dw_in_unknown_protos: u32,
+    dw_out_octets: u32,
+    dw_out_ucast_pkts: u32,
+    dw_out_nucast_pkts: u32,
+    dw_out_discards: u32,
+    dw_out_errors: u32,
+    dw_out_qlen: u32,
+    dw_descr_len: u32,
+    b_descr: [u8; 256],
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetIfTable(pIfTable: *mut u8, pdwSize: *mut u32, bOrder: i32) -> u32;
+}
+
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_TYPE_TUNNEL: u32 = 131;
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NetSpeedSample {
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+}
+
+impl NetSpeedSample {
+    pub fn fmt_rate(bps: f64) -> String {
+        if bps < 1024.0 {
+            "0K".to_string()
+        } else if bps < 1024.0 * 1024.0 {
+            format!("{:.0}K", bps / 1024.0)
+        } else if bps < 100.0 * 1024.0 * 1024.0 {
+            format!("{:.1}M", bps / (1024.0 * 1024.0))
+        } else {
+            format!("{:.0}M", bps / (1024.0 * 1024.0))
+        }
+    }
+}
+
+pub struct NetSpeedMeter {
+    prev_by_idx: std::collections::HashMap<u32, (u32, u32)>,
+    prev_at: Option<std::time::Instant>,
+    pub last: NetSpeedSample,
+    buf: Vec<u8>,
+}
+
+impl NetSpeedMeter {
+    pub fn new() -> Self {
+        Self {
+            prev_by_idx: std::collections::HashMap::new(),
+            prev_at: None,
+            last: NetSpeedSample::default(),
+            buf: Vec::new(),
+        }
+    }
+
+    /// Samples current aggregate RX/TX bytes/sec across all active non-loopback interfaces.
+    pub fn sample(&mut self) -> NetSpeedSample {
+        let mut size: u32 = self.buf.len() as u32;
+        if size == 0 {
+            size = 16384;
+            self.buf.resize(size as usize, 0);
+        }
+        let mut rc = unsafe { GetIfTable(self.buf.as_mut_ptr(), &mut size, 0) };
+        if rc == 122 /* ERROR_INSUFFICIENT_BUFFER */ {
+            self.buf.resize((size as usize).min(2 * 1024 * 1024), 0);
+            rc = unsafe { GetIfTable(self.buf.as_mut_ptr(), &mut size, 0) };
+        }
+        if rc != 0 || self.buf.len() < 4 {
+            return self.last;
+        }
+        let count = u32::from_ne_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let row_sz = std::mem::size_of::<MibIfRow>();
+        let max_rows = (self.buf.len().saturating_sub(4)) / row_sz;
+        let n = count.min(max_rows).min(256);
+
+        let now = std::time::Instant::now();
+        let dt = self
+            .prev_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+
+        let mut next_map = std::collections::HashMap::with_capacity(n);
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+
+        for i in 0..n {
+            let row = unsafe { &*(self.buf.as_ptr().add(4 + i * row_sz) as *const MibIfRow) };
+            // Skip loopback, tunnels, and non-operational adapters
+            if row.dw_type == IF_TYPE_SOFTWARE_LOOPBACK
+                || row.dw_type == IF_TYPE_TUNNEL
+                || (row.dw_oper_status != 4 && row.dw_oper_status != 5)
+            {
+                continue;
+            }
+            if let Some(&(prev_in, prev_out)) = self.prev_by_idx.get(&row.dw_index) {
+                total_rx = total_rx.saturating_add(row.dw_in_octets.wrapping_sub(prev_in) as u64);
+                total_tx = total_tx.saturating_add(row.dw_out_octets.wrapping_sub(prev_out) as u64);
+            }
+            next_map.insert(row.dw_index, (row.dw_in_octets, row.dw_out_octets));
+        }
+
+        self.prev_by_idx = next_map;
+        self.prev_at = Some(now);
+        if dt >= 0.15 {
+            self.last = NetSpeedSample {
+                rx_bytes_per_sec: total_rx as f64 / dt,
+                tx_bytes_per_sec: total_tx as f64 / dt,
+            };
+        }
+        self.last
+    }
+
+    pub fn release_buffer(&mut self) {
+        self.buf = Vec::new();
+    }
+}
+
+/// Reads Windows' current DWM accent color (RGB) from HKCU\Software\Microsoft\Windows\DWM\AccentColor.
+pub fn read_windows_accent_rgb() -> [u8; 3] {
+    unsafe {
+        let subkey = wide_z("Software\\Microsoft\\Windows\\DWM");
+        let val_name = wide_z("AccentColor");
+        let mut val: u32 = 0;
+        let mut cb: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut val as *mut u32 as *mut c_void,
+            &mut cb,
+        );
+        if rc == 0 && val != 0 {
+            // DWM AccentColor is stored as ABGR (low byte = R, next = G, next = B)
+            let r = (val & 0xFF) as u8;
+            let g = ((val >> 8) & 0xFF) as u8;
+            let b = ((val >> 16) & 0xFF) as u8;
+            return [r, g, b];
+        }
+    }
+    [10, 132, 255]
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    #[test]
+    fn samples_net_speed_safely() {
+        let mut meter = NetSpeedMeter::new();
+        let s1 = meter.sample();
+        assert!(s1.rx_bytes_per_sec >= 0.0 && s1.tx_bytes_per_sec >= 0.0);
+        let rgb = read_windows_accent_rgb();
+        assert!(rgb[0] > 0 || rgb[1] > 0 || rgb[2] > 0);
     }
 }

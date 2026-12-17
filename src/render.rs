@@ -1566,6 +1566,7 @@ pub unsafe fn render_dock(
     usage_open: bool,
     focus_mmss: Option<&str>,
     winlist_open: bool,
+    ole_drag_hover: Option<(usize, f32)>,
     text: &TextPainter,
 ) {
     let cw = metrics.canvas_w;
@@ -1637,8 +1638,43 @@ pub unsafe fn render_dock(
         let ix = cx - size * 0.5;
         let iy = icon_base_cy - size * 0.5 - lift;
 
-        // Subtle glass capsule glow under hovered or active app
-        if hover == DockHit::App(idx) {
+        // Subtle glass capsule glow under hovered, OLE drag-hovered, or active app
+        let drag_prog = match ole_drag_hover {
+            Some((di, p)) if di == idx => Some(p.clamp(0.0, 1.0)),
+            _ => None,
+        };
+        if let Some(prog) = drag_prog {
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                cx - 19.0,
+                metrics.pill_y as f32 + 5.0,
+                38.0,
+                metrics.pill_h as f32 - 10.0,
+                12.0,
+                [10, 148, 255, 72],
+            );
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                cx - 13.0,
+                metrics.pill_y as f32 + 5.0,
+                26.0,
+                1.2,
+                0.6,
+                [130, 218, 255, 190],
+            );
+            let drag_tip = if prog >= 0.99 {
+                "Switching..."
+            } else if item.hwnds.len() >= 2 {
+                "Hold to pick window..."
+            } else {
+                "Hold to switch..."
+            };
+            tooltip = Some((cx, drag_tip));
+        } else if hover == DockHit::App(idx) {
             fill_rrect(
                 dst,
                 cw,
@@ -1675,8 +1711,14 @@ pub unsafe fn render_dock(
             fill_rrect(dst, cw, ch, ix, iy, size, size, 8.0, [90, 140, 220, 220]);
         }
 
-        // Running app indicator dot/pill at bottom of slot (shows 2 or 3 crisp dots when multiple windows are open!)
-        if !item.hwnds.is_empty() {
+        // Running app indicator dot/pill (or glowing spring-loaded hold progress bar during OLE file drag!)
+        if let Some(prog) = drag_prog {
+            let y_bar = (metrics.pill_y + metrics.pill_h) as f32 - 6.5;
+            let bw = 28.0f32;
+            fill_rrect(dst, cw, ch, cx - bw * 0.5, y_bar, bw, 3.5, 1.75, [255, 255, 255, 38]);
+            let fw = (bw * prog).max(3.5);
+            fill_rrect(dst, cw, ch, cx - bw * 0.5, y_bar, fw, 3.5, 1.75, [86, 212, 255, 255]);
+        } else if !item.hwnds.is_empty() {
             let y_dot = (metrics.pill_y + metrics.pill_h) as f32 - 6.0;
             let count = item.hwnds.len();
             if count == 1 {
@@ -3540,6 +3582,7 @@ pub unsafe fn render_winlist_popup(
     launch_path: &str,
     windows: &[WindowEntry],
     hover: WinListHit,
+    ole_drag_hover: Option<(usize, f32)>,
     icons: &mut IconCache,
     text: &TextPainter,
 ) {
@@ -3609,7 +3652,13 @@ pub unsafe fn render_winlist_popup(
         let row_hov = matches!(hover, WinListHit::Row(i) | WinListHit::CloseRow(i) if i == idx);
         let close_hov = hover == WinListHit::CloseRow(idx);
 
-        if w.active {
+        let drag_prog = match ole_drag_hover {
+            Some((di, p)) if di == idx => Some(p.clamp(0.0, 1.0)),
+            _ => None,
+        };
+        if drag_prog.is_some() {
+            fill_rrect(dst, cw, ch, rx, ry, rw, rh, 9.0, [10, 142, 255, 96]);
+        } else if w.active {
             fill_rrect(
                 dst,
                 cw,
@@ -3623,6 +3672,21 @@ pub unsafe fn render_winlist_popup(
             );
         } else if row_hov {
             fill_rrect(dst, cw, ch, rx, ry, rw, rh, 9.0, [255, 255, 255, 28]);
+        }
+        if let Some(prog) = drag_prog {
+            let bw = rw - 14.0;
+            fill_rrect(dst, cw, ch, rx + 7.0, ry + rh - 3.5, bw, 2.5, 1.25, [255, 255, 255, 34]);
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rx + 7.0,
+                ry + rh - 3.5,
+                (bw * prog).max(4.0),
+                2.5,
+                1.25,
+                [96, 218, 255, 255],
+            );
         }
 
         // Status dot (blue = active, soft white = open, dim = minimized)

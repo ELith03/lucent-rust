@@ -6,6 +6,7 @@ mod audio_mixer;
 mod autostart;
 mod calendar;
 mod media;
+mod ole_drop;
 mod optimizer;
 mod osd;
 mod render;
@@ -33,6 +34,7 @@ use calendar::{
     ReminderItem, Ymd,
 };
 use media::{MediaAction, MediaSnapshot};
+use ole_drop::{DropTargetKind, OleDropEvent, DROPEFFECT_LINK, DROPEFFECT_NONE};
 use optimizer::{
     MemHealth, OptSortBy, OptimizeOptions, OptimizerEngine, PowerMode, TopAppEntry,
 };
@@ -76,9 +78,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, SRCCOPY,
+    MonitorFromPoint, ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::SetSuspendState;
@@ -511,6 +514,13 @@ struct DockApp {
     net_speed: NetSpeedSample,
     audio_mixer: AudioMixerSnapshot,
     audio_drag_app_idx: Option<usize>,
+    // Spring-loaded OLE drag-and-drop state (file/text/link hover -> auto-switch or open Window Picker)
+    ole_drag_active: bool,
+    ole_drag_pinnable: bool,
+    ole_drag_app_idx: Option<usize>,
+    ole_drag_win_idx: Option<usize>,
+    ole_drag_since: Instant,
+    ole_drag_triggered: bool,
     ui_scale: f32,
     dock_hidden_for_fullscreen: bool,
     dock_slide: f32, // 0.0 = visible, 1.0 = slid below screen
@@ -1113,6 +1123,7 @@ impl DockApp {
             || (self.preview_open && self.preview_from_dock)
             || self.menu_open
             || self.drag.is_some()
+            || self.ole_drag_active
         {
             self.last_dock_active = Instant::now();
             if self.dock_slide_target != 0.0 {
@@ -1451,6 +1462,14 @@ impl DockApp {
             } else {
                 None
             };
+            let ole_dock_prog = self.ole_drag_app_idx.map(|i| {
+                let p = if self.ole_drag_triggered {
+                    1.0
+                } else {
+                    (self.ole_drag_since.elapsed().as_secs_f32() / 0.40).clamp(0.0, 1.0)
+                };
+                (i, p)
+            });
             render_dock(
                 out,
                 &self.metrics,
@@ -1470,6 +1489,7 @@ impl DockApp {
                 self.usage_open,
                 focus_mmss.as_deref(),
                 self.winlist_open || self.preview_from_dock,
+                ole_dock_prog,
                 &self.text,
             );
             let pos = self.dock_origin();
@@ -1925,7 +1945,8 @@ impl DockApp {
         }
     }
 
-    unsafe fn step_anim(&mut self) {
+    unsafe fn step_anim(&mut self) -> Option<HWND> {
+        let mut bring_hwnd: Option<HWND> = None;
         let dt = self.last_anim.elapsed().as_secs_f32().clamp(0.004, 0.05);
         self.last_anim = Instant::now();
 
@@ -2061,10 +2082,58 @@ impl DockApp {
             }
         }
 
+        // Spring-loaded OLE drag-and-drop smooth 60 FPS progress bar + motionless hold trigger!
+        let mut ole_redraw_dock = false;
+        if self.ole_drag_active {
+            let lbtn = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+            let rbtn = (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0;
+            if !lbtn && !rbtn {
+                // Safety net: clear stale drag state if mouse buttons were released outside
+                self.ole_drag_active = false;
+                self.ole_drag_pinnable = false;
+                self.ole_drag_app_idx = None;
+                self.ole_drag_win_idx = None;
+                self.ole_drag_triggered = false;
+                ole_redraw_dock = true;
+            } else if let Some(idx) = self.ole_drag_app_idx {
+                if !self.ole_drag_triggered {
+                    ole_redraw_dock = true;
+                    if self.ole_drag_since.elapsed().as_millis() >= 400 {
+                        self.ole_drag_triggered = true;
+                        if let Some(item) = self.items.get(idx).cloned() {
+                            if item.hwnds.len() >= 2 {
+                                self.open_winlist(idx, true);
+                            } else if let Some(&h) = item.hwnds.first() {
+                                bring_hwnd = Some(h);
+                            }
+                        }
+                    } else {
+                        settled = false;
+                    }
+                }
+            } else if let Some(ridx) = self.ole_drag_win_idx {
+                if self.winlist_open && !self.ole_drag_triggered {
+                    self.redraw_winlist(None);
+                    if self.ole_drag_since.elapsed().as_millis() >= 350 {
+                        self.ole_drag_triggered = true;
+                        if let Some(entry) = self.winlist_entries.get(ridx).cloned() {
+                            self.ole_drag_active = false;
+                            self.ole_drag_win_idx = None;
+                            self.close_winlist();
+                            bring_hwnd = Some(entry.hwnd);
+                        }
+                    } else {
+                        settled = false;
+                    }
+                }
+            }
+        }
+
         if self.is_fully_hidden() {
             self.sync_dock_window(false);
         } else if !self.dock_shown
             || scales_changed
+            || ole_redraw_dock
             || self.dock_dib.dc.is_null()
             || self.dock_dib.w != scale_px(self.metrics.canvas_w)
             || self.dock_dib.h != scale_px(self.metrics.canvas_h)
@@ -2082,6 +2151,7 @@ impl DockApp {
             self.animating = false;
             KillTimer(self.dock_hwnd, TIMER_ANIM);
         }
+        bring_hwnd
     }
 
     unsafe fn force_foreground(hwnd: HWND) {
@@ -4219,6 +4289,14 @@ impl DockApp {
             return;
         }
         let out = std::slice::from_raw_parts_mut(self.winlist_dib.bits, (ww * wh * 4) as usize);
+        let ole_wl_prog = self.ole_drag_win_idx.map(|i| {
+            let p = if self.ole_drag_triggered {
+                1.0
+            } else {
+                (self.ole_drag_since.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0)
+            };
+            (i, p)
+        });
         render_winlist_popup(
             out,
             ww_l,
@@ -4228,6 +4306,7 @@ impl DockApp {
             &self.winlist_launch_path,
             &self.winlist_entries,
             self.winlist_hover,
+            ole_wl_prog,
             &mut self.icons,
             &self.text,
         );
@@ -4604,6 +4683,8 @@ impl DockApp {
         self.winlist_pending_idx = None;
         winkey::stop();
         taskbar::restore_for_exit();
+        ole_drop::revoke_drop_target(self.dock_hwnd);
+        ole_drop::revoke_drop_target(self.winlist_hwnd);
         for h in [
             self.launcher_hwnd,
             self.tray_hwnd,
@@ -8750,7 +8831,9 @@ unsafe extern "system" fn dock_wnd_proc(
 
         WM_TIMER => {
             if wparam == TIMER_ANIM {
-                with_app(|app| app.step_anim());
+                if let Some(target) = with_app(|app| app.step_anim()).flatten() {
+                    apps::bring_window_for_drop(target);
+                }
             } else if wparam == TIMER_POLL {
                 with_app(|app| app.refresh_data());
             } else if wparam == TIMER_PEEK {
@@ -9177,6 +9260,7 @@ fn main() {
         }
 
         // Hide the native Windows taskbar as early as possible on boot/login so it never flashes!
+        let ole_ok = ole_drop::init_ole();
         taskbar::init();
         taskbar::apply(TaskbarMode::CompletelyHidden);
 
@@ -9689,10 +9773,21 @@ fn main() {
             return;
         }
 
-        // Enable Drag & Drop pinning
-        DragAcceptFiles(dock_hwnd, 1);
-        ChangeWindowMessageFilterEx(dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
-        ChangeWindowMessageFilterEx(dock_hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
+        // Enable spring-loaded OLE Drag & Drop (hover app/window to switch + drop .exe/.lnk to pin!)
+        let dock_ole = ole_ok
+            && ole_drop::register_drop_target(dock_hwnd, DropTargetKind::Dock, on_ole_drop_event);
+        if ole_ok && !winlist_hwnd.is_null() {
+            let _ = ole_drop::register_drop_target(
+                winlist_hwnd,
+                DropTargetKind::WinList,
+                on_ole_drop_event,
+            );
+        }
+        if !dock_ole {
+            DragAcceptFiles(dock_hwnd, 1);
+            ChangeWindowMessageFilterEx(dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
+            ChangeWindowMessageFilterEx(dock_hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, null_mut());
+        }
 
         // Start hook (original Windows Start Menu by default; Ctrl+Alt+Shift+R restores taskbar; hardware Volume/Caps OSD)
         winkey::start(dock_hwnd, WM_TOGGLE_LAUNCHER, WM_EMERGENCY_RESTORE, WM_OSD_HOTKEY);
@@ -9812,6 +9907,12 @@ fn main() {
                 net_speed: NetSpeedSample::default(),
                 audio_mixer: AudioMixerSnapshot::default(),
                 audio_drag_app_idx: None,
+                ole_drag_active: false,
+                ole_drag_pinnable: false,
+                ole_drag_app_idx: None,
+                ole_drag_win_idx: None,
+                ole_drag_since: Instant::now(),
+                ole_drag_triggered: false,
                 ui_scale,
                 dock_hidden_for_fullscreen: false,
                 dock_slide: 0.0,
@@ -10007,8 +10108,236 @@ fn main() {
 
         winkey::stop();
         taskbar::restore_for_exit();
+        if ole_ok {
+            ole_drop::uninit_ole();
+        }
         CloseHandle(mutex);
     }
+}
+
+/// Post-borrow action returned by OLE drop-target handlers (runs outside `APP` RefCell borrow).
+enum OlePost {
+    None,
+    Bring(HWND),
+    Pin(Vec<(String, String)>),
+}
+
+impl DockApp {
+    unsafe fn handle_dock_ole_over(&mut self, screen_x: i32, screen_y: i32) -> (u32, OlePost) {
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        ScreenToClient(self.dock_hwnd, &mut pt);
+        let lx = to_logical_f32(pt.x);
+        let ly = to_logical_f32(pt.y);
+
+        self.ole_drag_active = true;
+        self.cursor_inside = true;
+        self.cursor_x = lx;
+        self.last_dock_active = Instant::now();
+        if self.dock_slide_target != 0.0 {
+            self.dock_slide_target = 0.0;
+        }
+
+        let hit = self.metrics.hit_test(lx, ly, self.show_pin_tab);
+        let prev_hover = self.hover;
+        self.hover = hit;
+        self.update_hover_targets();
+        self.start_anim();
+
+        let eff = if self.ole_drag_pinnable {
+            DROPEFFECT_LINK
+        } else {
+            DROPEFFECT_NONE
+        };
+
+        if let DockHit::App(idx) = hit {
+            let has_windows = self
+                .items
+                .get(idx)
+                .is_some_and(|it| !it.hwnds.is_empty());
+            if has_windows {
+                if self.ole_drag_app_idx != Some(idx) {
+                    self.ole_drag_app_idx = Some(idx);
+                    self.ole_drag_win_idx = None;
+                    self.ole_drag_since = Instant::now();
+                    self.ole_drag_triggered = false;
+                    self.redraw_dock();
+                } else if !self.ole_drag_triggered && self.ole_drag_since.elapsed().as_millis() >= 400
+                {
+                    self.ole_drag_triggered = true;
+                    if let Some(item) = self.items.get(idx).cloned() {
+                        if item.hwnds.len() >= 2 {
+                            self.open_winlist(idx, true);
+                        } else if let Some(&h) = item.hwnds.first() {
+                            self.redraw_dock();
+                            return (eff, OlePost::Bring(h));
+                        }
+                    }
+                } else if prev_hover != hit {
+                    self.redraw_dock();
+                }
+                return (eff, OlePost::None);
+            }
+        }
+
+        if self.ole_drag_app_idx.take().is_some() || prev_hover != hit {
+            self.ole_drag_triggered = false;
+            self.redraw_dock();
+        }
+        (eff, OlePost::None)
+    }
+
+    unsafe fn handle_winlist_ole_over(&mut self, screen_x: i32, screen_y: i32) -> (u32, OlePost) {
+        if !self.winlist_open {
+            return (DROPEFFECT_NONE, OlePost::None);
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        ScreenToClient(self.winlist_hwnd, &mut pt);
+        let lx = to_logical_i32(pt.x);
+        let ly = to_logical_i32(pt.y);
+
+        self.ole_drag_active = true;
+        self.winlist_last_hover = Instant::now();
+        self.last_dock_active = Instant::now();
+
+        let hit = winlist_popup_hit_test(lx, ly, self.winlist_entries.len());
+        let row_opt = match hit {
+            WinListHit::Row(i) | WinListHit::CloseRow(i) => Some(i),
+            WinListHit::None | WinListHit::NewWindow | WinListHit::CloseAll => None,
+        };
+
+        if let Some(row_idx) = row_opt {
+            if self.winlist_hover != WinListHit::Row(row_idx) {
+                self.winlist_hover = WinListHit::Row(row_idx);
+                if let Some(entry) = self.winlist_entries.get(row_idx).cloned() {
+                    self.show_preview_hwnd(entry.hwnd, false, None);
+                }
+            }
+            if self.ole_drag_win_idx != Some(row_idx) {
+                self.ole_drag_win_idx = Some(row_idx);
+                self.ole_drag_app_idx = None;
+                self.ole_drag_since = Instant::now();
+                self.ole_drag_triggered = false;
+                self.redraw_winlist(None);
+                self.start_anim();
+            } else if !self.ole_drag_triggered && self.ole_drag_since.elapsed().as_millis() >= 350
+            {
+                self.ole_drag_triggered = true;
+                if let Some(entry) = self.winlist_entries.get(row_idx).cloned() {
+                    self.ole_drag_active = false;
+                    self.ole_drag_win_idx = None;
+                    self.close_winlist();
+                    return (DROPEFFECT_NONE, OlePost::Bring(entry.hwnd));
+                }
+            }
+        } else if self.ole_drag_win_idx.take().is_some() {
+            self.ole_drag_triggered = false;
+            self.winlist_hover = WinListHit::None;
+            self.redraw_winlist(None);
+        }
+        (DROPEFFECT_NONE, OlePost::None)
+    }
+}
+
+/// Handles OLE `IDropTarget` events for both the dock and the Multi-Window Picker.
+fn on_ole_drop_event(kind: DropTargetKind, ev: OleDropEvent) -> u32 {
+
+    let (effect, post) = with_app(|app| unsafe {
+        match (kind, ev) {
+            (
+                DropTargetKind::Dock,
+                OleDropEvent::Enter {
+                    screen_x,
+                    screen_y,
+                    has_pinnable_files,
+                },
+            ) => {
+                app.ole_drag_pinnable = has_pinnable_files;
+                app.handle_dock_ole_over(screen_x, screen_y)
+            }
+            (DropTargetKind::Dock, OleDropEvent::Over { screen_x, screen_y }) => {
+                app.handle_dock_ole_over(screen_x, screen_y)
+            }
+            (DropTargetKind::Dock, OleDropEvent::Leave) => {
+                app.ole_drag_app_idx = None;
+                app.ole_drag_triggered = false;
+                app.ole_drag_active = app.ole_drag_win_idx.is_some();
+                app.cursor_inside = false;
+                app.hover = DockHit::None;
+                app.update_hover_targets();
+                app.start_anim();
+                app.redraw_dock();
+                (DROPEFFECT_NONE, OlePost::None)
+            }
+            (DropTargetKind::Dock, OleDropEvent::Drop { files, .. }) => {
+                app.ole_drag_active = false;
+                app.ole_drag_pinnable = false;
+                app.ole_drag_app_idx = None;
+                app.ole_drag_win_idx = None;
+                app.ole_drag_triggered = false;
+                app.cursor_inside = false;
+                app.hover = DockHit::None;
+                app.update_hover_targets();
+                app.start_anim();
+                app.redraw_dock();
+                let mut resolved = Vec::new();
+                for path in files {
+                    if let Some(pair) = apps::resolve_dropped_app(&path) {
+                        resolved.push(pair);
+                    }
+                }
+                let eff = if resolved.is_empty() {
+                    DROPEFFECT_NONE
+                } else {
+                    DROPEFFECT_LINK
+                };
+                (eff, OlePost::Pin(resolved))
+            }
+            (
+                DropTargetKind::WinList,
+                OleDropEvent::Enter {
+                    screen_x,
+                    screen_y,
+                    ..
+                },
+            )
+            | (DropTargetKind::WinList, OleDropEvent::Over { screen_x, screen_y }) => {
+                app.handle_winlist_ole_over(screen_x, screen_y)
+            }
+            (DropTargetKind::WinList, OleDropEvent::Leave)
+            | (DropTargetKind::WinList, OleDropEvent::Drop { .. }) => {
+                app.ole_drag_win_idx = None;
+                app.ole_drag_triggered = false;
+                app.ole_drag_active = app.ole_drag_app_idx.is_some();
+                if app.winlist_open {
+                    app.winlist_hover = WinListHit::None;
+                    app.redraw_winlist(None);
+                }
+                (DROPEFFECT_NONE, OlePost::None)
+            }
+        }
+    })
+    .unwrap_or((DROPEFFECT_NONE, OlePost::None));
+
+    match post {
+        OlePost::Bring(hwnd) => apps::bring_window_for_drop(hwnd),
+        OlePost::Pin(items) => {
+            if !items.is_empty() {
+                with_app(|app| unsafe {
+                    for (label, path) in items {
+                        app.pin_app_path(label, path);
+                    }
+                });
+            }
+        }
+        OlePost::None => {}
+    }
+    effect
 }
 
 fn render_preview_bmp(path: &str, preview_scale: f32) {
@@ -10289,6 +10618,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             None,
             false,
+            None,
             &text,
         );
         let demo_audio = AudioMixerSnapshot::default();
@@ -10380,6 +10710,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             None,
             false,
+            None,
             &text,
         );
         render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, true, "15m", &text);
@@ -10493,6 +10824,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             Some("26:18"),
             false,
+            None,
             &text,
         );
         render_calendar_popup(

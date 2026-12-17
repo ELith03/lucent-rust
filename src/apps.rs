@@ -1481,6 +1481,24 @@ unsafe fn restore_and_focus_window(h: HWND, launch_path_str: &str) {
     SetForegroundWindow(h);
 }
 
+/// Restores (if minimized) and raises a window to the foreground during an active OLE drag-and-drop
+/// without ever toggling it minimized if it is already active.
+pub fn bring_window_for_drop(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        SwitchToThisWindow(hwnd, 1);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn activate_or_launch(item: &DockItem) {
     let live: Vec<HWND> = item
         .hwnds

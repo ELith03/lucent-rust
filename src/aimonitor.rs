@@ -93,13 +93,6 @@ pub enum AuthStatus {
     Missing,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PaceKind {
-    Chill,
-    OnPace,
-    Fast,
-}
-
 #[derive(Clone, Debug)]
 pub struct QuotaBar {
     pub label: String,
@@ -107,8 +100,6 @@ pub struct QuotaBar {
     pub value_text: String,   // e.g. "94% left", "$48.50 left"
     pub reset_text: String,   // e.g. "Resets in 3h 18m"
     pub reset_at_unix: Option<u64>,
-    pub window_secs: Option<u64>,
-    pub delta_pct: Option<i32>, // change vs previous refresh (e.g. -6 or +84)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -129,50 +120,6 @@ impl QuotaBar {
             }
         }
         self.reset_text.clone()
-    }
-
-    /// Evaluates burn-rate pace (`Chill` / `On Pace` / `Fast`) by comparing `% used` against
-    /// how much of the quota window has elapsed.
-    pub fn pace_info(&self, now_unix: u64) -> Option<(&'static str, PaceKind)> {
-        let rem = self.rem_pct?;
-        let rst = self.reset_at_unix?;
-        let win = self.window_secs?;
-        if win < 1800 || rst <= now_unix || rem >= 98.0 {
-            return None;
-        }
-        let used_frac = ((100.0 - rem) / 100.0).clamp(0.0, 1.0);
-        if used_frac < 0.04 {
-            return None;
-        }
-        let rem_time = (rst - now_unix).min(win) as f32;
-        let elapsed_frac = (1.0 - rem_time / win as f32).clamp(0.0, 1.0);
-        if rem <= 15.0 || used_frac > elapsed_frac + 0.14 {
-            Some(("Fast", PaceKind::Fast))
-        } else if used_frac + 0.14 < elapsed_frac {
-            Some(("Chill", PaceKind::Chill))
-        } else {
-            Some(("On Pace", PaceKind::OnPace))
-        }
-    }
-}
-
-/// Computes per-bar session deltas (`new - prev`) when a fresh quota refresh completes.
-pub fn apply_session_deltas(prev: &ProviderQuota, next: &mut ProviderQuota) {
-    if !prev.connected || !next.connected {
-        return;
-    }
-    for bar in &mut next.bars {
-        let Some(new_p) = bar.rem_pct else { continue };
-        if let Some(old_bar) = prev.bars.iter().find(|b| b.label == bar.label) {
-            if let Some(old_p) = old_bar.rem_pct {
-                let diff = (new_p.round() as i32) - (old_p.round() as i32);
-                if diff != 0 {
-                    bar.delta_pct = Some(diff);
-                } else if old_bar.delta_pct.is_some() {
-                    bar.delta_pct = old_bar.delta_pct;
-                }
-            }
-        }
     }
 }
 
@@ -772,8 +719,6 @@ fn fetch_codex() -> ProviderQuota {
                 value_text: "Unlimited".to_string(),
                 reset_text: String::new(),
                 reset_at_unix: None,
-                window_secs: None,
-                delta_pct: None,
             });
         } else if has_cr {
             if let Some(bal) = cr.get("balance").and_then(|v| {
@@ -787,8 +732,6 @@ fn fetch_codex() -> ProviderQuota {
                     value_text: format!("{bal} credits"),
                     reset_text: String::new(),
                     reset_at_unix: None,
-                    window_secs: None,
-                    delta_pct: None,
                 });
             }
         }
@@ -810,8 +753,6 @@ fn fetch_codex() -> ProviderQuota {
             },
             reset_text: String::new(),
             reset_at_unix: None,
-            window_secs: None,
-            delta_pct: None,
         });
     }
 
@@ -856,8 +797,6 @@ fn parse_codex_window(w: &JsonVal, prefix: Option<&str>) -> Option<QuotaBar> {
         value_text: format!("{}% left", rem.round() as i32),
         reset_text,
         reset_at_unix,
-        window_secs: if win_secs > 0 { Some(win_secs as u64) } else { None },
-        delta_pct: None,
     })
 }
 
@@ -1004,11 +943,6 @@ pub fn load_cached_quotas() -> [ProviderQuota; 4] {
                     pct_s.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
                 };
                 let reset_at_unix = bp.next().and_then(|s| s.trim().parse::<u64>().ok());
-                let window_secs = bp.next().and_then(|s| s.trim().parse::<u64>().ok());
-                let delta_pct = bp
-                    .next()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .filter(|&d| d != 0);
                 let lbl_c = lbl.trim();
                 if !lbl_c.is_empty() {
                     bars.push(QuotaBar {
@@ -1017,8 +951,6 @@ pub fn load_cached_quotas() -> [ProviderQuota; 4] {
                         value_text: val_s.trim().to_string(),
                         reset_text: rst.trim().to_string(),
                         reset_at_unix,
-                        window_secs,
-                        delta_pct,
                     });
                 }
             }
@@ -1068,14 +1000,6 @@ pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
             if let Some(ts) = b.reset_at_unix {
                 out.push_str(&ts.to_string());
             }
-            out.push('~');
-            if let Some(ws) = b.window_secs {
-                out.push_str(&ws.to_string());
-            }
-            out.push('~');
-            if let Some(d) = b.delta_pct {
-                out.push_str(&d.to_string());
-            }
         }
         out.push('\n');
     }
@@ -1090,11 +1014,12 @@ pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
     }
 }
 
-/// Runs a CLI binary inside a 100% headless Windows ConPTY (`CreatePseudoConsole`), capturing
-/// its redirected stdout cleanly on a pipe while binding the ENTIRE process tree (including any
-/// grandchildren/daemons spawned after idle expiry) to an invisible kernel pseudo-console so
-/// neither `conhost.exe` nor Windows Terminal can EVER flash on screen!
-fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec<u8>> {
+/// Runs a CLI binary confined to an invisible Win32 Desktop (`CreateDesktopW("LucentHiddenCliDesk")`)
+/// with `CREATE_NO_WINDOW`. Because Windows desktop isolation binds the ENTIRE process tree
+/// (direct child + every grandchild daemon/MCP server/conhost/node/python) to that hidden desktop,
+/// it is kernel-impossible for ANY console or terminal window to EVER flash on your visible screen
+/// or steal focus!
+fn run_cli_hidden_desktop(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec<u8>> {
     #[repr(C)]
     struct SecurityAttributes {
         n_length: u32,
@@ -1123,16 +1048,24 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
         h_std_error: *mut c_void,
     }
     #[repr(C)]
-    struct StartupInfoExW {
-        startup_info: StartupInfoW,
-        lp_attribute_list: *mut c_void,
-    }
-    #[repr(C)]
     struct ProcessInformation {
         h_process: *mut c_void,
         h_thread: *mut c_void,
         dw_process_id: u32,
         dw_thread_id: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateDesktopW(
+            lpszDesktop: *const u16,
+            lpszDevice: *const u16,
+            pDevmode: *mut c_void,
+            dwFlags: u32,
+            dwDesiredAccess: u32,
+            lpsa: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseDesktop(hDesktop: *mut c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -1159,22 +1092,6 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
             lpNumberOfBytesRead: *mut u32,
             lpOverlapped: *mut c_void,
         ) -> i32;
-        fn InitializeProcThreadAttributeList(
-            lpAttributeList: *mut c_void,
-            dwAttributeCount: u32,
-            dwFlags: u32,
-            lpSize: *mut usize,
-        ) -> i32;
-        fn UpdateProcThreadAttribute(
-            lpAttributeList: *mut c_void,
-            dwFlags: u32,
-            Attribute: usize,
-            lpValue: *mut c_void,
-            cbSize: usize,
-            lpPreviousValue: *mut c_void,
-            lpReturnSize: *mut usize,
-        ) -> i32;
-        fn DeleteProcThreadAttributeList(lpAttributeList: *mut c_void);
         fn CreateProcessW(
             lpApplicationName: *const u16,
             lpCommandLine: *mut u16,
@@ -1192,60 +1109,26 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
         fn CloseHandle(hObject: *mut c_void) -> i32;
     }
 
-    type FnCreatePseudoConsole =
-        unsafe extern "system" fn(u32, *mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32;
-    type FnClosePseudoConsole = unsafe extern "system" fn(*mut c_void);
-
-    static CONPTY: OnceLock<Option<(FnCreatePseudoConsole, FnClosePseudoConsole)>> = OnceLock::new();
-    let &(create_pty, close_pty) = CONPTY
-        .get_or_init(|| unsafe {
-            let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
-            let h = LoadLibraryW(k32.as_ptr());
-            if h.is_null() {
-                return None;
-            }
-            let p1 = GetProcAddress(h, b"CreatePseudoConsole\0".as_ptr())?;
-            let p2 = GetProcAddress(h, b"ClosePseudoConsole\0".as_ptr())?;
-            Some((std::mem::transmute(p1), std::mem::transmute(p2)))
-        })
-        .as_ref()?;
-
     const HANDLE_FLAG_INHERIT: u32 = 1;
     const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
-    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const DESKTOP_ALL_USER: u32 = 0x000F_01FF;
     const WAIT_OBJECT_0: u32 = 0;
 
     unsafe {
-        // 1. ConPTY pipes (invisible in-memory terminal for child & any grandchild daemons)
-        let mut pty_in_r: *mut c_void = null_mut();
-        let mut pty_in_w: *mut c_void = null_mut();
-        let mut pty_out_r: *mut c_void = null_mut();
-        let mut pty_out_w: *mut c_void = null_mut();
-        if CreatePipe(&mut pty_in_r, &mut pty_in_w, null(), 0) == 0 {
+        let mut desk_name: Vec<u16> = "LucentHiddenCliDesk\0".encode_utf16().collect();
+        let hdesk = CreateDesktopW(
+            desk_name.as_ptr(),
+            null(),
+            null_mut(),
+            0,
+            DESKTOP_ALL_USER,
+            null_mut(),
+        );
+        if hdesk.is_null() {
             return None;
         }
-        if CreatePipe(&mut pty_out_r, &mut pty_out_w, null(), 0) == 0 {
-            CloseHandle(pty_in_r);
-            CloseHandle(pty_in_w);
-            return None;
-        }
-        let coord: u32 = (40u32 << 16) | 120u32; // 120x40 invisible pseudo-console
-        let mut hpc: *mut c_void = null_mut();
-        if create_pty(coord, pty_in_r, pty_out_w, 0, &mut hpc) < 0 || hpc.is_null() {
-            CloseHandle(pty_in_r);
-            CloseHandle(pty_in_w);
-            CloseHandle(pty_out_r);
-            CloseHandle(pty_out_w);
-            return None;
-        }
-        // ConPTY duplicated its ends; close our copies of the PTY-side pipe ends now
-        CloseHandle(pty_in_r);
-        CloseHandle(pty_out_w);
 
-        // 2. Clean stdout capture pipe (explicitly inherited ONLY via HANDLE_LIST)
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: null_mut(),
@@ -1254,54 +1137,18 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
         let mut out_r: *mut c_void = null_mut();
         let mut out_w: *mut c_void = null_mut();
         if CreatePipe(&mut out_r, &mut out_w, &sa, 65536) == 0 {
-            close_pty(hpc);
-            CloseHandle(pty_in_w);
-            CloseHandle(pty_out_r);
+            CloseDesktop(hdesk);
             return None;
         }
         let _ = SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
-        // 3. Build STARTUPINFOEXW with BOTH PSEUDOCONSOLE and explicit HANDLE_LIST
-        let mut attr_size: usize = 0;
-        let _ = InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut attr_size);
-        let mut attr_buf = vec![0u8; attr_size.max(64)];
-        if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void, 2, 0, &mut attr_size)
-            == 0
-        {
-            CloseHandle(out_r);
-            CloseHandle(out_w);
-            close_pty(hpc);
-            CloseHandle(pty_in_w);
-            CloseHandle(pty_out_r);
-            return None;
-        }
-        let mut inherit_handles = [out_w];
-        let ok_attrs = UpdateProcThreadAttribute(
-            attr_buf.as_mut_ptr() as *mut c_void,
-            0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            hpc,
-            std::mem::size_of::<*mut c_void>(),
-            null_mut(),
-            null_mut(),
-        ) != 0
-            && UpdateProcThreadAttribute(
-                attr_buf.as_mut_ptr() as *mut c_void,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inherit_handles.as_mut_ptr() as *mut c_void,
-                std::mem::size_of::<*mut c_void>(),
-                null_mut(),
-                null_mut(),
-            ) != 0;
-
-        let mut si: StartupInfoExW = std::mem::zeroed();
-        si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
-        si.startup_info.dw_flags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-        si.startup_info.w_show_window = 0; // SW_HIDE
-        si.startup_info.h_std_output = out_w;
-        si.startup_info.h_std_error = out_w;
-        si.lp_attribute_list = attr_buf.as_mut_ptr() as *mut c_void;
+        let mut si: StartupInfoW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        si.lp_desktop = desk_name.as_mut_ptr();
+        si.dw_flags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.w_show_window = 0; // SW_HIDE
+        si.h_std_output = out_w;
+        si.h_std_error = out_w;
 
         let mut cmdline: Vec<u16> = format!("\"{}\" {}", exe, args)
             .encode_utf16()
@@ -1309,40 +1156,32 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
             .collect();
         let mut pi: ProcessInformation = std::mem::zeroed();
 
-        let created = ok_attrs
-            && CreateProcessW(
-                null(),
-                cmdline.as_mut_ptr(),
-                null_mut(),
-                null_mut(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT,
-                null_mut(),
-                null(),
-                &mut si.startup_info,
-                &mut pi,
-            ) != 0;
+        let created = CreateProcessW(
+            null(),
+            cmdline.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            1,
+            CREATE_NO_WINDOW,
+            null_mut(),
+            null(),
+            &mut si,
+            &mut pi,
+        ) != 0;
 
-        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void);
         CloseHandle(out_w);
-
         if !created {
             CloseHandle(out_r);
-            close_pty(hpc);
-            CloseHandle(pty_in_w);
-            CloseHandle(pty_out_r);
+            CloseDesktop(hdesk);
             return None;
         }
         CloseHandle(pi.h_thread);
 
-        // 4. Non-blocking drain of BOTH stdout pipe AND ConPTY output pipe while waiting for
-        //    the direct CLI process to exit (immune to long-lived grandchild daemons holding pipes!)
         let mut collected = Vec::with_capacity(8192);
         let mut chunk = [0u8; 4096];
-        let mut pty_trash = [0u8; 2048];
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-        let drain_pipe = |pipe: *mut c_void, mut dst: Option<&mut Vec<u8>>, scratch: &mut [u8]| {
+        let drain_out = |pipe: *mut c_void, dst: &mut Vec<u8>, scratch: &mut [u8]| {
             let mut avail: u32 = 0;
             while PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut avail, null_mut()) != 0
                 && avail > 0
@@ -1354,21 +1193,17 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
                 {
                     break;
                 }
-                if let Some(ref mut v) = dst {
-                    if v.len() < 512 * 1024 {
-                        v.extend_from_slice(&scratch[..got as usize]);
-                    }
+                if dst.len() < 512 * 1024 {
+                    dst.extend_from_slice(&scratch[..got as usize]);
                 }
             }
         };
 
         loop {
-            drain_pipe(out_r, Some(&mut collected), &mut chunk);
-            drain_pipe(pty_out_r, None, &mut pty_trash);
+            drain_out(out_r, &mut collected, &mut chunk);
             if WaitForSingleObject(pi.h_process, 20) == WAIT_OBJECT_0 {
-                // Final drain of any last buffered stdout bytes
                 std::thread::sleep(Duration::from_millis(15));
-                drain_pipe(out_r, Some(&mut collected), &mut chunk);
+                drain_out(out_r, &mut collected, &mut chunk);
                 break;
             }
             if Instant::now() >= deadline {
@@ -1379,9 +1214,7 @@ fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec
 
         CloseHandle(pi.h_process);
         CloseHandle(out_r);
-        close_pty(hpc);
-        CloseHandle(pty_in_w);
-        CloseHandle(pty_out_r);
+        CloseDesktop(hdesk);
         Some(collected)
     }
 }
@@ -1398,7 +1231,7 @@ fn fetch_antigravity() -> ProviderQuota {
     };
 
     let raw_bytes = if let Some(bytes) =
-        run_cli_headless_conpty(&agy_bin.to_string_lossy(), "usage --json", 20_000)
+        run_cli_hidden_desktop(&agy_bin.to_string_lossy(), "usage --json", 20_000)
     {
         bytes
     } else {
@@ -1523,16 +1356,6 @@ fn fetch_antigravity() -> ProviderQuota {
                     } else {
                         (String::new(), None)
                     };
-                let window_secs = if win_tag == "5h" {
-                    Some(5 * 3600)
-                } else if win_tag == "Daily" {
-                    Some(86_400)
-                } else if win_tag == "Weekly" {
-                    Some(7 * 86_400)
-                } else {
-                    None
-                };
-
                 group_bars.push((
                     sort_rank,
                     QuotaBar {
@@ -1541,8 +1364,6 @@ fn fetch_antigravity() -> ProviderQuota {
                         value_text: format!("{left_pct}% left"),
                         reset_text,
                         reset_at_unix,
-                        window_secs,
-                        delta_pct: None,
                     },
                 ));
             }
@@ -1560,8 +1381,6 @@ fn fetch_antigravity() -> ProviderQuota {
             value_text: "100% left".to_string(),
             reset_text: "Ready".to_string(),
             reset_at_unix: None,
-            window_secs: None,
-            delta_pct: None,
         });
     }
 
@@ -1733,8 +1552,6 @@ fn fetch_claude() -> ProviderQuota {
                 value_text: val_txt,
                 reset_text: String::new(),
                 reset_at_unix: None,
-                window_secs: None,
-                delta_pct: None,
             });
         }
     }
@@ -1746,8 +1563,6 @@ fn fetch_claude() -> ProviderQuota {
             value_text: "No active limit".to_string(),
             reset_text: String::new(),
             reset_at_unix: None,
-            window_secs: None,
-            delta_pct: None,
         });
     }
 
@@ -1770,13 +1585,6 @@ fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
         .and_then(|v| v.as_str())
         .and_then(parse_iso8601_epoch);
     let reset_text = ep.map(format_countdown_epoch).unwrap_or_default();
-    let window_secs = if key == "five_hour" {
-        Some(5 * 3600)
-    } else if key.starts_with("seven_day") {
-        Some(7 * 86_400)
-    } else {
-        None
-    };
 
     Some(QuotaBar {
         label,
@@ -1784,8 +1592,6 @@ fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
         value_text: format!("{}% left", rem.round() as i32),
         reset_text,
         reset_at_unix: ep.filter(|&e| e > 0).map(|e| e as u64),
-        window_secs,
-        delta_pct: None,
     })
 }
 
@@ -1893,8 +1699,6 @@ fn fetch_grok(cfg: &AiMonitorConfig) -> ProviderQuota {
             String::new()
         },
         reset_at_unix: None,
-        window_secs: None,
-        delta_pct: None,
     });
 
     out
@@ -2553,30 +2357,22 @@ mod tests {
         assert_eq!(bar_w.label, "Weekly");
         assert_eq!(bar_w.value_text, "69% left");
         assert!(bar_w.reset_text.contains("2d"));
-        // 31% used with ~71% of 7-day window elapsed -> Chill pace!
-        let now_u = now_unix_secs();
-        assert_eq!(bar_w.pace_info(now_u), Some(("Chill", PaceKind::Chill)));
 
-        // Verify session delta calculation & dock summary helper
-        let mut prev_q = ProviderQuota::empty(AiProvider::Codex);
-        prev_q.connected = true;
-        prev_q.bars.push(bar_w.clone());
-        let mut next_q = prev_q.clone();
-        next_q.bars[0].rem_pct = Some(63.0);
-        apply_session_deltas(&prev_q, &mut next_q);
-        assert_eq!(next_q.bars[0].delta_pct, Some(-6));
-
+        // Verify dock summary helper
+        let mut q = ProviderQuota::empty(AiProvider::Codex);
+        q.connected = true;
+        q.bars.push(bar_w);
         let mut cfg = AiMonitorConfig::default();
         cfg.enabled[AiProvider::Codex.idx()] = true;
         let qs = [
-            next_q,
+            q,
             ProviderQuota::empty(AiProvider::Antigravity),
             ProviderQuota::empty(AiProvider::Claude),
             ProviderQuota::empty(AiProvider::Grok),
         ];
         let (low, tip) = dock_ai_summary(&cfg, &qs);
-        assert_eq!(low, Some(63));
-        assert_eq!(tip.as_deref(), Some("AI Limits · Codex 63%"));
+        assert_eq!(low, Some(69));
+        assert_eq!(tip.as_deref(), Some("AI Limits · Codex 69%"));
 
         // 3. Live Codex + Antigravity verification (sanitized metadata only!)
         let q = fetch_codex();

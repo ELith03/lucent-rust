@@ -20,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_DEFAULT_PRECIS,
 };
 
-use crate::aimonitor::{now_unix_secs, AiMonitorConfig, AiProvider, AuthStatus, PaceKind, ProviderQuota};
+use crate::aimonitor::{now_unix_secs, AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota};
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
 use crate::audio_mixer::AudioMixerSnapshot;
 use crate::calendar::{
@@ -8988,21 +8988,6 @@ pub unsafe fn render_ai_popup(
                     } else {
                         let mut by = cy + 34.0;
                         for bar in &q.bars {
-                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
-                            let val_x = (324 - vw).max(205);
-                            let delta_str = bar.delta_pct.map(|d| {
-                                if d > 0 {
-                                    format!("(+{d}%)")
-                                } else {
-                                    format!("({d}%)")
-                                }
-                            });
-                            let label_max_w = if let Some(ref ds) = delta_str {
-                                let (dw, _) = text.measure(text.font_small_10, ds);
-                                (val_x - dw - 44).clamp(108, 195)
-                            } else {
-                                (val_x - 42).clamp(130, 195)
-                            };
                             text.draw_clipped(
                                 dst,
                                 cw,
@@ -9011,27 +8996,10 @@ pub unsafe fn render_ai_popup(
                                 &bar.label,
                                 36,
                                 by as i32,
-                                label_max_w,
+                                195,
                                 [226, 232, 246, 238],
                             );
-                            if let (Some(d), Some(ref ds)) = (bar.delta_pct, &delta_str) {
-                                let (dw, _) = text.measure(text.font_small_10, ds);
-                                let dcol = if d > 0 {
-                                    [102, 238, 148, 235]
-                                } else {
-                                    [255, 184, 96, 235]
-                                };
-                                text.draw(
-                                    dst,
-                                    cw,
-                                    ch,
-                                    text.font_small_10,
-                                    ds,
-                                    (val_x - dw - 5).max(146),
-                                    by as i32 + 1,
-                                    dcol,
-                                );
-                            }
+                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
                             let val_col = match bar.rem_pct {
                                 Some(pct) => ai_remaining_bar_color(pct, [168, 224, 255, 255]),
                                 None => [186, 234, 206, 245],
@@ -9042,7 +9010,7 @@ pub unsafe fn render_ai_popup(
                                 ch,
                                 text.font_small_10,
                                 &bar.value_text,
-                                val_x,
+                                (324 - vw).max(200),
                                 by as i32 + 1,
                                 val_col,
                             );
@@ -9070,29 +9038,8 @@ pub unsafe fn render_ai_popup(
                                     &live_rst,
                                     36,
                                     by as i32 + 23,
-                                    218,
+                                    288,
                                     [162, 174, 198, 192],
-                                );
-                            }
-                            if let Some((pace_lbl, pace_kind)) = bar.pace_info(now_u) {
-                                let (pw_p, _) = text.measure(text.font_small_10, pace_lbl);
-                                let pill_w = (pw_p + 10) as f32;
-                                let pill_x = 324.0 - pill_w;
-                                let (pbg, pfg) = match pace_kind {
-                                    PaceKind::Chill => ([48, 209, 88, 42], [116, 242, 154, 235]),
-                                    PaceKind::OnPace => ([10, 132, 255, 44], [134, 206, 255, 235]),
-                                    PaceKind::Fast => ([255, 118, 52, 56], [255, 176, 112, 245]),
-                                };
-                                fill_rrect(dst, cw, ch, pill_x, by + 22.0, pill_w, 13.0, 6.5, pbg);
-                                text.draw_centered(
-                                    dst,
-                                    cw,
-                                    ch,
-                                    text.font_small_10,
-                                    pace_lbl,
-                                    pill_x + pill_w * 0.5,
-                                    by as i32 + 22,
-                                    pfg,
                                 );
                             }
                             by += ai_bar_height(!bar.reset_text.is_empty());

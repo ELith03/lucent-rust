@@ -5918,11 +5918,10 @@ unsafe extern "system" fn ai_wnd_proc(
                 let mut changed = false;
                 let mut any_ok = false;
                 let mut low_alert: Option<String> = None;
-                for (gen, mut q) in drained {
+                for (gen, q) in drained {
                     let idx = q.provider.idx();
                     if gen == app.ai_gen[idx] {
                         if q.connected && !q.bars.is_empty() {
-                            aimonitor::apply_session_deltas(&app.ai_quotas[idx], &mut q);
                             any_ok = true;
                             if app.ai_cfg.enabled[idx] && low_alert.is_none() {
                                 for bar in &q.bars {
@@ -11070,8 +11069,6 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "94% left".to_string(),
                         reset_text: "Resets in 3h 42m".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 3 * 3600 + 42 * 60),
-                        window_secs: Some(5 * 3600),
-                        delta_pct: None,
                     },
                     QuotaBar {
                         label: "Weekly".to_string(),
@@ -11079,8 +11076,6 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "69% left".to_string(),
                         reset_text: "Resets in 4d 11h".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 86400 + 11 * 3600),
-                        window_secs: Some(7 * 86400),
-                        delta_pct: Some(-4),
                     },
                 ],
                 error: None,
@@ -11099,8 +11094,6 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "82% left".to_string(),
                         reset_text: "Resets in 4h 12m".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 3600 + 12 * 60),
-                        window_secs: Some(5 * 3600),
-                        delta_pct: Some(-6),
                     },
                     QuotaBar {
                         label: "Claude & GPT · Weekly".to_string(),
@@ -11108,8 +11101,6 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "12% left".to_string(),
                         reset_text: "Resets in 2d 6h".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 2 * 86400 + 6 * 3600),
-                        window_secs: Some(7 * 86400),
-                        delta_pct: None,
                     },
                 ],
                 error: None,

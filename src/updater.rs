@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
-    MB_YESNO, WM_CLOSE,
+    MB_YESNO, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -567,11 +568,41 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             return;
         }
 
-        // Launch the newly installed binary with `--after-update` (waits cleanly for our
-        // single-instance mutex to release) and ask the old instance to exit!
-        let _ = std::process::Command::new(&cur_exe)
-            .arg("--after-update")
-            .spawn();
+        // Launch the newly installed binary detached from any parent/Task Scheduler Job Object
+        // via ShellExecuteW (with `--after-update` so it waits cleanly for our mutex release),
+        // then ask the old instance to exit!
+        let w_open = wide("open");
+        let w_exe = wide(&cur_exe.to_string_lossy());
+        let w_args = wide("--after-update");
+        let w_dir = cur_exe
+            .parent()
+            .map(|p| wide(&p.to_string_lossy()))
+            .unwrap_or_else(|| wide(""));
+        let launched = unsafe {
+            (ShellExecuteW(
+                null_mut(),
+                w_open.as_ptr(),
+                w_exe.as_ptr(),
+                w_args.as_ptr(),
+                if w_dir.len() > 1 { w_dir.as_ptr() } else { null() },
+                SW_SHOWNORMAL,
+            ) as isize)
+                > 32
+        };
+        if !launched {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            let _ = std::process::Command::new(&cur_exe)
+                .arg("--after-update")
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
+                .spawn()
+                .or_else(|_| {
+                    std::process::Command::new(&cur_exe)
+                        .arg("--after-update")
+                        .spawn()
+                });
+        }
         unsafe {
             PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
         }

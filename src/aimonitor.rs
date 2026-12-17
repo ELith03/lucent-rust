@@ -935,6 +935,302 @@ pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
     }
 }
 
+/// Runs a CLI binary inside a 100% headless Windows ConPTY (`CreatePseudoConsole`), capturing
+/// its redirected stdout cleanly on a pipe while binding the ENTIRE process tree (including any
+/// grandchildren/daemons spawned after idle expiry) to an invisible kernel pseudo-console so
+/// neither `conhost.exe` nor Windows Terminal can EVER flash on screen!
+fn run_cli_headless_conpty(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            hReadPipe: *mut *mut c_void,
+            hWritePipe: *mut *mut c_void,
+            lpPipeAttributes: *const SecurityAttributes,
+            nSize: u32,
+        ) -> i32;
+        fn SetHandleInformation(hObject: *mut c_void, dwMask: u32, dwFlags: u32) -> i32;
+        fn PeekNamedPipe(
+            hNamedPipe: *mut c_void,
+            lpBuffer: *mut u8,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
+        fn ReadFile(
+            hFile: *mut c_void,
+            lpBuffer: *mut u8,
+            nNumberOfBytesToRead: u32,
+            lpNumberOfBytesRead: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lpAttributeList: *mut c_void,
+            dwAttributeCount: u32,
+            dwFlags: u32,
+            lpSize: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lpAttributeList: *mut c_void,
+            dwFlags: u32,
+            Attribute: usize,
+            lpValue: *mut c_void,
+            cbSize: usize,
+            lpPreviousValue: *mut c_void,
+            lpReturnSize: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lpAttributeList: *mut c_void);
+        fn CreateProcessW(
+            lpApplicationName: *const u16,
+            lpCommandLine: *mut u16,
+            lpProcessAttributes: *mut c_void,
+            lpThreadAttributes: *mut c_void,
+            bInheritHandles: i32,
+            dwCreationFlags: u32,
+            lpEnvironment: *mut c_void,
+            lpCurrentDirectory: *const u16,
+            lpStartupInfo: *mut StartupInfoW,
+            lpProcessInformation: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+        fn TerminateProcess(hProcess: *mut c_void, uExitCode: u32) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+
+    type FnCreatePseudoConsole =
+        unsafe extern "system" fn(u32, *mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32;
+    type FnClosePseudoConsole = unsafe extern "system" fn(*mut c_void);
+
+    static CONPTY: OnceLock<Option<(FnCreatePseudoConsole, FnClosePseudoConsole)>> = OnceLock::new();
+    let &(create_pty, close_pty) = CONPTY
+        .get_or_init(|| unsafe {
+            let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(k32.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let p1 = GetProcAddress(h, b"CreatePseudoConsole\0".as_ptr())?;
+            let p2 = GetProcAddress(h, b"ClosePseudoConsole\0".as_ptr())?;
+            Some((std::mem::transmute(p1), std::mem::transmute(p2)))
+        })
+        .as_ref()?;
+
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    unsafe {
+        // 1. ConPTY pipes (invisible in-memory terminal for child & any grandchild daemons)
+        let mut pty_in_r: *mut c_void = null_mut();
+        let mut pty_in_w: *mut c_void = null_mut();
+        let mut pty_out_r: *mut c_void = null_mut();
+        let mut pty_out_w: *mut c_void = null_mut();
+        if CreatePipe(&mut pty_in_r, &mut pty_in_w, null(), 0) == 0 {
+            return None;
+        }
+        if CreatePipe(&mut pty_out_r, &mut pty_out_w, null(), 0) == 0 {
+            CloseHandle(pty_in_r);
+            CloseHandle(pty_in_w);
+            return None;
+        }
+        let coord: u32 = (40u32 << 16) | 120u32; // 120x40 invisible pseudo-console
+        let mut hpc: *mut c_void = null_mut();
+        if create_pty(coord, pty_in_r, pty_out_w, 0, &mut hpc) < 0 || hpc.is_null() {
+            CloseHandle(pty_in_r);
+            CloseHandle(pty_in_w);
+            CloseHandle(pty_out_r);
+            CloseHandle(pty_out_w);
+            return None;
+        }
+        // ConPTY duplicated its ends; close our copies of the PTY-side pipe ends now
+        CloseHandle(pty_in_r);
+        CloseHandle(pty_out_w);
+
+        // 2. Clean stdout capture pipe (explicitly inherited ONLY via HANDLE_LIST)
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: null_mut(),
+            b_inherit_handle: 1,
+        };
+        let mut out_r: *mut c_void = null_mut();
+        let mut out_w: *mut c_void = null_mut();
+        if CreatePipe(&mut out_r, &mut out_w, &sa, 65536) == 0 {
+            close_pty(hpc);
+            CloseHandle(pty_in_w);
+            CloseHandle(pty_out_r);
+            return None;
+        }
+        let _ = SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+        // 3. Build STARTUPINFOEXW with BOTH PSEUDOCONSOLE and explicit HANDLE_LIST
+        let mut attr_size: usize = 0;
+        let _ = InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut attr_size);
+        let mut attr_buf = vec![0u8; attr_size.max(64)];
+        if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void, 2, 0, &mut attr_size)
+            == 0
+        {
+            CloseHandle(out_r);
+            CloseHandle(out_w);
+            close_pty(hpc);
+            CloseHandle(pty_in_w);
+            CloseHandle(pty_out_r);
+            return None;
+        }
+        let mut inherit_handles = [out_w];
+        let ok_attrs = UpdateProcThreadAttribute(
+            attr_buf.as_mut_ptr() as *mut c_void,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hpc,
+            std::mem::size_of::<*mut c_void>(),
+            null_mut(),
+            null_mut(),
+        ) != 0
+            && UpdateProcThreadAttribute(
+                attr_buf.as_mut_ptr() as *mut c_void,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles.as_mut_ptr() as *mut c_void,
+                std::mem::size_of::<*mut c_void>(),
+                null_mut(),
+                null_mut(),
+            ) != 0;
+
+        let mut si: StartupInfoExW = std::mem::zeroed();
+        si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+        si.startup_info.dw_flags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.startup_info.w_show_window = 0; // SW_HIDE
+        si.startup_info.h_std_output = out_w;
+        si.startup_info.h_std_error = out_w;
+        si.lp_attribute_list = attr_buf.as_mut_ptr() as *mut c_void;
+
+        let mut cmdline: Vec<u16> = format!("\"{}\" {}", exe, args)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut pi: ProcessInformation = std::mem::zeroed();
+
+        let created = ok_attrs
+            && CreateProcessW(
+                null(),
+                cmdline.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT,
+                null_mut(),
+                null(),
+                &mut si.startup_info,
+                &mut pi,
+            ) != 0;
+
+        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void);
+        CloseHandle(out_w);
+
+        if !created {
+            CloseHandle(out_r);
+            close_pty(hpc);
+            CloseHandle(pty_in_w);
+            CloseHandle(pty_out_r);
+            return None;
+        }
+        CloseHandle(pi.h_thread);
+
+        // 4. Non-blocking drain of BOTH stdout pipe AND ConPTY output pipe while waiting for
+        //    the direct CLI process to exit (immune to long-lived grandchild daemons holding pipes!)
+        let mut collected = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 4096];
+        let mut pty_trash = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        let drain_pipe = |pipe: *mut c_void, mut dst: Option<&mut Vec<u8>>, scratch: &mut [u8]| {
+            let mut avail: u32 = 0;
+            while PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut avail, null_mut()) != 0
+                && avail > 0
+            {
+                let to_read = (avail as usize).min(scratch.len()) as u32;
+                let mut got: u32 = 0;
+                if ReadFile(pipe, scratch.as_mut_ptr(), to_read, &mut got, null_mut()) == 0
+                    || got == 0
+                {
+                    break;
+                }
+                if let Some(ref mut v) = dst {
+                    if v.len() < 512 * 1024 {
+                        v.extend_from_slice(&scratch[..got as usize]);
+                    }
+                }
+            }
+        };
+
+        loop {
+            drain_pipe(out_r, Some(&mut collected), &mut chunk);
+            drain_pipe(pty_out_r, None, &mut pty_trash);
+            if WaitForSingleObject(pi.h_process, 20) == WAIT_OBJECT_0 {
+                // Final drain of any last buffered stdout bytes
+                std::thread::sleep(Duration::from_millis(15));
+                drain_pipe(out_r, Some(&mut collected), &mut chunk);
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = TerminateProcess(pi.h_process, 1);
+                break;
+            }
+        }
+
+        CloseHandle(pi.h_process);
+        CloseHandle(out_r);
+        close_pty(hpc);
+        CloseHandle(pty_in_w);
+        CloseHandle(pty_out_r);
+        Some(collected)
+    }
+}
+
 fn fetch_antigravity() -> ProviderQuota {
     let mut out = ProviderQuota::empty(AiProvider::Antigravity);
     out.fetched_at = Some(Instant::now());
@@ -946,18 +1242,28 @@ fn fetch_antigravity() -> ProviderQuota {
         return out;
     };
 
-    let output = Command::new(&agy_bin)
-        .args(["usage", "--json"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let Ok(res) = output else {
-        out.error = Some("Failed to run `agy usage --json`".to_string());
-        return out;
+    let raw_bytes = if let Some(bytes) =
+        run_cli_headless_conpty(&agy_bin.to_string_lossy(), "usage --json", 20_000)
+    {
+        bytes
+    } else {
+        let Ok(res) = Command::new(&agy_bin)
+            .args(["usage", "--json"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            out.error = Some("Failed to run `agy usage --json`".to_string());
+            return out;
+        };
+        if res.stdout.is_empty() {
+            res.stderr
+        } else {
+            res.stdout
+        }
     };
 
-    let stdout = String::from_utf8_lossy(&res.stdout);
-    let stderr = String::from_utf8_lossy(&res.stderr);
+    let stdout = String::from_utf8_lossy(&raw_bytes);
+    let stderr = stdout.as_ref();
     let json_text = stdout
         .find('{')
         .map(|i| &stdout[i..])

@@ -8510,7 +8510,7 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
 // ============================================================================
 
 pub const AI_W: i32 = 360;
-pub const AI_H: i32 = 446;
+pub const AI_H: i32 = 488;
 const AI_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -8538,6 +8538,9 @@ pub enum AiHit {
     CardLogin(AiProvider),
     SetupToggle(AiProvider),
     SetupAction(AiProvider),
+    ToggleDockDot,
+    ToggleShowDelta,
+    ToggleShowPace,
     GrokOpenConsole,
     GrokTeamField,
     GrokKeyField,
@@ -8554,18 +8557,21 @@ fn ai_back_rect() -> [f32; 4] {
     [24.0, 24.0, 28.0, 26.0]
 }
 fn ai_setup_row_rect(i: usize) -> [f32; 4] {
-    [24.0, 66.0 + (i as f32) * 74.0, 312.0, 66.0]
+    [24.0, 64.0 + (i as f32) * 62.0, 312.0, 56.0]
 }
 fn ai_setup_toggle_rect(i: usize) -> [f32; 4] {
     let r = ai_setup_row_rect(i);
-    [r[0] + r[2] - 46.0, r[1] + 10.0, 36.0, 20.0]
+    [r[0] + r[2] - 46.0, r[1] + 7.0, 36.0, 18.0]
 }
 fn ai_setup_action_rect(i: usize) -> [f32; 4] {
     let r = ai_setup_row_rect(i);
-    [r[0] + r[2] - 72.0, r[1] + 36.0, 62.0, 22.0]
+    [r[0] + r[2] - 70.0, r[1] + 30.0, 60.0, 20.0]
+}
+fn ai_opt_row_rect(i: usize) -> [f32; 4] {
+    [30.0, 336.0 + (i as f32) * 24.0, 300.0, 22.0]
 }
 fn ai_done_setup_rect() -> [f32; 4] {
-    [24.0, 370.0, 312.0, 32.0]
+    [24.0, 418.0, 312.0, 30.0]
 }
 fn ai_grok_console_rect() -> [f32; 4] {
     [24.0, 128.0, 312.0, 28.0]
@@ -8629,7 +8635,7 @@ pub fn ai_max_scroll(cfg: &AiMonitorConfig, quotas: &[ProviderQuota; 4]) -> usiz
         let mut fits_all = true;
         for (k, p) in enabled.iter().copied().skip(s).enumerate() {
             let h = ai_card_height(&quotas[p.idx()], cfg.collapsed[p.idx()]);
-            if cy + h > 408.0 && k > 0 {
+            if cy + h > 450.0 && k > 0 {
                 fits_all = false;
                 break;
             }
@@ -8667,7 +8673,7 @@ pub fn ai_popup_hit_test(
                 let collapsed = cfg.collapsed[p.idx()];
                 let q = &quotas[p.idx()];
                 let ch_card = ai_card_height(q, collapsed);
-                if cy + ch_card > 408.0 && drawn > 0 {
+                if cy + ch_card > 450.0 && drawn > 0 {
                     break;
                 }
                 // Entire header row (or entire collapsed pill) toggles shrink/expand
@@ -8699,6 +8705,15 @@ pub fn ai_popup_hit_test(
                 {
                     return AiHit::SetupToggle(p);
                 }
+            }
+            if cal_hit_rect(x, y, ai_opt_row_rect(0)) {
+                return AiHit::ToggleDockDot;
+            }
+            if cal_hit_rect(x, y, ai_opt_row_rect(1)) {
+                return AiHit::ToggleShowDelta;
+            }
+            if cal_hit_rect(x, y, ai_opt_row_rect(2)) {
+                return AiHit::ToggleShowPace;
             }
             if cfg.any_enabled() && cal_hit_rect(x, y, ai_done_setup_rect()) {
                 return AiHit::DoneSetupBtn;
@@ -8808,7 +8823,7 @@ pub unsafe fn render_ai_popup(
                 let collapsed = cfg.collapsed[p.idx()];
                 let q = &quotas[p.idx()];
                 let card_h = ai_card_height(q, collapsed);
-                if cy + card_h > 408.0 && drawn > 0 {
+                if cy + card_h > 450.0 && drawn > 0 {
                     break;
                 }
                 let accent = p.accent();
@@ -8988,6 +9003,25 @@ pub unsafe fn render_ai_popup(
                     } else {
                         let mut by = cy + 34.0;
                         for bar in &q.bars {
+                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
+                            let val_x = (324 - vw).max(200);
+                            let mut lbl_max_w = 195;
+                            if cfg.show_delta {
+                                if let Some(d) = bar.delta_pct {
+                                    let d_str = if d > 0 { format!("(+{d}%)") } else { format!("({d}%)") };
+                                    let (dw, _) = text.measure(text.font_small_10, &d_str);
+                                    let d_x = val_x - dw - 5;
+                                    if d_x > 165 {
+                                        let d_col = if d > 0 {
+                                            [96, 238, 152, 235]
+                                        } else {
+                                            [255, 196, 118, 220]
+                                        };
+                                        text.draw(dst, cw, ch, text.font_small_10, &d_str, d_x, by as i32 + 1, d_col);
+                                        lbl_max_w = (d_x - 42).clamp(110, 195);
+                                    }
+                                }
+                            }
                             text.draw_clipped(
                                 dst,
                                 cw,
@@ -8996,10 +9030,9 @@ pub unsafe fn render_ai_popup(
                                 &bar.label,
                                 36,
                                 by as i32,
-                                195,
+                                lbl_max_w,
                                 [226, 232, 246, 238],
                             );
-                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
                             let val_col = match bar.rem_pct {
                                 Some(pct) => ai_remaining_bar_color(pct, [168, 224, 255, 255]),
                                 None => [186, 234, 206, 245],
@@ -9010,7 +9043,7 @@ pub unsafe fn render_ai_popup(
                                 ch,
                                 text.font_small_10,
                                 &bar.value_text,
-                                (324 - vw).max(200),
+                                val_x,
                                 by as i32 + 1,
                                 val_col,
                             );
@@ -9029,6 +9062,7 @@ pub unsafe fn render_ai_popup(
                             }
 
                             let live_rst = bar.live_reset_text(now_u);
+                            let pace_opt = if cfg.show_pace { bar.pace_info(now_u) } else { None };
                             if !live_rst.is_empty() {
                                 text.draw_clipped(
                                     dst,
@@ -9038,8 +9072,26 @@ pub unsafe fn render_ai_popup(
                                     &live_rst,
                                     36,
                                     by as i32 + 23,
-                                    288,
+                                    if pace_opt.is_some() { 215 } else { 288 },
                                     [162, 174, 198, 192],
+                                );
+                            }
+                            if let Some(pace) = pace_opt {
+                                let plbl = pace.label();
+                                let (pbg, pfg) = pace.colors();
+                                let (pw_txt, _) = text.measure(text.font_small_10, plbl);
+                                let pw_pill = (pw_txt as f32 + 10.0).clamp(34.0, 62.0);
+                                let px_pill = 324.0 - pw_pill;
+                                fill_rrect(dst, cw, ch, px_pill, by + 23.0, pw_pill, 13.5, 6.75, pbg);
+                                text.draw_centered(
+                                    dst,
+                                    cw,
+                                    ch,
+                                    text.font_small_10,
+                                    plbl,
+                                    px_pill + pw_pill * 0.5,
+                                    by as i32 + 23,
+                                    pfg,
                                 );
                             }
                             by += ai_bar_height(!bar.reset_text.is_empty());
@@ -9063,7 +9115,7 @@ pub unsafe fn render_ai_popup(
                 text.font_small_10,
                 &foot,
                 cw as f32 * 0.5,
-                413,
+                456,
                 [168, 178, 198, 190],
             );
         }
@@ -9112,9 +9164,9 @@ pub unsafe fn render_ai_popup(
                     cw,
                     ch,
                     r[0] + 6.0,
-                    r[1] + 10.0,
+                    r[1] + 8.0,
                     3.0,
-                    r[3] - 20.0,
+                    r[3] - 16.0,
                     1.5,
                     if on { accent } else { [accent[0], accent[1], accent[2], 125] },
                 );
@@ -9126,7 +9178,7 @@ pub unsafe fn render_ai_popup(
                     text.font_semi_12,
                     p.name(),
                     r[0] as i32 + 17,
-                    r[1] as i32 + 10,
+                    r[1] as i32 + 7,
                     [246, 249, 255, 250],
                 );
 
@@ -9142,7 +9194,7 @@ pub unsafe fn render_ai_popup(
                         cw,
                         ch,
                         badge_x,
-                        r[1] + 11.0,
+                        r[1] + 8.0,
                         badge_w,
                         15.0,
                         7.5,
@@ -9155,7 +9207,7 @@ pub unsafe fn render_ai_popup(
                         text.font_small_10,
                         badge_lbl,
                         badge_x + badge_w * 0.5,
-                        r[1] as i32 + 12,
+                        r[1] as i32 + 9,
                         if det { [134, 248, 176, 255] } else { [186, 196, 214, 195] },
                     );
                 }
@@ -9168,7 +9220,7 @@ pub unsafe fn render_ai_popup(
                     text.font_small_10,
                     p.auth_hint(),
                     r[0] as i32 + 17,
-                    r[1] as i32 + 37,
+                    r[1] as i32 + 32,
                     214,
                     [174, 186, 208, 195],
                 );
@@ -9207,9 +9259,47 @@ pub unsafe fn render_ai_popup(
                     text.font_small_10,
                     a_lbl,
                     ab[0] + ab[2] * 0.5,
-                    ab[1] as i32 + 4,
+                    ab[1] as i32 + 3,
                     [232, 238, 250, 235],
                 );
+            }
+
+            // Display Options card (`y = 314..410`)
+            fill_rrect(dst, cw, ch, 24.0, 314.0, 312.0, 96.0, 12.0, [255, 255, 255, 13]);
+            fill_rrect(dst, cw, ch, 34.0, 314.0, 292.0, 1.0, 0.5, [255, 255, 255, 28]);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                "Display Options",
+                36,
+                319,
+                [176, 190, 214, 215],
+            );
+            let opts = [
+                ("Dock Status Dot (Active Pool)", cfg.show_dock_dot, AiHit::ToggleDockDot),
+                ("Session Delta (-6% / +84%)", cfg.show_delta, AiHit::ToggleShowDelta),
+                ("Burn-Rate Pace (Chill / Fast)", cfg.show_pace, AiHit::ToggleShowPace),
+            ];
+            for (i, (lbl, is_on, hit_id)) in opts.into_iter().enumerate() {
+                let rr = ai_opt_row_rect(i);
+                let hov = hover == hit_id;
+                if hov {
+                    fill_rrect(dst, cw, ch, rr[0], rr[1], rr[2], rr[3], 7.0, [255, 255, 255, 20]);
+                }
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    rr[0] as i32 + 6,
+                    rr[1] as i32 + 4,
+                    [232, 238, 250, 240],
+                );
+                let sw = [rr[0] + rr[2] - 36.0, rr[1] + 3.0, 30.0, 16.0];
+                draw_toggle_switch(dst, cw, ch, sw, is_on, hov);
             }
 
             // Bottom CTA Button
@@ -9233,7 +9323,7 @@ pub unsafe fn render_ai_popup(
                     text.font_semi_12,
                     "View Live Limits",
                     db[0] + db[2] * 0.5,
-                    db[1] as i32 + 8,
+                    db[1] as i32 + 7,
                     [255, 255, 255, 255],
                 );
             } else {
@@ -9245,7 +9335,7 @@ pub unsafe fn render_ai_popup(
                     text.font_reg_11,
                     "Toggle any provider above to start monitoring",
                     db[0] + db[2] * 0.5,
-                    db[1] as i32 + 8,
+                    db[1] as i32 + 7,
                     [176, 188, 210, 195],
                 );
             }
@@ -9257,7 +9347,7 @@ pub unsafe fn render_ai_popup(
                 text.font_small_10,
                 "Quotas fetch only when opened · 0% idle network & RAM",
                 cw as f32 * 0.5,
-                413,
+                456,
                 [162, 174, 196, 185],
             );
         }

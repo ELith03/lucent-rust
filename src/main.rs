@@ -1699,22 +1699,26 @@ impl DockApp {
             let now_u = aimonitor::now_unix_secs();
             let mut reset_msg: Option<String> = None;
             for p in AiProvider::ALL {
-                if !self.ai_cfg.enabled[p.idx()] {
+                if !self.ai_cfg.enabled[p.idx()] || self.ai_cfg.collapsed[p.idx()] {
                     continue;
                 }
                 let q = &self.ai_quotas[p.idx()];
                 if !q.connected {
                     continue;
                 }
+                let pid = p.idx() as u8;
                 for bar in &q.bars {
                     if let (Some(ts), Some(rem)) = (bar.reset_at_unix, bar.rem_pct) {
-                        if rem < 95.0 && now_u >= ts {
-                            let key = (p.idx() as u8, bar.label.clone(), ts);
-                            if !self.ai_reset_notified.contains(&key) {
+                        if rem < 95.0 && now_u >= ts && now_u <= ts.saturating_add(60) {
+                            let already = self
+                                .ai_reset_notified
+                                .iter()
+                                .any(|(pi, lbl, t)| *pi == pid && *t == ts && lbl == &bar.label);
+                            if !already {
                                 if self.ai_reset_notified.len() >= 16 {
                                     self.ai_reset_notified.remove(0);
                                 }
-                                self.ai_reset_notified.push(key);
+                                self.ai_reset_notified.push((pid, bar.label.clone(), ts));
                                 let tag = match p {
                                     AiProvider::Codex => "Codex",
                                     AiProvider::Antigravity => "AGY",
@@ -5918,22 +5922,26 @@ unsafe extern "system" fn ai_wnd_proc(
                 let mut changed = false;
                 let mut any_ok = false;
                 let mut low_alert: Option<String> = None;
-                for (gen, q) in drained {
+                for (gen, mut q) in drained {
                     let idx = q.provider.idx();
                     if gen == app.ai_gen[idx] {
                         if q.connected && !q.bars.is_empty() {
+                            aimonitor::apply_session_deltas(&app.ai_quotas[idx], &mut q);
                             any_ok = true;
-                            if app.ai_cfg.enabled[idx] && low_alert.is_none() {
+                            if app.ai_cfg.enabled[idx] && !app.ai_cfg.collapsed[idx] && low_alert.is_none() {
                                 for bar in &q.bars {
                                     if let Some(rem) = bar.rem_pct {
-                                        if rem <= 15.0 {
+                                        if rem > 0.5 && rem <= 15.0 {
                                             let ts = bar.reset_at_unix.unwrap_or(0);
-                                            let key = (idx as u8, bar.label.clone(), ts);
-                                            if !app.ai_low_notified.contains(&key) {
+                                            let pid = idx as u8;
+                                            let already = app.ai_low_notified.iter().any(|(pi, lbl, t)| {
+                                                *pi == pid && *t == ts && lbl == &bar.label
+                                            });
+                                            if !already {
                                                 if app.ai_low_notified.len() >= 16 {
                                                     app.ai_low_notified.remove(0);
                                                 }
-                                                app.ai_low_notified.push(key);
+                                                app.ai_low_notified.push((pid, bar.label.clone(), ts));
                                                 let tag = match q.provider {
                                                     AiProvider::Codex => "Codex",
                                                     AiProvider::Antigravity => "AGY",
@@ -6212,6 +6220,12 @@ unsafe extern "system" fn ai_wnd_proc(
                         let now_collapsed = !app.ai_cfg.collapsed[idx];
                         app.ai_cfg.collapsed[idx] = now_collapsed;
                         aimonitor::save_config(&app.ai_cfg);
+                        let (low_pct, tip) = aimonitor::dock_ai_summary(&app.ai_cfg, &app.ai_quotas);
+                        app.ai_lowest_pct = low_pct;
+                        app.ai_tooltip_cache = tip;
+                        if app.dock_shown {
+                            app.redraw_dock();
+                        }
                         if now_collapsed {
                             app.ai_quotas[idx].loading = false;
                             let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
@@ -6220,6 +6234,27 @@ unsafe extern "system" fn ai_wnd_proc(
                         } else if !app.refresh_ai_providers(false) {
                             app.redraw_ai(None);
                         }
+                    }
+                    AiHit::ToggleDockDot => {
+                        app.ai_cfg.show_dock_dot = !app.ai_cfg.show_dock_dot;
+                        aimonitor::save_config(&app.ai_cfg);
+                        let (low_pct, tip) = aimonitor::dock_ai_summary(&app.ai_cfg, &app.ai_quotas);
+                        app.ai_lowest_pct = low_pct;
+                        app.ai_tooltip_cache = tip;
+                        app.redraw_ai(None);
+                        if app.dock_shown {
+                            app.redraw_dock();
+                        }
+                    }
+                    AiHit::ToggleShowDelta => {
+                        app.ai_cfg.show_delta = !app.ai_cfg.show_delta;
+                        aimonitor::save_config(&app.ai_cfg);
+                        app.redraw_ai(None);
+                    }
+                    AiHit::ToggleShowPace => {
+                        app.ai_cfg.show_pace = !app.ai_cfg.show_pace;
+                        aimonitor::save_config(&app.ai_cfg);
+                        app.redraw_ai(None);
                     }
                     AiHit::SetupToggle(p) => {
                         let next = !app.ai_cfg.enabled[p.idx()];
@@ -11069,6 +11104,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "94% left".to_string(),
                         reset_text: "Resets in 3h 42m".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 3 * 3600 + 42 * 60),
+                        window_secs: Some(5 * 3600),
+                        delta_pct: None,
                     },
                     QuotaBar {
                         label: "Weekly".to_string(),
@@ -11076,6 +11113,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "69% left".to_string(),
                         reset_text: "Resets in 4d 11h".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 86400 + 11 * 3600),
+                        window_secs: Some(7 * 86_400),
+                        delta_pct: Some(-4),
                     },
                 ],
                 error: None,
@@ -11094,6 +11133,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "82% left".to_string(),
                         reset_text: "Resets in 4h 12m".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 3600 + 12 * 60),
+                        window_secs: Some(5 * 3600),
+                        delta_pct: Some(-6),
                     },
                     QuotaBar {
                         label: "Claude & GPT · Weekly".to_string(),
@@ -11101,6 +11142,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         value_text: "12% left".to_string(),
                         reset_text: "Resets in 2d 6h".to_string(),
                         reset_at_unix: Some(aimonitor::now_unix_secs() + 2 * 86400 + 6 * 3600),
+                        window_secs: Some(7 * 86_400),
+                        delta_pct: None,
                     },
                 ],
                 error: None,
@@ -11188,7 +11231,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         );
         render_osd_popup(&mut osd_buf, &OsdKind::NumLock { on: true }, &text);
 
-        let h4 = scale_px(660);
+        let h4 = scale_px(704);
         let dock_y4 = h4 - dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg4 = make_bg_h(h4);
         composite(&mut bg4, w, h4, &ai_mon_buf, ai_pw, ai_ph, scale_px(44), dock_y4 + pill_y_p - ai_ph - scale_px(6));

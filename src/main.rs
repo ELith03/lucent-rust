@@ -650,6 +650,10 @@ struct DockApp {
     peek_timer_ms: u32,
     popup_opened_at: Instant,
     ai_cli_scan_started: bool,
+    ai_lowest_pct: Option<u32>,
+    ai_tooltip_cache: Option<String>,
+    ai_reset_notified: Vec<(u8, String, u64)>,
+    ai_low_notified: Vec<(u8, String, u64)>,
 
     // Screen Time Today popup state (1 Hz AFK-aware active app tracker)
     usage_open: bool,
@@ -1490,6 +1494,8 @@ impl DockApp {
                 focus_mmss.as_deref(),
                 self.winlist_open || self.preview_from_dock,
                 ole_dock_prog,
+                self.ai_lowest_pct,
+                self.ai_tooltip_cache.as_deref(),
                 &self.text,
             );
             let pos = self.dock_origin();
@@ -1685,6 +1691,48 @@ impl DockApp {
             let today = Ymd { year: ty, month: tm, day: td };
             if let Some(due_item) = self.calendar_notes.take_due_reminder(today, hh as u8, mm as u8) {
                 self.open_reminder_alert(due_item);
+            }
+        }
+
+        // Zero-network local AI quota reset celebration check (reads cached reset timestamps only!)
+        if self.ai_cfg.any_enabled() {
+            let now_u = aimonitor::now_unix_secs();
+            let mut reset_msg: Option<String> = None;
+            for p in AiProvider::ALL {
+                if !self.ai_cfg.enabled[p.idx()] {
+                    continue;
+                }
+                let q = &self.ai_quotas[p.idx()];
+                if !q.connected {
+                    continue;
+                }
+                for bar in &q.bars {
+                    if let (Some(ts), Some(rem)) = (bar.reset_at_unix, bar.rem_pct) {
+                        if rem < 95.0 && now_u >= ts {
+                            let key = (p.idx() as u8, bar.label.clone(), ts);
+                            if !self.ai_reset_notified.contains(&key) {
+                                if self.ai_reset_notified.len() >= 16 {
+                                    self.ai_reset_notified.remove(0);
+                                }
+                                self.ai_reset_notified.push(key);
+                                let tag = match p {
+                                    AiProvider::Codex => "Codex",
+                                    AiProvider::Antigravity => "AGY",
+                                    AiProvider::Claude => "Claude",
+                                    AiProvider::Grok => "Grok",
+                                };
+                                reset_msg = Some(format!("{tag} · {} reset!", bar.label));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if reset_msg.is_some() {
+                    break;
+                }
+            }
+            if let Some(label) = reset_msg {
+                self.show_osd(OsdKind::AiQuota { label, low: false }, 2600);
             }
         }
 
@@ -5869,11 +5917,41 @@ unsafe extern "system" fn ai_wnd_proc(
             with_app(|app| {
                 let mut changed = false;
                 let mut any_ok = false;
-                for (gen, q) in drained {
+                let mut low_alert: Option<String> = None;
+                for (gen, mut q) in drained {
                     let idx = q.provider.idx();
                     if gen == app.ai_gen[idx] {
                         if q.connected && !q.bars.is_empty() {
+                            aimonitor::apply_session_deltas(&app.ai_quotas[idx], &mut q);
                             any_ok = true;
+                            if app.ai_cfg.enabled[idx] && low_alert.is_none() {
+                                for bar in &q.bars {
+                                    if let Some(rem) = bar.rem_pct {
+                                        if rem <= 15.0 {
+                                            let ts = bar.reset_at_unix.unwrap_or(0);
+                                            let key = (idx as u8, bar.label.clone(), ts);
+                                            if !app.ai_low_notified.contains(&key) {
+                                                if app.ai_low_notified.len() >= 16 {
+                                                    app.ai_low_notified.remove(0);
+                                                }
+                                                app.ai_low_notified.push(key);
+                                                let tag = match q.provider {
+                                                    AiProvider::Codex => "Codex",
+                                                    AiProvider::Antigravity => "AGY",
+                                                    AiProvider::Claude => "Claude",
+                                                    AiProvider::Grok => "Grok",
+                                                };
+                                                low_alert = Some(format!(
+                                                    "{tag} · {} {}% left",
+                                                    bar.label,
+                                                    rem.round() as i32
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         app.ai_quotas[idx] = q;
                         changed = true;
@@ -5883,10 +5961,18 @@ unsafe extern "system" fn ai_wnd_proc(
                     aimonitor::save_cached_quotas(&app.ai_quotas);
                 }
                 if changed {
+                    let (low_pct, tip) = aimonitor::dock_ai_summary(&app.ai_cfg, &app.ai_quotas);
+                    app.ai_lowest_pct = low_pct;
+                    app.ai_tooltip_cache = tip;
                     let max_sc = ai_max_scroll(&app.ai_cfg, &app.ai_quotas);
                     app.ai_scroll = app.ai_scroll.min(max_sc);
                     if app.ai_open {
                         app.redraw_ai(None);
+                    } else if let Some(label) = low_alert {
+                        app.show_osd(OsdKind::AiQuota { label, low: true }, 2400);
+                    }
+                    if app.dock_shown {
+                        app.redraw_dock();
                     }
                 }
             });
@@ -6143,7 +6229,13 @@ unsafe extern "system" fn ai_wnd_proc(
                         if !next {
                             app.ai_quotas[p.idx()] = ProviderQuota::empty(p);
                         }
+                        let (low_pct, tip) = aimonitor::dock_ai_summary(&app.ai_cfg, &app.ai_quotas);
+                        app.ai_lowest_pct = low_pct;
+                        app.ai_tooltip_cache = tip;
                         app.redraw_ai(None);
+                        if app.dock_shown {
+                            app.redraw_dock();
+                        }
                     }
                     AiHit::SetupAction(p) => {
                         if p == AiProvider::Grok {
@@ -10040,6 +10132,10 @@ fn main() {
                 peek_timer_ms: 0,
                 popup_opened_at: Instant::now() - std::time::Duration::from_secs(5),
                 ai_cli_scan_started: false,
+                ai_lowest_pct: None,
+                ai_tooltip_cache: None,
+                ai_reset_notified: Vec::new(),
+                ai_low_notified: Vec::new(),
                 usage_open: false,
                 last_usage_close: Instant::now() - std::time::Duration::from_secs(5),
                 usage_hover: UsageHit::None,
@@ -10108,7 +10204,12 @@ fn main() {
             });
         });
 
-        with_app(|app| app.redraw_dock());
+        with_app(|app| {
+            let (low_pct, tip) = aimonitor::dock_ai_summary(&app.ai_cfg, &app.ai_quotas);
+            app.ai_lowest_pct = low_pct;
+            app.ai_tooltip_cache = tip;
+            app.redraw_dock();
+        });
         // Release one-time COM / Shell / icon-extraction startup pages back to OS standby list
         trim_working_set();
 
@@ -10635,6 +10736,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             false,
             None,
+            Some(84),
+            None,
             &text,
         );
         let demo_audio = AudioMixerSnapshot::default();
@@ -10726,6 +10829,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             None,
             false,
+            None,
+            Some(84),
             None,
             &text,
         );
@@ -10840,6 +10945,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             false,
             Some("26:18"),
             false,
+            None,
+            Some(84),
             None,
             &text,
         );
@@ -10962,12 +11069,18 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         rem_pct: Some(94.0),
                         value_text: "94% left".to_string(),
                         reset_text: "Resets in 3h 42m".to_string(),
+                        reset_at_unix: Some(aimonitor::now_unix_secs() + 3 * 3600 + 42 * 60),
+                        window_secs: Some(5 * 3600),
+                        delta_pct: None,
                     },
                     QuotaBar {
                         label: "Weekly".to_string(),
                         rem_pct: Some(69.0),
                         value_text: "69% left".to_string(),
                         reset_text: "Resets in 4d 11h".to_string(),
+                        reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 86400 + 11 * 3600),
+                        window_secs: Some(7 * 86400),
+                        delta_pct: Some(-4),
                     },
                 ],
                 error: None,
@@ -10985,12 +11098,18 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                         rem_pct: Some(82.0),
                         value_text: "82% left".to_string(),
                         reset_text: "Resets in 4h 12m".to_string(),
+                        reset_at_unix: Some(aimonitor::now_unix_secs() + 4 * 3600 + 12 * 60),
+                        window_secs: Some(5 * 3600),
+                        delta_pct: Some(-6),
                     },
                     QuotaBar {
                         label: "Claude & GPT · Weekly".to_string(),
                         rem_pct: Some(12.0),
                         value_text: "12% left".to_string(),
                         reset_text: "Resets in 2d 6h".to_string(),
+                        reset_at_unix: Some(aimonitor::now_unix_secs() + 2 * 86400 + 6 * 3600),
+                        window_secs: Some(7 * 86400),
+                        delta_pct: None,
                     },
                 ],
                 error: None,

@@ -17,6 +17,7 @@ pub enum OsdKind {
     EnergySaver { on: bool },
     NightLight { on: bool },
     KeepAwake { label: String },
+    AiQuota { label: String, low: bool },
 }
 
 pub struct OsdState {

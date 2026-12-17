@@ -93,12 +93,124 @@ pub enum AuthStatus {
     Missing,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PaceKind {
+    Chill,
+    OnPace,
+    Fast,
+}
+
 #[derive(Clone, Debug)]
 pub struct QuotaBar {
     pub label: String,
     pub rem_pct: Option<f32>, // 0.0..=100.0 remaining capacity (None = text-only readout)
     pub value_text: String,   // e.g. "94% left", "$48.50 left"
     pub reset_text: String,   // e.g. "Resets in 3h 18m"
+    pub reset_at_unix: Option<u64>,
+    pub window_secs: Option<u64>,
+    pub delta_pct: Option<i32>, // change vs previous refresh (e.g. -6 or +84)
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl QuotaBar {
+    /// Returns a live countdown string computed locally from `reset_at_unix` (zero network!).
+    pub fn live_reset_text(&self, now_unix: u64) -> String {
+        if let Some(rst) = self.reset_at_unix {
+            if rst > now_unix {
+                return format_countdown_secs((rst - now_unix) as i64);
+            } else {
+                return "Reset ready".to_string();
+            }
+        }
+        self.reset_text.clone()
+    }
+
+    /// Evaluates burn-rate pace (`Chill` / `On Pace` / `Fast`) by comparing `% used` against
+    /// how much of the quota window has elapsed.
+    pub fn pace_info(&self, now_unix: u64) -> Option<(&'static str, PaceKind)> {
+        let rem = self.rem_pct?;
+        let rst = self.reset_at_unix?;
+        let win = self.window_secs?;
+        if win < 1800 || rst <= now_unix || rem >= 98.0 {
+            return None;
+        }
+        let used_frac = ((100.0 - rem) / 100.0).clamp(0.0, 1.0);
+        if used_frac < 0.04 {
+            return None;
+        }
+        let rem_time = (rst - now_unix).min(win) as f32;
+        let elapsed_frac = (1.0 - rem_time / win as f32).clamp(0.0, 1.0);
+        if rem <= 15.0 || used_frac > elapsed_frac + 0.14 {
+            Some(("Fast", PaceKind::Fast))
+        } else if used_frac + 0.14 < elapsed_frac {
+            Some(("Chill", PaceKind::Chill))
+        } else {
+            Some(("On Pace", PaceKind::OnPace))
+        }
+    }
+}
+
+/// Computes per-bar session deltas (`new - prev`) when a fresh quota refresh completes.
+pub fn apply_session_deltas(prev: &ProviderQuota, next: &mut ProviderQuota) {
+    if !prev.connected || !next.connected {
+        return;
+    }
+    for bar in &mut next.bars {
+        let Some(new_p) = bar.rem_pct else { continue };
+        if let Some(old_bar) = prev.bars.iter().find(|b| b.label == bar.label) {
+            if let Some(old_p) = old_bar.rem_pct {
+                let diff = (new_p.round() as i32) - (old_p.round() as i32);
+                if diff != 0 {
+                    bar.delta_pct = Some(diff);
+                } else if old_bar.delta_pct.is_some() {
+                    bar.delta_pct = old_bar.delta_pct;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `(lowest_remaining_pct, dock_tooltip_summary)` across enabled connected providers.
+pub fn dock_ai_summary(cfg: &AiMonitorConfig, quotas: &[ProviderQuota; 4]) -> (Option<u32>, Option<String>) {
+    let mut lowest: Option<u32> = None;
+    let mut parts: Vec<String> = Vec::new();
+    for p in AiProvider::ALL {
+        if !cfg.enabled[p.idx()] {
+            continue;
+        }
+        let q = &quotas[p.idx()];
+        if !q.connected || q.bars.is_empty() {
+            continue;
+        }
+        let min_p = q
+            .bars
+            .iter()
+            .filter_map(|b| b.rem_pct)
+            .map(|v| v.clamp(0.0, 100.0).round() as u32)
+            .min();
+        if let Some(m) = min_p {
+            lowest = Some(lowest.map_or(m, |cur| cur.min(m)));
+            let tag = match p {
+                AiProvider::Codex => "Codex",
+                AiProvider::Antigravity => "AGY",
+                AiProvider::Claude => "Claude",
+                AiProvider::Grok => "Grok",
+            };
+            parts.push(format!("{tag} {m}%"));
+        }
+    }
+    let tip = if parts.is_empty() {
+        None
+    } else {
+        Some(format!("AI Limits · {}", parts.join(" · ")))
+    };
+    (lowest, tip)
 }
 
 #[derive(Clone, Debug)]
@@ -659,6 +771,9 @@ fn fetch_codex() -> ProviderQuota {
                 rem_pct: Some(100.0),
                 value_text: "Unlimited".to_string(),
                 reset_text: String::new(),
+                reset_at_unix: None,
+                window_secs: None,
+                delta_pct: None,
             });
         } else if has_cr {
             if let Some(bal) = cr.get("balance").and_then(|v| {
@@ -671,6 +786,9 @@ fn fetch_codex() -> ProviderQuota {
                     rem_pct: None,
                     value_text: format!("{bal} credits"),
                     reset_text: String::new(),
+                    reset_at_unix: None,
+                    window_secs: None,
+                    delta_pct: None,
                 });
             }
         }
@@ -691,6 +809,9 @@ fn fetch_codex() -> ProviderQuota {
                 "0% left".to_string()
             },
             reset_text: String::new(),
+            reset_at_unix: None,
+            window_secs: None,
+            delta_pct: None,
         });
     }
 
@@ -711,19 +832,32 @@ fn parse_codex_window(w: &JsonVal, prefix: Option<&str>) -> Option<QuotaBar> {
         _ => base_lbl,
     };
 
-    let reset_text = if let Some(after) = w.get("reset_after_seconds").and_then(|v| v.as_f64()) {
-        format_countdown_secs(after.round() as i64)
-    } else if let Some(epoch) = w.get("reset_at").and_then(|v| v.as_f64()) {
-        format_countdown_epoch(epoch.round() as i64)
-    } else {
-        String::new()
-    };
+    let now_u = now_unix_secs();
+    let (reset_text, reset_at_unix) =
+        if let Some(after) = w.get("reset_after_seconds").and_then(|v| v.as_f64()) {
+            let secs = after.round() as i64;
+            let rst = if secs > 0 {
+                Some(now_u.saturating_add(secs as u64))
+            } else {
+                None
+            };
+            (format_countdown_secs(secs), rst)
+        } else if let Some(epoch) = w.get("reset_at").and_then(|v| v.as_f64()) {
+            let ep = epoch.round() as i64;
+            let rst = if ep > 0 { Some(ep as u64) } else { None };
+            (format_countdown_epoch(ep), rst)
+        } else {
+            (String::new(), None)
+        };
 
     Some(QuotaBar {
         label,
         rem_pct: Some(rem),
         value_text: format!("{}% left", rem.round() as i32),
         reset_text,
+        reset_at_unix,
+        window_secs: if win_secs > 0 { Some(win_secs as u64) } else { None },
+        delta_pct: None,
     })
 }
 
@@ -860,7 +994,7 @@ pub fn load_cached_quotas() -> [ProviderQuota; 4] {
         };
         let mut bars = Vec::new();
         for b_raw in bars_s.split(';') {
-            let mut bp = b_raw.splitn(4, '~');
+            let mut bp = b_raw.split('~');
             if let (Some(lbl), Some(pct_s), Some(val_s), Some(rst)) =
                 (bp.next(), bp.next(), bp.next(), bp.next())
             {
@@ -869,6 +1003,12 @@ pub fn load_cached_quotas() -> [ProviderQuota; 4] {
                 } else {
                     pct_s.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
                 };
+                let reset_at_unix = bp.next().and_then(|s| s.trim().parse::<u64>().ok());
+                let window_secs = bp.next().and_then(|s| s.trim().parse::<u64>().ok());
+                let delta_pct = bp
+                    .next()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .filter(|&d| d != 0);
                 let lbl_c = lbl.trim();
                 if !lbl_c.is_empty() {
                     bars.push(QuotaBar {
@@ -876,6 +1016,9 @@ pub fn load_cached_quotas() -> [ProviderQuota; 4] {
                         rem_pct,
                         value_text: val_s.trim().to_string(),
                         reset_text: rst.trim().to_string(),
+                        reset_at_unix,
+                        window_secs,
+                        delta_pct,
                     });
                 }
             }
@@ -921,6 +1064,18 @@ pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
             out.push_str(&clean(&b.value_text));
             out.push('~');
             out.push_str(&clean(&b.reset_text));
+            out.push('~');
+            if let Some(ts) = b.reset_at_unix {
+                out.push_str(&ts.to_string());
+            }
+            out.push('~');
+            if let Some(ws) = b.window_secs {
+                out.push_str(&ws.to_string());
+            }
+            out.push('~');
+            if let Some(d) = b.delta_pct {
+                out.push_str(&d.to_string());
+            }
         }
         out.push('\n');
     }
@@ -1350,16 +1505,32 @@ fn fetch_antigravity() -> ProviderQuota {
                     .or_else(|| b.get("resetTime"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let reset_text = if reset_raw.starts_with("1970-01-01") || reset_raw.is_empty() {
-                    if left_pct >= 100 {
-                        "Full · Ready".to_string()
+                let (reset_text, reset_at_unix) =
+                    if reset_raw.starts_with("1970-01-01") || reset_raw.is_empty() {
+                        (
+                            if left_pct >= 100 {
+                                "Full · Ready".to_string()
+                            } else {
+                                String::new()
+                            },
+                            None,
+                        )
+                    } else if let Some(ep) = parse_iso8601_epoch(reset_raw) {
+                        (
+                            format_countdown_epoch(ep),
+                            if ep > 0 { Some(ep as u64) } else { None },
+                        )
                     } else {
-                        String::new()
-                    }
+                        (String::new(), None)
+                    };
+                let window_secs = if win_tag == "5h" {
+                    Some(5 * 3600)
+                } else if win_tag == "Daily" {
+                    Some(86_400)
+                } else if win_tag == "Weekly" {
+                    Some(7 * 86_400)
                 } else {
-                    parse_iso8601_epoch(reset_raw)
-                        .map(format_countdown_epoch)
-                        .unwrap_or_default()
+                    None
                 };
 
                 group_bars.push((
@@ -1369,6 +1540,9 @@ fn fetch_antigravity() -> ProviderQuota {
                         rem_pct: Some(rem_pct),
                         value_text: format!("{left_pct}% left"),
                         reset_text,
+                        reset_at_unix,
+                        window_secs,
+                        delta_pct: None,
                     },
                 ));
             }
@@ -1385,6 +1559,9 @@ fn fetch_antigravity() -> ProviderQuota {
             rem_pct: Some(100.0),
             value_text: "100% left".to_string(),
             reset_text: "Ready".to_string(),
+            reset_at_unix: None,
+            window_secs: None,
+            delta_pct: None,
         });
     }
 
@@ -1555,6 +1732,9 @@ fn fetch_claude() -> ProviderQuota {
                 rem_pct: rem,
                 value_text: val_txt,
                 reset_text: String::new(),
+                reset_at_unix: None,
+                window_secs: None,
+                delta_pct: None,
             });
         }
     }
@@ -1565,6 +1745,9 @@ fn fetch_claude() -> ProviderQuota {
             rem_pct: Some(100.0),
             value_text: "No active limit".to_string(),
             reset_text: String::new(),
+            reset_at_unix: None,
+            window_secs: None,
+            delta_pct: None,
         });
     }
 
@@ -1582,18 +1765,27 @@ fn parse_claude_bucket(key: &str, val: &JsonVal) -> Option<QuotaBar> {
         "seven_day_haiku" => "Weekly · Haiku".to_string(),
         other => prettify_key(other),
     };
-    let reset_text = val
+    let ep = val
         .get("resets_at")
         .and_then(|v| v.as_str())
-        .and_then(parse_iso8601_epoch)
-        .map(format_countdown_epoch)
-        .unwrap_or_default();
+        .and_then(parse_iso8601_epoch);
+    let reset_text = ep.map(format_countdown_epoch).unwrap_or_default();
+    let window_secs = if key == "five_hour" {
+        Some(5 * 3600)
+    } else if key.starts_with("seven_day") {
+        Some(7 * 86_400)
+    } else {
+        None
+    };
 
     Some(QuotaBar {
         label,
         rem_pct: Some(rem),
         value_text: format!("{}% left", rem.round() as i32),
         reset_text,
+        reset_at_unix: ep.filter(|&e| e > 0).map(|e| e as u64),
+        window_secs,
+        delta_pct: None,
     })
 }
 
@@ -1700,6 +1892,9 @@ fn fetch_grok(cfg: &AiMonitorConfig) -> ProviderQuota {
         } else {
             String::new()
         },
+        reset_at_unix: None,
+        window_secs: None,
+        delta_pct: None,
     });
 
     out
@@ -2358,6 +2553,30 @@ mod tests {
         assert_eq!(bar_w.label, "Weekly");
         assert_eq!(bar_w.value_text, "69% left");
         assert!(bar_w.reset_text.contains("2d"));
+        // 31% used with ~71% of 7-day window elapsed -> Chill pace!
+        let now_u = now_unix_secs();
+        assert_eq!(bar_w.pace_info(now_u), Some(("Chill", PaceKind::Chill)));
+
+        // Verify session delta calculation & dock summary helper
+        let mut prev_q = ProviderQuota::empty(AiProvider::Codex);
+        prev_q.connected = true;
+        prev_q.bars.push(bar_w.clone());
+        let mut next_q = prev_q.clone();
+        next_q.bars[0].rem_pct = Some(63.0);
+        apply_session_deltas(&prev_q, &mut next_q);
+        assert_eq!(next_q.bars[0].delta_pct, Some(-6));
+
+        let mut cfg = AiMonitorConfig::default();
+        cfg.enabled[AiProvider::Codex.idx()] = true;
+        let qs = [
+            next_q,
+            ProviderQuota::empty(AiProvider::Antigravity),
+            ProviderQuota::empty(AiProvider::Claude),
+            ProviderQuota::empty(AiProvider::Grok),
+        ];
+        let (low, tip) = dock_ai_summary(&cfg, &qs);
+        assert_eq!(low, Some(63));
+        assert_eq!(tip.as_deref(), Some("AI Limits · Codex 63%"));
 
         // 3. Live Codex + Antigravity verification (sanitized metadata only!)
         let q = fetch_codex();

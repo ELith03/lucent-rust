@@ -20,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_DEFAULT_PRECIS,
 };
 
-use crate::aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota};
+use crate::aimonitor::{now_unix_secs, AiMonitorConfig, AiProvider, AuthStatus, PaceKind, ProviderQuota};
 use crate::apps::{wide, DockItem, IconCache, IconRgba, SearchEntry, TrayEntry, WindowEntry};
 use crate::audio_mixer::AudioMixerSnapshot;
 use crate::calendar::{
@@ -1567,6 +1567,8 @@ pub unsafe fn render_dock(
     focus_mmss: Option<&str>,
     winlist_open: bool,
     ole_drag_hover: Option<(usize, f32)>,
+    ai_lowest_pct: Option<u32>,
+    ai_tooltip: Option<&str>,
     text: &TextPainter,
 ) {
     let cw = metrics.canvas_w;
@@ -1842,8 +1844,18 @@ pub unsafe fn render_dock(
     draw_segment(dst, cw, ch, acx, acy - 3.1, acx, acy + 3.1, 0.76, ai_star_col);
     draw_segment(dst, cw, ch, acx - 3.1, acy, acx + 3.1, acy, 0.76, ai_star_col);
     fill_rrect(dst, cw, ch, acx - 1.15, acy - 1.15, 2.3, 2.3, 1.15, ai_star_col);
+    if let Some(pct) = ai_lowest_pct {
+        let pip_col = if pct <= 15 {
+            [255, 78, 70, 255]
+        } else if pct <= 45 {
+            [255, 194, 68, 255]
+        } else {
+            [58, 224, 120, 255]
+        };
+        fill_rrect(dst, cw, ch, ar[0] + ar[2] - 6.0, ar[1] + 2.5, 4.0, 4.0, 2.0, pip_col);
+    }
     if hover == DockHit::AiBtn {
-        tooltip = Some((acx, "AI Limit Monitor"));
+        tooltip = Some((acx, ai_tooltip.unwrap_or("AI Limit Monitor")));
     }
 
     draw_mini_tile(dst, metrics.usage_rect, hover == DockHit::UsageBtn, usage_open);
@@ -8468,6 +8480,28 @@ pub unsafe fn render_osd_popup(dst: &mut [u8], kind: &OsdKind, text: &TextPainte
                 if on { [255, 228, 128, 255] } else { [218, 224, 238, 225] },
             );
         }
+        OsdKind::AiQuota { ref label, low } => {
+            let (bg_c, star_c, txt_c) = if low {
+                ([255, 92, 72, 54], [255, 138, 112, 255], [255, 214, 200, 255])
+            } else {
+                ([48, 209, 88, 52], [96, 240, 146, 255], [214, 252, 228, 255])
+            };
+            fill_rrect(dst, cw, ch, icx - 8.5, icy - 8.5, 17.0, 17.0, 8.5, bg_c);
+            draw_segment(dst, cw, ch, icx, icy - 4.2, icx, icy + 4.2, 0.9, star_c);
+            draw_segment(dst, cw, ch, icx - 4.2, icy, icx + 4.2, icy, 0.9, star_c);
+            fill_rrect(dst, cw, ch, icx - 1.5, icy - 1.5, 3.0, 3.0, 1.5, star_c);
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                label,
+                bar_x as i32,
+                icy as i32 - 7,
+                (cw - bar_x as i32 - 14).max(80),
+                txt_c,
+            );
+        }
     }
 }
 
@@ -8718,6 +8752,7 @@ pub unsafe fn render_ai_popup(
 
     match page {
         AiPage::Monitor => {
+            let now_u = now_unix_secs();
             // Header: Title + Refresh + Manage Providers Gear
             text.draw(dst, cw, ch, text.font_bold_13, "AI Limit Monitor", 26, 28, [248, 250, 255, 255]);
 
@@ -8953,6 +8988,21 @@ pub unsafe fn render_ai_popup(
                     } else {
                         let mut by = cy + 34.0;
                         for bar in &q.bars {
+                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
+                            let val_x = (324 - vw).max(205);
+                            let delta_str = bar.delta_pct.map(|d| {
+                                if d > 0 {
+                                    format!("(+{d}%)")
+                                } else {
+                                    format!("({d}%)")
+                                }
+                            });
+                            let label_max_w = if let Some(ref ds) = delta_str {
+                                let (dw, _) = text.measure(text.font_small_10, ds);
+                                (val_x - dw - 44).clamp(108, 195)
+                            } else {
+                                (val_x - 42).clamp(130, 195)
+                            };
                             text.draw_clipped(
                                 dst,
                                 cw,
@@ -8961,10 +9011,27 @@ pub unsafe fn render_ai_popup(
                                 &bar.label,
                                 36,
                                 by as i32,
-                                195,
+                                label_max_w,
                                 [226, 232, 246, 238],
                             );
-                            let (vw, _) = text.measure(text.font_small_10, &bar.value_text);
+                            if let (Some(d), Some(ref ds)) = (bar.delta_pct, &delta_str) {
+                                let (dw, _) = text.measure(text.font_small_10, ds);
+                                let dcol = if d > 0 {
+                                    [102, 238, 148, 235]
+                                } else {
+                                    [255, 184, 96, 235]
+                                };
+                                text.draw(
+                                    dst,
+                                    cw,
+                                    ch,
+                                    text.font_small_10,
+                                    ds,
+                                    (val_x - dw - 5).max(146),
+                                    by as i32 + 1,
+                                    dcol,
+                                );
+                            }
                             let val_col = match bar.rem_pct {
                                 Some(pct) => ai_remaining_bar_color(pct, [168, 224, 255, 255]),
                                 None => [186, 234, 206, 245],
@@ -8975,7 +9042,7 @@ pub unsafe fn render_ai_popup(
                                 ch,
                                 text.font_small_10,
                                 &bar.value_text,
-                                (324 - vw).max(200),
+                                val_x,
                                 by as i32 + 1,
                                 val_col,
                             );
@@ -8993,16 +9060,39 @@ pub unsafe fn render_ai_popup(
                                 }
                             }
 
-                            if !bar.reset_text.is_empty() {
-                                text.draw(
+                            let live_rst = bar.live_reset_text(now_u);
+                            if !live_rst.is_empty() {
+                                text.draw_clipped(
                                     dst,
                                     cw,
                                     ch,
                                     text.font_small_10,
-                                    &bar.reset_text,
+                                    &live_rst,
                                     36,
                                     by as i32 + 23,
+                                    218,
                                     [162, 174, 198, 192],
+                                );
+                            }
+                            if let Some((pace_lbl, pace_kind)) = bar.pace_info(now_u) {
+                                let (pw_p, _) = text.measure(text.font_small_10, pace_lbl);
+                                let pill_w = (pw_p + 10) as f32;
+                                let pill_x = 324.0 - pill_w;
+                                let (pbg, pfg) = match pace_kind {
+                                    PaceKind::Chill => ([48, 209, 88, 42], [116, 242, 154, 235]),
+                                    PaceKind::OnPace => ([10, 132, 255, 44], [134, 206, 255, 235]),
+                                    PaceKind::Fast => ([255, 118, 52, 56], [255, 176, 112, 245]),
+                                };
+                                fill_rrect(dst, cw, ch, pill_x, by + 22.0, pill_w, 13.0, 6.5, pbg);
+                                text.draw_centered(
+                                    dst,
+                                    cw,
+                                    ch,
+                                    text.font_small_10,
+                                    pace_lbl,
+                                    pill_x + pill_w * 0.5,
+                                    by as i32 + 22,
+                                    pfg,
                                 );
                             }
                             by += ai_bar_height(!bar.reset_text.is_empty());

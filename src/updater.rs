@@ -367,12 +367,25 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     })
 }
 
+/// Returns `true` if `lucent-rust.old.exe` sits beside the current executable (an in-flight self-update).
+pub fn has_pending_old_exe() -> bool {
+    std::env::current_exe()
+        .map(|cur| cur.with_file_name("lucent-rust.old.exe").is_file())
+        .unwrap_or(false)
+}
+
 /// Removes any leftover `lucent-rust.old.exe` from a previous self-update cleanly on startup.
 pub fn cleanup_stale_old_exe() {
     if let Ok(cur) = std::env::current_exe() {
         let old = cur.with_file_name("lucent-rust.old.exe");
         if old.is_file() {
-            let _ = std::fs::remove_file(old);
+            // Brief retry while Windows finishes tearing down the exiting old process image handle
+            for _ in 0..8 {
+                if std::fs::remove_file(&old).is_ok() || !old.is_file() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
         }
         let staged = cur.with_file_name("lucent-rust.new.exe");
         if staged.is_file() {
@@ -554,8 +567,11 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             return;
         }
 
-        // Launch the newly installed binary and ask the old instance to exit cleanly!
-        let _ = std::process::Command::new(&cur_exe).spawn();
+        // Launch the newly installed binary with `--after-update` (waits cleanly for our
+        // single-instance mutex to release) and ask the old instance to exit!
+        let _ = std::process::Command::new(&cur_exe)
+            .arg("--after-update")
+            .spawn();
         unsafe {
             PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
         }

@@ -9194,9 +9194,9 @@ unsafe extern "system" fn launcher_wnd_proc(
 }
 
 fn main() {
-    updater::cleanup_stale_old_exe();
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 2 {
+    let after_update = args.iter().any(|a| a == "--after-update");
+    if args.len() >= 2 && !after_update {
         match args[1].as_str() {
             "--install-autostart" => {
                 if let Err(e) = autostart::enable() {
@@ -9251,13 +9251,29 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let mutex_name = wide("Local\\LucentRustSingleInstance");
-        let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        let wait_for_handoff = after_update || updater::has_pending_old_exe();
+        let mut mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS && wait_for_handoff {
+            // Wait up to 6s for the previous instance to finish WM_CLOSE cleanup and release the mutex
+            for _ in 0..100 {
+                if !mutex.is_null() {
+                    CloseHandle(mutex);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    break;
+                }
+            }
+        }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !mutex.is_null() {
                 CloseHandle(mutex);
             }
             return;
         }
+        // Previous instance has exited cleanly — delete any leftover lucent-rust.old.exe now!
+        updater::cleanup_stale_old_exe();
 
         // Hide the native Windows taskbar as early as possible on boot/login so it never flashes!
         let ole_ok = ole_drop::init_ole();

@@ -5,8 +5,10 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
@@ -14,6 +16,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) mod progress;
+
+static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct UpdateGuard;
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 #[link(name = "winhttp")]
 extern "system" {
@@ -136,6 +149,15 @@ fn parse_https_url(url: &str) -> Option<(&str, &str)> {
 }
 
 fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    https_get_with_progress(url, accept, max_bytes, |_| {})
+}
+
+fn https_get_with_progress(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(usize),
+) -> Result<Vec<u8>, String> {
     let (host, path) = parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
     unsafe {
         let ua = wide(&format!("lucent-rust/{}", CURRENT_VERSION));
@@ -195,7 +217,14 @@ fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>,
             if !got_status || !(200..300).contains(&status) {
                 Err(format!("GitHub returned HTTP {}", status))
             } else {
+                const CONTENT_LENGTH: u32 = 5;
+                let mut total = 0u32;
+                let got_length = WinHttpQueryHeaders(
+                    req, CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null(),
+                    (&mut total as *mut u32).cast(), &mut sz, null_mut(),
+                ) != 0;
                 let mut buf = [0u8; 16384];
+                let mut last_percent = 0;
                 loop {
                     let mut read: u32 = 0;
                     if WinHttpReadData(
@@ -205,7 +234,10 @@ fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>,
                         &mut read,
                     ) == 0
                     {
-                        break;
+                        WinHttpCloseHandle(req);
+                        WinHttpCloseHandle(conn);
+                        WinHttpCloseHandle(session);
+                        return Err("Download was interrupted".to_string());
                     }
                     if read == 0 {
                         break;
@@ -217,8 +249,19 @@ fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>,
                         return Err("Download exceeded safety size limit".to_string());
                     }
                     out.extend_from_slice(&buf[..read as usize]);
+                    if got_length && total > 0 {
+                        let percent = (out.len() * 85 / total as usize).min(85);
+                        if percent > last_percent {
+                            on_progress(percent);
+                            last_percent = percent;
+                        }
+                    }
                 }
-                Ok(out)
+                if got_length && out.len() != total as usize {
+                    Err("Download was incomplete".to_string())
+                } else {
+                    Ok(out)
+                }
             }
         } else {
             Err("Network error contacting GitHub".to_string())
@@ -401,6 +444,34 @@ fn show_msg(title: &str, body: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(null_mut(), wb.as_ptr(), wt.as_ptr(), flags | MB_TOPMOST) }
 }
 
+pub fn show_update_complete() {
+    std::thread::spawn(|| {
+        show_msg(
+            "Update complete",
+            &format!("Lucent Rust v{} is ready to use.", CURRENT_VERSION),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    });
+}
+
+pub fn show_restart_failed() {
+    show_msg("Lucent Rust", "Lucent Rust couldn’t restart. Close any open copy and open Lucent Rust again.", MB_OK | MB_ICONERROR);
+}
+
+pub fn wait_for_previous_process(pid: u32) -> bool {
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            // A process that has already exited needs no wait. The singleton
+            // mutex also guards cases where Windows denies access to it.
+            return true;
+        }
+        let exited = WaitForSingleObject(process, 15_000) == WAIT_OBJECT_0;
+        CloseHandle(process);
+        exited
+    }
+}
+
 fn verify_sha256_against_manifest(exe_bytes: &[u8], manifest_url: &str) -> Result<(), String> {
     let raw = https_get_bytes(manifest_url, "*/*", 64 * 1024)?;
     let text = String::from_utf8_lossy(&raw);
@@ -427,6 +498,8 @@ fn verify_sha256_against_manifest(exe_bytes: &[u8], manifest_url: &str) -> Resul
                 exp, actual
             ));
         }
+    } else {
+        return Err("Release checksum is missing or invalid".to_string());
     }
     Ok(())
 }
@@ -434,8 +507,12 @@ fn verify_sha256_against_manifest(exe_bytes: &[u8], manifest_url: &str) -> Resul
 /// Spawns an on-demand background thread that checks GitHub Releases, prompts the user if a
 /// newer version exists, verifies SHA-256, swaps the executable, and relaunches cleanly.
 pub fn check_for_updates_async(dock_hwnd: HWND) {
+    if UPDATE_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let hwnd_raw = dock_hwnd as usize;
     std::thread::spawn(move || {
+        let _active = UpdateGuard;
         let rel = match fetch_latest_release() {
             Ok(r) => r,
             Err(e) => {
@@ -491,10 +568,15 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             return;
         }
 
-        let bytes = match https_get_bytes(&rel.exe_url, "application/octet-stream", 16 * 1024 * 1024)
+        let progress = progress::Progress::open(hwnd_raw as HWND, 0);
+        let bytes = match https_get_with_progress(
+            &rel.exe_url, "application/octet-stream", 16 * 1024 * 1024,
+            |percent| progress.set(percent),
+        )
         {
             Ok(b) => b,
             Err(e) => {
+                drop(progress);
                 show_msg(
                     "Lucent Rust — Download Failed",
                     &format!("Could not download {}:\n\n{}", rel.tag, e),
@@ -503,9 +585,11 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
                 return;
             }
         };
+        progress.set(85);
 
         // Sanity-check PE header (`MZ`) & minimum size
         if bytes.len() < 100 * 1024 || &bytes[..2] != b"MZ" {
+            drop(progress);
             show_msg(
                 "Lucent Rust — Download Invalid",
                 "Downloaded file was not a valid Windows executable. Update aborted.",
@@ -516,6 +600,7 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
 
         if let Some(ref sha_url) = rel.sha_url {
             if let Err(e) = verify_sha256_against_manifest(&bytes, sha_url) {
+                drop(progress);
                 show_msg(
                     "Lucent Rust — Checksum Failed",
                     &format!("Security check failed; update aborted.\n\n{}", e),
@@ -524,10 +609,12 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
                 return;
             }
         }
+        progress.set(92);
 
         let cur_exe: PathBuf = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
+                drop(progress);
                 show_msg(
                     "Lucent Rust — Update Failed",
                     &format!("Could not locate current executable: {}", e),
@@ -540,6 +627,7 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
         let old_exe = cur_exe.with_file_name("lucent-rust.old.exe");
 
         if let Err(e) = std::fs::write(&new_exe, &bytes) {
+            drop(progress);
             show_msg(
                 "Lucent Rust — Write Failed",
                 &format!("Could not write staged update:\n\n{}", e),
@@ -550,6 +638,7 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
 
         let _ = std::fs::remove_file(&old_exe);
         if let Err(e) = std::fs::rename(&cur_exe, &old_exe) {
+            drop(progress);
             let _ = std::fs::remove_file(&new_exe);
             show_msg(
                 "Lucent Rust — Replace Failed",
@@ -559,6 +648,7 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             return;
         }
         if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
+            drop(progress);
             let _ = std::fs::rename(&old_exe, &cur_exe);
             show_msg(
                 "Lucent Rust — Replace Failed",
@@ -567,13 +657,16 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             );
             return;
         }
+        progress.set(98);
+        drop(progress);
 
         // Launch the newly installed binary detached from any parent/Task Scheduler Job Object
         // via ShellExecuteW (with `--after-update` so it waits cleanly for our mutex release),
         // then ask the old instance to exit!
         let w_open = wide("open");
         let w_exe = wide(&cur_exe.to_string_lossy());
-        let w_args = wide("--after-update");
+        let previous_pid = std::process::id().to_string();
+        let w_args = wide(&format!("--after-update {previous_pid}"));
         let w_dir = cur_exe
             .parent()
             .map(|p| wide(&p.to_string_lossy()))
@@ -589,22 +682,38 @@ pub fn check_for_updates_async(dock_hwnd: HWND) {
             ) as isize)
                 > 32
         };
-        if !launched {
+        let launched = launched || {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-            let _ = std::process::Command::new(&cur_exe)
-                .arg("--after-update")
+            std::process::Command::new(&cur_exe)
+                .args(["--after-update", &previous_pid])
                 .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
                 .spawn()
                 .or_else(|_| {
                     std::process::Command::new(&cur_exe)
-                        .arg("--after-update")
+                        .args(["--after-update", &previous_pid])
                         .spawn()
-                });
+                })
+                .is_ok()
+        };
+        if !launched {
+            let rollback = std::fs::rename(&cur_exe, &new_exe)
+                .and_then(|_| std::fs::rename(&old_exe, &cur_exe));
+            if rollback.is_ok() {
+                let _ = std::fs::remove_file(&new_exe);
+            }
+            let message = if rollback.is_ok() {
+                "The update couldn’t start. Your previous version is still running."
+            } else {
+                "The update couldn’t start. Keep Lucent Rust open and reinstall it from GitHub."
+            };
+            show_msg("Lucent Rust", message, MB_OK | MB_ICONERROR);
+            return;
         }
-        unsafe {
-            PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
+        if unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) } != 0 {
+            // Keep the Update menu guarded until this process exits.
+            std::mem::forget(_active);
         }
     });
 }

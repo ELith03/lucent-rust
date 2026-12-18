@@ -9376,28 +9376,36 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let mutex_name = wide("Local\\LucentRustSingleInstance");
-        let wait_for_handoff = after_update || updater::has_pending_old_exe();
-        let mut mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS && wait_for_handoff {
-            // Wait up to 6s for the previous instance to finish WM_CLOSE cleanup and release the mutex
-            for _ in 0..100 {
-                if !mutex.is_null() {
-                    CloseHandle(mutex);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
-                if GetLastError() != ERROR_ALREADY_EXISTS {
-                    break;
-                }
-            }
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if !mutex.is_null() {
-                CloseHandle(mutex);
-            }
+        let restart_progress = after_update.then(|| updater::progress::Progress::open(null_mut(), 98));
+        let previous_pid = args.windows(2).find(|pair| pair[0] == "--after-update")
+            .and_then(|pair| pair[1].parse().ok());
+        if previous_pid.is_some_and(|pid| !updater::wait_for_previous_process(pid)) {
+            drop(restart_progress);
+            updater::show_restart_failed();
             return;
         }
+        let mutex_name = wide("Local\\LucentRustSingleInstance");
+        let wait_for_handoff = after_update || updater::has_pending_old_exe();
+        let mut retries = if wait_for_handoff { 150 } else { 0 };
+        let mutex = loop {
+            let handle = CreateMutexW(null(), 0, mutex_name.as_ptr());
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if !handle.is_null() && !exists {
+                break handle;
+            }
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
+            if !exists || retries == 0 {
+                drop(restart_progress);
+                if after_update {
+                    updater::show_restart_failed();
+                }
+                return;
+            }
+            retries -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         // Previous instance has exited cleanly — delete any leftover lucent-rust.old.exe now!
         updater::cleanup_stale_old_exe();
 
@@ -9912,6 +9920,10 @@ fn main() {
         if dock_hwnd.is_null() {
             taskbar::restore_for_exit();
             CloseHandle(mutex);
+            drop(restart_progress);
+            if after_update {
+                updater::show_restart_failed();
+            }
             return;
         }
 
@@ -10250,6 +10262,10 @@ fn main() {
         // Gentle 1 Hz poll for live clock/stats/apps + adaptive edge-peek timer (0 Hz when pinned & idle!)
         SetTimer(dock_hwnd, TIMER_POLL, 1000, None);
         with_app(|app| app.sync_peek_timer());
+        drop(restart_progress);
+        if after_update {
+            updater::show_update_complete();
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

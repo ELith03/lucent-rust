@@ -1219,7 +1219,12 @@ pub fn save_cached_quotas(quotas: &[ProviderQuota; 4]) {
 /// (direct child + every grandchild daemon/MCP server/conhost/node/python) to that hidden desktop,
 /// it is kernel-impossible for ANY console or terminal window to EVER flash on your visible screen
 /// or steal focus!
-fn run_cli_hidden_desktop(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec<u8>> {
+fn run_cli_hidden_desktop(
+    exe: &str,
+    args: &str,
+    extra_env: &[(&str, &str)],
+    timeout_ms: u64,
+) -> Option<Vec<u8>> {
     #[repr(C)]
     struct SecurityAttributes {
         n_length: u32,
@@ -1356,14 +1361,32 @@ fn run_cli_hidden_desktop(exe: &str, args: &str, timeout_ms: u64) -> Option<Vec<
             .collect();
         let mut pi: ProcessInformation = std::mem::zeroed();
 
+        // Inherit our environment + caller overrides (sorted, UTF-16 double-NUL block).
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !extra_env.iter().any(|(ek, _)| k.eq_ignore_ascii_case(ek)))
+            .collect();
+        for (k, v) in extra_env {
+            vars.push(((*k).to_string(), (*v).to_string()));
+        }
+        vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+        let mut env_block: Vec<u16> = Vec::with_capacity(4096);
+        for (k, v) in &vars {
+            env_block.extend(k.encode_utf16());
+            env_block.push(b'=' as u16);
+            env_block.extend(v.encode_utf16());
+            env_block.push(0);
+        }
+        env_block.push(0);
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
         let created = CreateProcessW(
             null(),
             cmdline.as_mut_ptr(),
             null_mut(),
             null_mut(),
             1,
-            CREATE_NO_WINDOW,
-            null_mut(),
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr() as *mut c_void,
             null(),
             &mut si,
             &mut pi,
@@ -1430,13 +1453,22 @@ fn fetch_antigravity() -> ProviderQuota {
         return out;
     };
 
+    // ROOT CAUSE of the rare terminal flash (verified with a live window/process spy):
+    // when agy's throttled update check (`~/.gemini/antigravity-cli/last_check.timestamp`)
+    // is stale (~10+ min), `agy usage` spawns `agy --bg-updater`, which opens a NEW console.
+    // On Windows 11 the Default Terminal handoff COM-activates Windows Terminal on the user's
+    // visible desktop (escaping any hidden desktop) and it steals focus for ~300 ms.
+    // agy's own `AGY_CLI_DISABLE_AUTO_UPDATE=true` skips that updater for THIS call only;
+    // the user's normal agy / Antigravity sessions still auto-update as usual.
+    const AGY_ENV: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
     let raw_bytes = if let Some(bytes) =
-        run_cli_hidden_desktop(&agy_bin.to_string_lossy(), "usage --json", 20_000)
+        run_cli_hidden_desktop(&agy_bin.to_string_lossy(), "usage --json", &AGY_ENV, 20_000)
     {
         bytes
     } else {
         let Ok(res) = Command::new(&agy_bin)
             .args(["usage", "--json"])
+            .env(AGY_ENV[0].0, AGY_ENV[0].1)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         else {

@@ -8606,9 +8606,17 @@ fn ai_card_height(q: &ProviderQuota, collapsed: bool) -> f32 {
 }
 
 fn draw_ai_refresh_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
-    draw_arc(dst, cw, ch, cx, cy, 4.8, 0.85, -PI * 0.78, PI * 0.85, col);
-    draw_segment(dst, cw, ch, cx + 2.2, cy - 4.8, cx + 4.8, cy - 3.6, 0.85, col);
-    draw_segment(dst, cw, ch, cx + 4.8, cy - 3.6, cx + 3.4, cy - 1.0, 0.85, col);
+    let radius = 4.8;
+    let stroke = 0.85;
+    let end = PI * 11.0 / 6.0;
+    let (sin_end, cos_end) = end.sin_cos();
+    let tip_x = cx + radius * cos_end;
+    let tip_y = cy + radius * sin_end;
+
+    // Counterparts on either side of the clockwise tangent form the arrowhead.
+    draw_arc(dst, cw, ch, cx, cy, radius, stroke, PI / 6.0, end, col);
+    draw_segment(dst, cw, ch, tip_x - 2.2, tip_y - 0.6, tip_x, tip_y, stroke, col);
+    draw_segment(dst, cw, ch, tip_x + 0.6, tip_y - 2.2, tip_x, tip_y, stroke, col);
 }
 
 /// Fuel-gauge remaining-capacity color: plenty left -> accent/emerald, low (<=40%) -> amber, critical (<=15%) -> red.

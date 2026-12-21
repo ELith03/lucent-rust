@@ -2646,11 +2646,9 @@ pub fn focus_media_source_window(source_app: &str, media_title: &str) -> bool {
     unsafe {
         EnumWindows(Some(enum_cb), &mut ctx as *mut MatchCtx as LPARAM);
         if !ctx.best_hwnd.is_null() && IsWindow(ctx.best_hwnd) != 0 {
-            if IsIconic(ctx.best_hwnd) != 0 {
-                ShowWindowAsync(ctx.best_hwnd, SW_RESTORE);
-            }
-            SwitchToThisWindow(ctx.best_hwnd, 1);
-            SetForegroundWindow(ctx.best_hwnd);
+            // Reuse battle-tested SC_RESTORE helper so maximized/fullscreen windows restore
+            // to their exact pre-minimize state instead of shrinking to a small window!
+            restore_and_focus_window(ctx.best_hwnd, "");
             return true;
         }
     }

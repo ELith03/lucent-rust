@@ -60,7 +60,7 @@ Most modern Windows docks wrap Chromium or WebView2, quietly consuming 150–400
 </p>
 
 <p align="center">
-  <img src="docs/previews/media-pill-settings.png" alt="Lucent Rust Floating Media Pill Gear Settings drawer with 0.5x-5.0x Playback Speed slider, CC & Quality controls, Picture-in-Picture, Live Synced Lyrics, and Browser Bridge status" width="360">
+  <img src="docs/previews/media-pill-settings.png" alt="Lucent Rust Floating Media Pill focused mini-drawers: Playback Speed (0.5x-5.0x), Video Quality picker, and Media Pill Preferences with Browser Bridge status" width="880">
 </p>
 
 ## What it does

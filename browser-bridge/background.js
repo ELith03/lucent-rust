@@ -21,7 +21,8 @@ async function syncWithLucent(tabId, windowId, payload) {
         if (cmd.cmd === 'focus_tab') {
           if (activeWindowId !== null) {
             try {
-              await chrome.windows.update(activeWindowId, { focused: true, state: 'normal' });
+              // Never pass state:'normal' — that un-maximizes a maximized Chrome window!
+              await chrome.windows.update(activeWindowId, { focused: true });
             } catch (_) {}
           }
           if (activeTabId !== null) {

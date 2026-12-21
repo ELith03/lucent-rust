@@ -404,7 +404,6 @@ pub struct TextPainter {
     pub font_semi_12: HFONT,
     pub font_reg_11: HFONT,
     pub font_small_10: HFONT,
-    pub font_micro_8: HFONT,
 }
 
 impl TextPainter {
@@ -471,7 +470,6 @@ impl TextPainter {
         let font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
         let font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
         let font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
-        let font_micro_8 = Self::make_font("Segoe UI Variable Small", sh(8), FW_NORMAL);
         let old_font = SelectObject(dc, font_small_10 as _);
 
         Self {
@@ -491,7 +489,6 @@ impl TextPainter {
             font_semi_12,
             font_reg_11,
             font_small_10,
-            font_micro_8,
         }
     }
 
@@ -520,7 +517,6 @@ impl TextPainter {
         DeleteObject(self.font_semi_12 as _);
         DeleteObject(self.font_reg_11 as _);
         DeleteObject(self.font_small_10 as _);
-        DeleteObject(self.font_micro_8 as _);
         if !self.bmp.is_null() {
             DeleteObject(self.bmp as _);
             self.bmp = null_mut();
@@ -557,7 +553,6 @@ impl TextPainter {
         self.font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
         self.font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
         self.font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
-        self.font_micro_8 = Self::make_font("Segoe UI Variable Small", sh(8), FW_NORMAL);
         self.old_font = SelectObject(self.dc, self.font_small_10 as _);
     }
 
@@ -10615,7 +10610,6 @@ pub const MEDIA_H: i32 = 128;
 pub enum MediaDrawerMode {
     Closed,
     Speed,
-    Quality,
     Settings,
 }
 
@@ -10623,7 +10617,6 @@ pub enum MediaDrawerMode {
 pub struct MediaPillView<'a> {
     pub drawer: MediaDrawerMode,
     pub subtitle_line: Option<&'a str>,
-    pub subtitle_is_cc: bool,
     pub speed_rate: f32,
     pub speed_max: f32, // 2.0, 3.0 (default), 4.0, or 5.0
     pub speed_dragging: bool,
@@ -10633,14 +10626,8 @@ pub struct MediaPillView<'a> {
     pub click_focus: bool,
     pub always_show: bool,
     pub bridge_connected: bool,
-    pub cc_available: bool,
-    pub cc_on: bool,
-    pub quality_raw: &'a str,
-    pub quality_label: &'a str,
-    pub quality_options: &'a [String],
-    pub quality_option_labels: &'a [String],
-    pub quality_switching: bool,
     pub pip_active: bool,
+    pub dock_edge: u8, // 0=Top, 1=Left, 2=Right
 }
 
 impl Default for MediaPillView<'_> {
@@ -10648,7 +10635,6 @@ impl Default for MediaPillView<'_> {
         Self {
             drawer: MediaDrawerMode::Closed,
             subtitle_line: None,
-            subtitle_is_cc: false,
             speed_rate: 1.0,
             speed_max: 3.0,
             speed_dragging: false,
@@ -10658,14 +10644,8 @@ impl Default for MediaPillView<'_> {
             click_focus: true,
             always_show: false,
             bridge_connected: false,
-            cc_available: false,
-            cc_on: false,
-            quality_raw: "auto",
-            quality_label: "Auto",
-            quality_options: &[],
-            quality_option_labels: &[],
-            quality_switching: false,
             pip_active: false,
+            dock_edge: 0,
         }
     }
 }
@@ -10680,8 +10660,6 @@ pub enum MediaPillHit {
     Next,
     Dismiss,
     PipBtn,
-    CcBtn,
-    QualityBtn,
     SpeedBadge,
     SettingsBtn,
     SpeedMaxCycle,
@@ -10689,7 +10667,6 @@ pub enum MediaPillHit {
     SpeedSlider,
     SpeedPlus,
     SpeedPreset(u8),
-    QualityOption(u8),
     LyricsMode(u8),
     ToggleAutoPip,
     ToggleAmbientGlow,
@@ -10710,16 +10687,11 @@ pub fn media_speed_presets(max_speed: f32) -> [f32; 5] {
     }
 }
 
-pub fn media_default_quality_tokens() -> [&'static str; 6] {
-    ["auto", "hd2160", "hd1440", "hd1080", "hd720", "large"]
-}
-
 pub fn media_pill_canvas_h(drawer: MediaDrawerMode, has_sub: bool) -> i32 {
     let sub_h = if has_sub { 18 } else { 0 };
     match drawer {
         MediaDrawerMode::Closed => MEDIA_H + sub_h,
         MediaDrawerMode::Speed => 218 + sub_h,
-        MediaDrawerMode::Quality => 214 + sub_h,
         MediaDrawerMode::Settings => 314 + sub_h,
     }
 }
@@ -10735,28 +10707,22 @@ fn media_seek_rect(has_sub: bool) -> [f32; 4] {
     [54.0, 52.0 + media_sub_off(has_sub), 232.0, 20.0]
 }
 fn media_pip_rect(has_sub: bool) -> [f32; 4] {
-    [20.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
-}
-fn media_cc_rect(has_sub: bool) -> [f32; 4] {
-    [47.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
-}
-fn media_quality_btn_rect(has_sub: bool) -> [f32; 4] {
-    [74.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
+    [20.0, 80.0 + media_sub_off(has_sub), 34.0, 24.0]
 }
 fn media_prev_rect(has_sub: bool) -> [f32; 4] {
-    [120.0, 80.0 + media_sub_off(has_sub), 30.0, 24.0]
+    [82.0, 80.0 + media_sub_off(has_sub), 36.0, 24.0]
 }
 fn media_play_rect(has_sub: bool) -> [f32; 4] {
-    [154.0, 80.0 + media_sub_off(has_sub), 50.0, 24.0]
+    [124.0, 80.0 + media_sub_off(has_sub), 66.0, 24.0]
 }
 fn media_next_rect(has_sub: bool) -> [f32; 4] {
-    [208.0, 80.0 + media_sub_off(has_sub), 30.0, 24.0]
+    [196.0, 80.0 + media_sub_off(has_sub), 36.0, 24.0]
 }
 fn media_speed_badge_rect(has_sub: bool) -> [f32; 4] {
     [244.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
 }
 fn media_settings_rect(has_sub: bool) -> [f32; 4] {
-    [290.0, 80.0 + media_sub_off(has_sub), 26.0, 24.0]
+    [292.0, 80.0 + media_sub_off(has_sub), 26.0, 24.0]
 }
 
 fn media_drawer_y0(has_sub: bool) -> f32 {
@@ -10782,16 +10748,6 @@ fn media_speed_preset_rect(idx: u8, has_sub: bool) -> [f32; 4] {
         22.0,
     ]
 }
-fn media_quality_opt_rect(idx: u8, has_sub: bool) -> [f32; 4] {
-    let col = (idx % 3) as f32;
-    let row = (idx / 3) as f32;
-    [
-        20.0 + col * 101.0,
-        media_drawer_y0(has_sub) + 30.0 + row * 28.0,
-        96.0,
-        23.0,
-    ]
-}
 fn media_lyrics_seg_rect(idx: u8, has_sub: bool) -> [f32; 4] {
     [
         176.0 + idx as f32 * 48.0,
@@ -10807,9 +10763,6 @@ fn media_pref_toggle_rect(row: u8, has_sub: bool) -> [f32; 4] {
 fn media_bridge_setup_rect(has_sub: bool) -> [f32; 4] {
     [224.0, media_drawer_y0(has_sub) + 148.0, 94.0, 22.0]
 }
-fn media_quality_bridge_rect(has_sub: bool) -> [f32; 4] {
-    [224.0, media_drawer_y0(has_sub) + 4.0, 94.0, 20.0]
-}
 
 pub fn media_seek_frac_from_x(x: i32) -> f32 {
     ((x as f32 - 58.0) / 224.0).clamp(0.0, 1.0)
@@ -10823,16 +10776,34 @@ pub fn media_speed_from_x(x: i32, max_speed: f32) -> f32 {
 }
 
 /// Returns the active logical bounding rect `[x, y, w, h]` of the Dynamic-Island pill at morph `t` (0..=1).
-/// Used for `WM_NCHITTEST` pass-through so transparent corners NEVER block clicks on browser tabs!
-pub fn media_pill_active_rect(expand_t: f32, drawer: MediaDrawerMode, has_sub: bool) -> [f32; 4] {
+/// Adapts automatically between Top Horizontal pill (`edge == 0`) and Left/Right Vertical Edge Capsule (`edge == 1 | 2`).
+/// Used for `WM_NCHITTEST` pass-through so transparent corners NEVER block clicks on browser tabs or sidebars!
+pub fn media_pill_active_rect(
+    expand_t: f32,
+    drawer: MediaDrawerMode,
+    has_sub: bool,
+    dock_edge: u8,
+) -> [f32; 4] {
     let sub_off = media_sub_off(has_sub);
     match drawer {
         MediaDrawerMode::Speed => return [12.0, 8.0, 316.0, 198.0 + sub_off],
-        MediaDrawerMode::Quality => return [12.0, 8.0, 316.0, 194.0 + sub_off],
         MediaDrawerMode::Settings => return [12.0, 8.0, 316.0, 294.0 + sub_off],
         MediaDrawerMode::Closed => {}
     }
     let t = expand_t.clamp(0.0, 1.0);
+    if dock_edge == 1 || dock_edge == 2 {
+        // Slim vertical glass edge capsule (48x114) smoothly morphing inward into the 316px card!
+        let cw0 = 48.0f32;
+        let ch0 = 114.0f32;
+        let w = cw0 + (316.0 - cw0) * t;
+        let h = ch0 + ((106.0 + sub_off) - ch0) * t;
+        let x = if dock_edge == 1 {
+            8.0 + 4.0 * t
+        } else {
+            (MEDIA_W as f32 - 8.0 - 4.0 * t) - w
+        };
+        return [x, 8.0, w, h];
+    }
     let cw0 = if has_sub { 278.0 } else { 228.0 };
     let ch0 = if has_sub { 50.0 } else { 36.0 };
     let w = cw0 + (316.0 - cw0) * t;
@@ -10848,11 +10819,9 @@ pub fn media_pill_hit_test(
     can_seek: bool,
     drawer: MediaDrawerMode,
     has_sub: bool,
-    bridge_connected: bool,
-    quality_opt_count: usize,
-    quality_switching: bool,
+    dock_edge: u8,
 ) -> MediaPillHit {
-    let active = media_pill_active_rect(expand_t, drawer, has_sub);
+    let active = media_pill_active_rect(expand_t, drawer, has_sub, dock_edge);
     if !cal_hit_rect(x, y, active) {
         return MediaPillHit::None;
     }
@@ -10866,12 +10835,6 @@ pub fn media_pill_hit_test(
         }
         if cal_hit_rect(x, y, media_pip_rect(has_sub)) {
             return MediaPillHit::PipBtn;
-        }
-        if cal_hit_rect(x, y, media_cc_rect(has_sub)) {
-            return MediaPillHit::CcBtn;
-        }
-        if cal_hit_rect(x, y, media_quality_btn_rect(has_sub)) {
-            return MediaPillHit::QualityBtn;
         }
         if cal_hit_rect(x, y, media_prev_rect(has_sub)) {
             return MediaPillHit::Prev;
@@ -10906,26 +10869,6 @@ pub fn media_pill_hit_test(
             for i in 0..5u8 {
                 if cal_hit_rect(x, y, media_speed_preset_rect(i, has_sub)) {
                     return MediaPillHit::SpeedPreset(i);
-                }
-            }
-            if (y as f32) >= media_drawer_y0(has_sub) {
-                return MediaPillHit::None;
-            }
-        }
-        MediaDrawerMode::Quality => {
-            if !bridge_connected && cal_hit_rect(x, y, media_quality_bridge_rect(has_sub)) {
-                return MediaPillHit::SetupBridge;
-            }
-            if !quality_switching {
-                let n = if bridge_connected && quality_opt_count > 0 {
-                    quality_opt_count.min(6)
-                } else {
-                    6
-                };
-                for i in 0..n as u8 {
-                    if cal_hit_rect(x, y, media_quality_opt_rect(i, has_sub)) {
-                        return MediaPillHit::QualityOption(i);
-                    }
                 }
             }
             if (y as f32) >= media_drawer_y0(has_sub) {
@@ -11102,8 +11045,14 @@ pub unsafe fn render_media_pill(
     } else {
         expand_t.clamp(0.0, 1.0)
     };
-    let r_box = media_pill_active_rect(t, view.drawer, has_sub);
-    let rad = if drawer_open { 20.0 } else { 18.0 + 2.0 * t };
+    let r_box = media_pill_active_rect(t, view.drawer, has_sub, view.dock_edge);
+    let rad = if drawer_open {
+        20.0
+    } else if view.dock_edge == 1 || view.dock_edge == 2 {
+        16.0 + 4.0 * t
+    } else {
+        18.0 + 2.0 * t
+    };
 
     // Settled at compact (0.0) or expanded (1.0) -> ultra-fast cached memcpy (<0.08ms)!
     if t <= 0.005 || t >= 0.995 {
@@ -11178,6 +11127,102 @@ pub unsafe fn render_media_pill(
     };
 
     if t < 0.48 && !drawer_open {
+        if view.dock_edge == 1 || view.dock_edge == 2 {
+            // Adaptive Side-Docked Vertical Edge Capsule (48x114) hugged cleanly to Left/Right screen edge!
+            let bx = r_box[0];
+            let by = r_box[1];
+            let bw = r_box[2];
+            let bh = r_box[3];
+            let cx = bx + bw * 0.5;
+
+            // Subtle top drag-grip pill
+            fill_rrect(dst, cw, ch, cx - 7.0, by + 5.0, 14.0, 2.5, 1.25, [255, 255, 255, 68]);
+
+            // Square auto-fit thumbnail (32x32) with soft accent border
+            let art_x = cx - 16.0;
+            let art_y = by + 13.0;
+            if let Some(ref art) = media.art {
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    art_x - 1.0,
+                    art_y - 1.0,
+                    34.0,
+                    34.0,
+                    9.0,
+                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], 62],
+                );
+                blit_bgra_rounded_rect(
+                    dst, cw, ch, &art.bgra, art.w, art.h, art_x, art_y, 32.0, 32.0, 8.0,
+                );
+                stroke_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    art_x,
+                    art_y,
+                    32.0,
+                    32.0,
+                    8.0,
+                    0.75,
+                    [255, 255, 255, 76],
+                );
+            } else {
+                fill_rrect(dst, cw, ch, art_x, art_y, 32.0, 32.0, 8.5, [10, 132, 255, 92]);
+                draw_live_eq_bars(
+                    dst,
+                    cw,
+                    ch,
+                    cx,
+                    art_y + 22.0,
+                    media.playing,
+                    eq_phase,
+                    [236, 248, 255, 255],
+                );
+            }
+
+            // Crisp Play / Pause status glyph
+            let py = by + 62.0;
+            if media.playing {
+                fill_rrect(dst, cw, ch, cx - 4.2, py - 5.0, 2.8, 10.0, 1.2, [242, 248, 255, 235]);
+                fill_rrect(dst, cw, ch, cx + 1.4, py - 5.0, 2.8, 10.0, 1.2, [242, 248, 255, 235]);
+            } else {
+                draw_segment(dst, cw, ch, cx - 3.2, py - 4.8, cx + 4.4, py, 1.3, [230, 240, 255, 220]);
+                draw_segment(dst, cw, ch, cx - 3.2, py + 4.8, cx + 4.4, py, 1.3, [230, 240, 255, 220]);
+                draw_segment(dst, cw, ch, cx - 3.2, py - 4.8, cx - 3.2, py + 4.8, 1.3, [230, 240, 255, 220]);
+            }
+
+            // Animated mini equalizer bars in album accent color
+            let eq_col = if media.playing {
+                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255]
+            } else {
+                [180, 192, 214, 170]
+            };
+            draw_live_eq_bars(dst, cw, ch, cx, by + 95.0, media.playing, eq_phase, eq_col);
+
+            // Live vertical progress bar along the inner edge
+            let prog_x = if view.dock_edge == 1 { bx + bw - 4.2 } else { bx + 1.8 };
+            let prog_y = by + 16.0;
+            let prog_h = (bh - 32.0).max(24.0);
+            fill_rrect(dst, cw, ch, prog_x, prog_y, 2.4, prog_h, 1.2, [255, 255, 255, 36]);
+            if media.duration_ms > 0 {
+                let pos = seek_override_ms.unwrap_or_else(|| media.live_position_ms());
+                let frac = (pos as f32 / media.duration_ms as f32).clamp(0.0, 1.0);
+                let fill_h = (prog_h * frac).max(3.0);
+                fill_rrect(
+                    dst,
+                    cw,
+                    ch,
+                    prog_x,
+                    prog_y + (prog_h - fill_h),
+                    2.4,
+                    fill_h,
+                    1.2,
+                    [accent_rgb[0], accent_rgb[1], accent_rgb[2], 235],
+                );
+            }
+        } else {
         // Compact Dynamic-Island Pill (with auto-fit thumbnail + optional live synced lyric line!)
         let top_row_y = r_box[1] + if has_sub { 5.0 } else { 7.0 };
         let text_x;
@@ -11264,11 +11309,7 @@ pub unsafe fn render_media_pill(
         );
 
         if let Some(sub_line) = view.subtitle_line {
-            let tag = if view.subtitle_is_cc {
-                format!("CC  {sub_line}")
-            } else {
-                format!("♪ {sub_line}")
-            };
+            let tag = format!("♪ {sub_line}");
             text.draw_clipped(
                 dst,
                 cw,
@@ -11281,7 +11322,10 @@ pub unsafe fn render_media_pill(
                 [214, 232, 255, 238],
             );
         }
+        }
     } else {
+        // Subtle top-center drag handle grip on expanded card (drag horizontally or snap to Left/Right edge!)
+        fill_rrect(dst, cw, ch, 152.0, 11.5, 36.0, 2.5, 1.25, [255, 255, 255, 58]);
         // Expanded Isle-Style Now Playing Card with Auto-Fit Art, Lyrics/CC Strip & Pro Controls
         let text_x: i32;
         if let Some(ref art) = media.art {
@@ -11377,11 +11421,7 @@ pub unsafe fn render_media_pill(
                 6.0,
                 [accent_rgb[0], accent_rgb[1], accent_rgb[2], 32],
             );
-            let label = if view.subtitle_is_cc {
-                format!("CC  {sub_line}")
-            } else {
-                format!("♪ {sub_line}")
-            };
+            let label = format!("♪ {sub_line}");
             text.draw_clipped(
                 dst,
                 cw,
@@ -11469,109 +11509,6 @@ pub unsafe fn render_media_pill(
             [156, 170, 194, 155]
         };
         draw_pip_icon(dst, cw, ch, rpip[0] + rpip[2] * 0.5, rpip[1] + rpip[3] * 0.5, pip_ic);
-
-        // Bottom-left [CC] badge button (lights up blue when captions are ON!)
-        let rcc = media_cc_rect(has_sub);
-        let cc_bg = if view.cc_on {
-            [10, 132, 255, 195]
-        } else if hover == MediaPillHit::CcBtn {
-            [255, 255, 255, 34]
-        } else {
-            [255, 255, 255, 14]
-        };
-        fill_rrect(dst, cw, ch, rcc[0], rcc[1], rcc[2], rcc[3], 7.0, cc_bg);
-        let cc_fg = if view.cc_on || hover == MediaPillHit::CcBtn {
-            [255, 255, 255, 255]
-        } else if view.cc_available {
-            [216, 228, 246, 225]
-        } else {
-            [144, 158, 182, 135]
-        };
-        let (ccw, _) = text.measure(text.font_small_10, "CC");
-        text.draw(
-            dst,
-            cw,
-            ch,
-            text.font_small_10,
-            "CC",
-            (rcc[0] + (rcc[2] - ccw as f32) * 0.5).round() as i32,
-            rcc[1] as i32 + 5,
-            cc_fg,
-        );
-
-        // Bottom-left Dynamic Quality button:
-        // - 720p/1080p -> micro "720p" / "1080p/60" at top + "HD" below
-        // - 1440p -> micro "1440p/60" + "2K", 2160p -> "2160p/60" + "4K", 4320p -> "4320p/60" + "8K"
-        // - 480p/360p/240p/144p/Auto -> single clean label (never fake "HD"!)
-        // - While switching quality -> muted grey-ish disabled look
-        let rqual = media_quality_btn_rect(has_sub);
-        let qual_open = view.drawer == MediaDrawerMode::Quality;
-        let (q_top, q_main) =
-            crate::media_bridge::quality_button_parts(view.quality_raw, view.quality_label);
-        let qual_active = !view.quality_switching
-            && (qual_open || (view.bridge_connected && q_main != "Auto"));
-        let qual_bg = if view.quality_switching {
-            [130, 142, 162, 58]
-        } else if qual_open {
-            [10, 132, 255, 210]
-        } else if qual_active {
-            [10, 132, 255, 160]
-        } else if hover == MediaPillHit::QualityBtn {
-            [255, 255, 255, 34]
-        } else {
-            [255, 255, 255, 14]
-        };
-        fill_rrect(dst, cw, ch, rqual[0], rqual[1], rqual[2], rqual[3], 7.0, qual_bg);
-        let q_fg = if view.quality_switching {
-            [178, 190, 208, 175]
-        } else if qual_active || hover == MediaPillHit::QualityBtn {
-            [255, 255, 255, 255]
-        } else if view.bridge_connected {
-            [214, 226, 245, 225]
-        } else {
-            [156, 170, 194, 155]
-        };
-        if let Some(ref top_lbl) = q_top {
-            let top_col = if view.quality_switching {
-                [165, 176, 196, 160]
-            } else {
-                [226, 242, 255, 240]
-            };
-            let (tw, _) = text.measure(text.font_micro_8, top_lbl);
-            text.draw(
-                dst,
-                cw,
-                ch,
-                text.font_micro_8,
-                top_lbl,
-                (rqual[0] + (rqual[2] - tw as f32) * 0.5).round() as i32,
-                rqual[1] as i32 + 1,
-                top_col,
-            );
-            let (mw, _) = text.measure(text.font_small_10, &q_main);
-            text.draw(
-                dst,
-                cw,
-                ch,
-                text.font_small_10,
-                &q_main,
-                (rqual[0] + (rqual[2] - mw as f32) * 0.5).round() as i32,
-                rqual[1] as i32 + 10,
-                q_fg,
-            );
-        } else {
-            let (qw, _) = text.measure(text.font_small_10, &q_main);
-            text.draw(
-                dst,
-                cw,
-                ch,
-                text.font_small_10,
-                &q_main,
-                (rqual[0] + (rqual[2] - qw as f32) * 0.5).round() as i32,
-                rqual[1] as i32 + 5,
-                q_fg,
-            );
-        }
 
         // Prev (`⏮`)
         let rprev = media_prev_rect(has_sub);
@@ -11832,132 +11769,6 @@ pub unsafe fn render_media_pill(
                     );
                 }
             }
-            MediaDrawerMode::Quality => {
-                let y0 = media_drawer_y0(has_sub);
-                fill_rrect(dst, cw, ch, 20.0, y0, 298.0, 1.0, 0.5, [255, 255, 255, 24]);
-
-                text.draw(
-                    dst,
-                    cw,
-                    ch,
-                    text.font_semi_12,
-                    "Video Quality",
-                    20,
-                    y0 as i32 + 6,
-                    [230, 238, 252, 240],
-                );
-                if !view.bridge_connected {
-                    let rbr = media_quality_bridge_rect(has_sub);
-                    let hov = hover == MediaPillHit::SetupBridge;
-                    fill_rrect(
-                        dst,
-                        cw,
-                        ch,
-                        rbr[0],
-                        rbr[1],
-                        rbr[2],
-                        rbr[3],
-                        6.5,
-                        if hov { [34, 154, 255, 230] } else { [10, 132, 255, 170] },
-                    );
-                    let lbl = "Setup Bridge";
-                    let (lw, _) = text.measure(text.font_small_10, lbl);
-                    text.draw(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        lbl,
-                        (rbr[0] + (rbr[2] - lw as f32) * 0.5).round() as i32,
-                        rbr[1] as i32 + 3,
-                        [255, 255, 255, 248],
-                    );
-                } else if view.quality_switching {
-                    let cur = "Switching...";
-                    let (cw_t, _) = text.measure(text.font_small_10, cur);
-                    text.draw(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        cur,
-                        (318 - cw_t).max(160),
-                        y0 as i32 + 8,
-                        [172, 184, 204, 195],
-                    );
-                } else {
-                    let nice_active = crate::media_bridge::quality_option_display(
-                        view.quality_raw,
-                        Some(view.quality_label),
-                    );
-                    let cur = format!("Active: {nice_active}");
-                    let (cw_t, _) = text.measure(text.font_small_10, &cur);
-                    text.draw(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        &cur,
-                        (318 - cw_t).max(160),
-                        y0 as i32 + 8,
-                        [128, 204, 255, 245],
-                    );
-                }
-
-                let defaults = media_default_quality_tokens();
-                let count = if view.bridge_connected && !view.quality_options.is_empty() {
-                    view.quality_options.len().min(6)
-                } else {
-                    6
-                };
-                for idx in 0..count as u8 {
-                    let tok = view
-                        .quality_options
-                        .get(idx as usize)
-                        .map(String::as_str)
-                        .unwrap_or(defaults[idx as usize]);
-                    let exact = view.quality_option_labels.get(idx as usize).map(String::as_str);
-                    let lbl = crate::media_bridge::quality_option_display(tok, exact);
-                    let rq = media_quality_opt_rect(idx, has_sub);
-                    let active = view.bridge_connected
-                        && (view.quality_raw == tok
-                            || (view.quality_raw.is_empty() && tok == "auto"));
-                    let hov = !view.quality_switching && hover == MediaPillHit::QualityOption(idx);
-                    let bg = if view.quality_switching {
-                        if active {
-                            [120, 134, 156, 95]
-                        } else {
-                            [255, 255, 255, 10]
-                        }
-                    } else if active {
-                        [10, 132, 255, 210]
-                    } else if hov {
-                        [255, 255, 255, 34]
-                    } else {
-                        [255, 255, 255, 14]
-                    };
-                    fill_rrect(dst, cw, ch, rq[0], rq[1], rq[2], rq[3], 7.0, bg);
-                    let (lw, _) = text.measure(text.font_small_10, &lbl);
-                    text.draw(
-                        dst,
-                        cw,
-                        ch,
-                        text.font_small_10,
-                        &lbl,
-                        (rq[0] + (rq[2] - lw as f32) * 0.5).round() as i32,
-                        rq[1] as i32 + 5,
-                        if view.quality_switching {
-                            [158, 170, 192, 150]
-                        } else if active || hov {
-                            [255, 255, 255, 255]
-                        } else if view.bridge_connected {
-                            [218, 230, 248, 230]
-                        } else {
-                            [164, 178, 200, 175]
-                        },
-                    );
-                }
-            }
             MediaDrawerMode::Settings => {
                 let y0 = media_drawer_y0(has_sub);
                 fill_rrect(dst, cw, ch, 20.0, y0, 298.0, 1.0, 0.5, [255, 255, 255, 24]);
@@ -12051,7 +11862,7 @@ pub unsafe fn render_media_pill(
                 let br_txt = if view.bridge_connected {
                     "Browser Bridge Connected"
                 } else {
-                    "Browser Bridge (PiP/CC/HD/5x)"
+                    "Browser Bridge (Custom PiP / 5x)"
                 };
                 text.draw_clipped(
                     dst,

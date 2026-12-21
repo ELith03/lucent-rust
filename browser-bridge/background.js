@@ -2,6 +2,8 @@ const BRIDGE_URL = 'http://127.0.0.1:47621/state';
 
 let activeTabId = null;
 let activeWindowId = null;
+let prevTabId = null;
+let lastAutoPip = null;
 let inFlight = false;
 
 async function syncWithLucent(tabId, windowId, payload) {
@@ -15,6 +17,14 @@ async function syncWithLucent(tabId, windowId, payload) {
     });
     if (!resp.ok) return;
     const data = await resp.json();
+    if (data && typeof data.autoPip === 'boolean' && activeTabId !== null && data.autoPip !== lastAutoPip) {
+      lastAutoPip = data.autoPip;
+      chrome.tabs.sendMessage(
+        activeTabId,
+        { type: 'LUCENT_CMD', cmd: { cmd: 'set_auto_pip', value: data.autoPip } },
+        () => { void chrome.runtime.lastError; }
+      );
+    }
     if (data && Array.isArray(data.commands)) {
       for (const cmd of data.commands) {
         if (!cmd || !cmd.cmd) continue;
@@ -33,6 +43,31 @@ async function syncWithLucent(tabId, windowId, payload) {
             chrome.tabs.sendMessage(activeTabId, { type: 'LUCENT_CMD', cmd: { cmd: 'focus_page' } }, () => {
               void chrome.runtime.lastError;
             });
+          }
+        } else if (cmd.cmd === 'activate_tab_only') {
+          if (activeTabId !== null) {
+            try {
+              if (activeWindowId !== null) {
+                const cur = await chrome.tabs.query({ active: true, windowId: activeWindowId });
+                if (cur && cur[0] && cur[0].id !== activeTabId) {
+                  prevTabId = cur[0].id;
+                }
+              }
+            } catch (_) {}
+            try {
+              await chrome.tabs.update(activeTabId, { active: true });
+            } catch (_) {}
+            chrome.tabs.sendMessage(activeTabId, { type: 'LUCENT_CMD', cmd: { cmd: 'focus_page' } }, () => {
+              void chrome.runtime.lastError;
+            });
+          }
+        } else if (cmd.cmd === 'restore_prev_tab') {
+          if (prevTabId !== null && prevTabId !== activeTabId) {
+            const backId = prevTabId;
+            prevTabId = null;
+            try {
+              await chrome.tabs.update(backId, { active: true });
+            } catch (_) {}
           }
         } else if (activeTabId !== null) {
           chrome.tabs.sendMessage(activeTabId, { type: 'LUCENT_CMD', cmd }, () => {
@@ -63,5 +98,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabId === activeTabId) {
     activeTabId = null;
     activeWindowId = null;
+    lastAutoPip = null;
+  }
+  if (tabId === prevTabId) {
+    prevTabId = null;
   }
 });

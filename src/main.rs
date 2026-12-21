@@ -46,7 +46,7 @@ use render::{
     ai_max_scroll, ai_popup_hit_test, audio_app_pct_from_x, brightness_pct_from_x,
     calendar_popup_hit_test, clock_w_for_format, corner_clock_size, control_popup_hit_test,
     control_popup_size, control_volume_pct_from_x, launcher_hit_test, magnify_scale,
-    media_default_quality_tokens, media_pill_active_rect, media_pill_canvas_h, media_pill_hit_test,
+    media_pill_active_rect, media_pill_canvas_h, media_pill_hit_test,
     media_seek_frac_from_x, media_speed_from_x, media_speed_presets, optimizer_popup_hit_test,
     power_popup_hit_test, preview_close_hit, reminder_popup_hit_test, render_ai_popup,
     render_calendar_popup, render_control_popup, render_corner_clock, render_dock, render_launcher,
@@ -111,7 +111,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZEALL,
     MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE,
@@ -541,6 +542,9 @@ struct DockApp {
     media_ambient_glow: bool,
     media_click_focus: bool,
     media_always_show: bool,
+    media_dock_edge: u8,
+    media_top_x_pct: u16,
+    media_side_y_pct: u16,
     show_corner_clock: bool,
     opt_eco_mode: bool,
     opt_timer_throttle: bool,
@@ -686,8 +690,8 @@ struct DockApp {
     media_bridge: media_bridge::BridgeState,
     media_was_source_fg: bool,
     media_auto_pip_sent_title: Option<String>,
-    media_quality_switching_until: Option<Instant>,
-    media_quality_target: Option<String>,
+    media_pos_drag_start: Option<(i32, i32)>,
+    media_pos_dragging: bool,
 
     // Floating OSD pill (Volume, Brightness, Charging, Caps Lock, DND, Energy Saver, Night Light)
     osd: OsdState,
@@ -1398,6 +1402,9 @@ impl DockApp {
             media_ambient_glow: self.media_ambient_glow,
             media_click_focus: self.media_click_focus,
             media_always_show: self.media_always_show,
+            media_dock_edge: self.media_dock_edge,
+            media_top_x_pct: self.media_top_x_pct,
+            media_side_y_pct: self.media_side_y_pct,
         }
     }
 
@@ -2600,38 +2607,17 @@ impl DockApp {
                 }
             }
         }
-        if media_bridge::is_connected_fresh()
-            && self.media_bridge.cc_on
-            && !self.media_bridge.cc_text.is_empty()
-        {
-            return (Some(self.media_bridge.cc_text.as_str()), true);
-        }
+        // Video [CC] captions now render live & auto-fitted inside the Custom PiP window itself
+        // (Media Pill keeps Live Synced Lyrics only for music tracks so it stays clean!)
         (None, false)
     }
 
-    fn is_media_quality_switching(&self) -> bool {
-        self.media_quality_switching_until
-            .map(|until| Instant::now() < until)
-            .unwrap_or(false)
-    }
-
     fn media_pill_view(&self) -> MediaPillView<'_> {
-        let (subtitle_line, subtitle_is_cc) = self.current_media_subtitle();
+        let (subtitle_line, _) = self.current_media_subtitle();
         let bridge_ok = media_bridge::is_connected_fresh();
-        let quality_raw = if bridge_ok && !self.media_bridge.quality.is_empty() {
-            self.media_bridge.quality.as_str()
-        } else {
-            "auto"
-        };
-        let quality_label = if bridge_ok && !self.media_bridge.quality_label.is_empty() {
-            self.media_bridge.quality_label.as_str()
-        } else {
-            media_bridge::quality_display_label(quality_raw)
-        };
         MediaPillView {
             drawer: self.media_drawer,
             subtitle_line,
-            subtitle_is_cc,
             speed_rate: self.media_speed_rate,
             speed_max: self.media_speed_max_f32(),
             speed_dragging: self.media_speed_dragging,
@@ -2641,14 +2627,8 @@ impl DockApp {
             click_focus: self.media_click_focus,
             always_show: self.media_always_show,
             bridge_connected: bridge_ok,
-            cc_available: bridge_ok && self.media_bridge.cc_available,
-            cc_on: bridge_ok && self.media_bridge.cc_on,
-            quality_raw,
-            quality_label,
-            quality_options: if bridge_ok { &self.media_bridge.qualities } else { &[] },
-            quality_option_labels: if bridge_ok { &self.media_bridge.quality_labels } else { &[] },
-            quality_switching: self.is_media_quality_switching(),
             pip_active: bridge_ok && self.media_bridge.pip_active,
+            dock_edge: self.media_dock_edge,
         }
     }
 
@@ -2732,8 +2712,13 @@ impl DockApp {
     }
 
     unsafe fn hide_media_pill_now(&mut self) {
-        if self.media_seek_drag_ms.take().is_some() || self.media_speed_dragging {
+        if self.media_seek_drag_ms.take().is_some()
+            || self.media_speed_dragging
+            || self.media_pos_drag_start.take().is_some()
+            || self.media_pos_dragging
+        {
             self.media_speed_dragging = false;
+            self.media_pos_dragging = false;
             ReleaseCapture();
         }
         self.media_drawer = MediaDrawerMode::Closed;
@@ -2784,12 +2769,48 @@ impl DockApp {
         if !self.media_pill_shown || self.media_dib.bits.is_null() {
             return;
         }
+        let has_sub = self.current_media_subtitle().0.is_some();
         let mw = scale_px(MEDIA_W);
-        let sw = self.screen_rect.right - self.screen_rect.left;
-        let mx = self.screen_rect.left + (sw - mw) / 2;
+        let mh = scale_px(media_pill_canvas_h(self.media_drawer, has_sub));
+        let sw = (self.screen_rect.right - self.screen_rect.left).max(mw);
+        let sh = (self.screen_rect.bottom - self.screen_rect.top).max(mh);
         let t = self.media_reveal_spring.pos;
         let slide = ((1.0 - t) * scale_px(26) as f32).round() as i32;
-        let my = self.screen_rect.top + scale_px(4) - slide;
+        let (mx, my) = match self.media_dock_edge {
+            1 => {
+                // Left edge: slides smoothly in from left, vertically positioned by media_side_y_pct
+                let pad_top = scale_px(12);
+                let pad_bot = scale_px(76);
+                let usable_h = (sh - mh - pad_top - pad_bot).max(0);
+                let y = self.screen_rect.top
+                    + pad_top
+                    + ((usable_h as f32 * (self.media_side_y_pct.min(1000) as f32 / 1000.0)).round()
+                        as i32);
+                (self.screen_rect.left - slide, y)
+            }
+            2 => {
+                // Right edge: slides smoothly in from right, vertically positioned by media_side_y_pct
+                let pad_top = scale_px(12);
+                let pad_bot = scale_px(76);
+                let usable_h = (sh - mh - pad_top - pad_bot).max(0);
+                let y = self.screen_rect.top
+                    + pad_top
+                    + ((usable_h as f32 * (self.media_side_y_pct.min(1000) as f32 / 1000.0)).round()
+                        as i32);
+                (self.screen_rect.right - mw + slide, y)
+            }
+            _ => {
+                // Top edge: slides down from top, horizontally draggable across screen (500 = center)
+                let pad = scale_px(8);
+                let usable_w = (sw - mw - pad * 2).max(0);
+                let x = self.screen_rect.left
+                    + pad
+                    + ((usable_w as f32 * (self.media_top_x_pct.min(1000) as f32 / 1000.0)).round()
+                        as i32);
+                let y = self.screen_rect.top + scale_px(4) - slide;
+                (x, y)
+            }
+        };
         let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u8;
         push_dib_alpha(self.media_hwnd, &self.media_dib, Some((mx, my)), alpha);
     }
@@ -2815,6 +2836,12 @@ impl DockApp {
             || fg == self.tray_hwnd
             || fg == self.launcher_hwnd
         {
+            return false;
+        }
+        // Ignore floating always-on-top Picture-in-Picture windows (Chrome Document PiP / HTML5 PiP)
+        // so opening or clicking inside PiP NEVER hides the Floating Media Pill!
+        let fg_ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        if (fg_ex & WS_EX_TOPMOST) != 0 {
             return false;
         }
         let fg_exe = apps::get_exe_path(fg)
@@ -2870,10 +2897,6 @@ impl DockApp {
             return;
         }
         if !self.media.has_session {
-            // Do NOT hide the pill during a momentary YouTube resolution-switch rebuffer!
-            if self.is_media_quality_switching() {
-                return;
-            }
             if self.media_pill_shown {
                 KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
                 self.media_reveal_spring.set_target(0.0);
@@ -2884,7 +2907,8 @@ impl DockApp {
 
         // Detect leaving/minimizing the playing video tab -> trigger Auto Picture-in-Picture if enabled!
         let src_fg = self.is_media_source_foreground();
-        if !media_bridge::is_pip_op_active() {
+        let pip_op_active = media_bridge::is_pip_op_active();
+        if !pip_op_active {
             if self.media_was_source_fg && !src_fg && self.media.playing && self.media_auto_pip {
                 if media_bridge::is_connected_fresh()
                     && self.media_bridge.is_video
@@ -2895,6 +2919,7 @@ impl DockApp {
                     media_bridge::trigger_pip_enter_reliable(
                         self.media.source_app.clone(),
                         self.media.title.clone(),
+                        450,
                     );
                 }
             }
@@ -2905,16 +2930,16 @@ impl DockApp {
         }
 
         // Hide automatically whenever you are already looking at the playing tab/app (unless Always Show,
-        // a Media Pill drawer is open, or YouTube is mid-quality-switch), and reset temporary `×` dismiss!
+        // a Media Pill drawer is open, or PiP is mid-open/restore!), and reset temporary `×` dismiss!
         let drawer_open = self.media_drawer != MediaDrawerMode::Closed;
-        let q_switching = self.is_media_quality_switching();
         if src_fg
+            && !pip_op_active
             && !self.media_always_show
             && !drawer_open
-            && !q_switching
             && !self.media_pill_hovered
             && self.media_seek_drag_ms.is_none()
             && !self.media_speed_dragging
+            && !self.media_pos_dragging
         {
             self.media_dismissed_title = None;
             if self.media_pill_shown && self.media_reveal_spring.target > 0.5 {
@@ -2924,7 +2949,7 @@ impl DockApp {
             return;
         }
 
-        if self.media.playing || drawer_open || q_switching {
+        if self.media.playing || self.media_always_show || drawer_open || pip_op_active {
             if self.media.playing {
                 self.media_paused_since = None;
             }
@@ -2935,11 +2960,12 @@ impl DockApp {
             }
         } else if self.media_pill_shown {
             KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
-            if !self.media_pill_hovered
+            if !self.media_always_show
+                && !self.media_pill_hovered
                 && !drawer_open
-                && !q_switching
                 && self.media_seek_drag_ms.is_none()
                 && !self.media_speed_dragging
+                && !self.media_pos_dragging
                 && self
                     .media_paused_since
                     .map(|t| t.elapsed().as_secs() >= 4)
@@ -7302,6 +7328,7 @@ unsafe extern "system" fn media_wnd_proc(
                         app.media_expand_spring.pos,
                         app.media_drawer,
                         has_sub,
+                        app.media_dock_edge,
                     );
                     lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                 })
@@ -7330,9 +7357,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    media_bridge::is_connected_fresh(),
-                    app.media_bridge.qualities.len(),
-                    app.is_media_quality_switching(),
+                    app.media_dock_edge,
                 ) {
                     MediaPillHit::SeekBar => {
                         let frac = media_seek_frac_from_x(x);
@@ -7349,6 +7374,16 @@ unsafe extern "system" fn media_wnd_proc(
                         app.redraw_media_pill();
                         true
                     }
+                    MediaPillHit::Body => {
+                        let mut pt: POINT = std::mem::zeroed();
+                        if GetCursorPos(&mut pt) != 0 {
+                            app.media_pos_drag_start = Some((pt.x, pt.y));
+                            app.media_pos_dragging = false;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 }
             })
@@ -7361,8 +7396,12 @@ unsafe extern "system" fn media_wnd_proc(
 
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                let was_drag = app.media_seek_drag_ms.take().is_some() || app.media_speed_dragging;
+                let was_drag = app.media_seek_drag_ms.take().is_some()
+                    || app.media_speed_dragging
+                    || app.media_pos_drag_start.take().is_some()
+                    || app.media_pos_dragging;
                 app.media_speed_dragging = false;
+                app.media_pos_dragging = false;
                 if was_drag && app.media_pill_shown {
                     let mut pt: POINT = std::mem::zeroed();
                     let mut wr: RECT = std::mem::zeroed();
@@ -7374,6 +7413,7 @@ unsafe extern "system" fn media_wnd_proc(
                             app.media_expand_spring.pos,
                             app.media_drawer,
                             has_sub,
+                            app.media_dock_edge,
                         );
                         lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                     } else {
@@ -7414,6 +7454,71 @@ unsafe extern "system" fn media_wnd_proc(
                     }
                     return;
                 }
+                if let Some((sx0, sy0)) = app.media_pos_drag_start {
+                    let mut pt: POINT = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) != 0 {
+                        if !app.media_pos_dragging
+                            && ((pt.x - sx0).abs() + (pt.y - sy0).abs()) >= scale_px(6)
+                        {
+                            app.media_pos_dragging = true;
+                            if app.media_drawer != MediaDrawerMode::Closed {
+                                app.set_media_drawer(MediaDrawerMode::Closed);
+                            }
+                        }
+                        if app.media_pos_dragging {
+                            let mon = app.screen_rect;
+                            let sw = (mon.right - mon.left).max(1);
+                            let sh = (mon.bottom - mon.top).max(1);
+                            let side_zone = scale_px(88);
+                            let top_zone = scale_px(88);
+                            let prev_edge = app.media_dock_edge;
+
+                            let next_edge = if pt.x <= mon.left + side_zone && pt.y > mon.top + scale_px(58) {
+                                1u8
+                            } else if pt.x >= mon.right - side_zone && pt.y > mon.top + scale_px(58) {
+                                2u8
+                            } else if pt.y <= mon.top + top_zone {
+                                0u8
+                            } else {
+                                prev_edge
+                            };
+                            app.media_dock_edge = next_edge;
+
+                            let has_sub = app.current_media_subtitle().0.is_some();
+                            let mw = scale_px(MEDIA_W);
+                            let mh = scale_px(media_pill_canvas_h(app.media_drawer, has_sub));
+                            if next_edge == 0 {
+                                let pad = scale_px(8);
+                                let usable_w = (sw - mw - pad * 2).max(1);
+                                let raw_x = (pt.x - mw / 2) - (mon.left + pad);
+                                let mut pct =
+                                    ((raw_x as f32 / usable_w as f32).clamp(0.0, 1.0) * 1000.0).round()
+                                        as u16;
+                                // Subtle magnetic center detent on the top edge
+                                if (pct as i32 - 500).abs() <= 18 {
+                                    pct = 500;
+                                }
+                                app.media_top_x_pct = pct;
+                            } else {
+                                let pad_top = scale_px(12);
+                                let pad_bot = scale_px(76);
+                                let usable_h = (sh - mh - pad_top - pad_bot).max(1);
+                                let raw_y = (pt.y - scale_px(32)) - (mon.top + pad_top);
+                                let pct = ((raw_y as f32 / usable_h as f32).clamp(0.0, 1.0) * 1000.0)
+                                    .round() as u16;
+                                app.media_side_y_pct = pct;
+                            }
+
+                            if next_edge != prev_edge {
+                                render::clear_media_glass_cache();
+                                app.redraw_media_pill();
+                            } else {
+                                app.sync_media_pill_window();
+                            }
+                        }
+                    }
+                    return;
+                }
                 if !app.tracking_media_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -7438,9 +7543,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    media_bridge::is_connected_fresh(),
-                    app.media_bridge.qualities.len(),
-                    app.is_media_quality_switching(),
+                    app.media_dock_edge,
                 );
                 if h != app.media_pill_hover {
                     app.media_pill_hover = h;
@@ -7453,7 +7556,11 @@ unsafe extern "system" fn media_wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.tracking_media_mouse = false;
-                if app.media_seek_drag_ms.is_some() || app.media_speed_dragging {
+                if app.media_seek_drag_ms.is_some()
+                    || app.media_speed_dragging
+                    || app.media_pos_drag_start.is_some()
+                    || app.media_pos_dragging
+                {
                     return;
                 }
                 app.media_pill_hovered = false;
@@ -7470,14 +7577,24 @@ unsafe extern "system" fn media_wnd_proc(
         }
 
         WM_SETCURSOR => {
-            let interactive = with_app_ref(|app| {
-                (app.media_pill_hover != MediaPillHit::None
+            let (interactive, dragging_pos) = with_app_ref(|app| {
+                let inter = (app.media_pill_hover != MediaPillHit::None
                     && (app.media_pill_hover != MediaPillHit::Body || app.media_click_focus))
                     || app.media_seek_drag_ms.is_some()
-                    || app.media_speed_dragging
+                    || app.media_speed_dragging;
+                (inter, app.media_pos_dragging)
             })
-            .unwrap_or(false);
-            let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
+            .unwrap_or((false, false));
+            let cur = LoadCursorW(
+                null_mut(),
+                if dragging_pos {
+                    IDC_SIZEALL
+                } else if interactive {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                },
+            );
             SetCursor(cur);
             return 1;
         }
@@ -7485,7 +7602,7 @@ unsafe extern "system" fn media_wnd_proc(
         WM_LBUTTONUP => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
-            let finished_drag = with_app(|app| {
+            let (finished_drag, release_only) = with_app(|app| {
                 if let Some(target_ms) = app.media_seek_drag_ms.take() {
                     let frac = media_seek_frac_from_x(x);
                     let final_ms = if app.media.duration_ms > 0 {
@@ -7497,17 +7614,30 @@ unsafe extern "system" fn media_wnd_proc(
                     app.media.pos_updated_ft = 0;
                     app.redraw_media_pill();
                     app.trigger_media_action(MediaAction::SeekMs(final_ms));
-                    true
+                    (true, false)
                 } else if app.media_speed_dragging {
                     app.media_speed_dragging = false;
                     let rate = media_speed_from_x(x, app.media_speed_max_f32());
                     app.apply_media_speed(rate);
-                    true
+                    (true, false)
+                } else if app.media_pos_drag_start.take().is_some() {
+                    let was_moved = app.media_pos_dragging;
+                    app.media_pos_dragging = false;
+                    if was_moved {
+                        app.save_settings();
+                        app.redraw_media_pill();
+                        (true, false)
+                    } else {
+                        (false, true)
+                    }
                 } else {
-                    false
+                    (false, false)
                 }
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
+            if release_only {
+                ReleaseCapture();
+            }
             if finished_drag {
                 ReleaseCapture();
                 with_app(|app| {
@@ -7521,6 +7651,7 @@ unsafe extern "system" fn media_wnd_proc(
                             app.media_expand_spring.pos,
                             app.media_drawer,
                             has_sub,
+                            app.media_dock_edge,
                         );
                         lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                     } else {
@@ -7549,9 +7680,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    media_bridge::is_connected_fresh(),
-                    app.media_bridge.qualities.len(),
-                    app.is_media_quality_switching(),
+                    app.media_dock_edge,
                 );
                 match hit {
                     MediaPillHit::SeekBar => {
@@ -7596,14 +7725,6 @@ unsafe extern "system" fn media_wnd_proc(
                         };
                         app.set_media_drawer(next);
                     }
-                    MediaPillHit::QualityBtn => {
-                        let next = if app.media_drawer == MediaDrawerMode::Quality {
-                            MediaDrawerMode::Closed
-                        } else {
-                            MediaDrawerMode::Quality
-                        };
-                        app.set_media_drawer(next);
-                    }
                     MediaPillHit::SettingsBtn => {
                         let next = if app.media_drawer == MediaDrawerMode::Settings {
                             MediaDrawerMode::Closed
@@ -7619,52 +7740,15 @@ unsafe extern "system" fn media_wnd_proc(
                                 media_bridge::queue_command(media_bridge::BridgeCmd::ExitPip);
                             } else {
                                 // Entering PiP briefly activates the playing tab, sends genuine OS
-                                // Alt+Shift+P into page_hook.js, and restores prior focus/minimize!
+                                // F20 into page_hook.js, and restores prior focus/minimize cleanly!
                                 media_bridge::trigger_pip_enter_reliable(
                                     app.media.source_app.clone(),
                                     app.media.title.clone(),
+                                    0,
                                 );
                             }
                         } else {
                             app.set_media_drawer(MediaDrawerMode::Settings);
-                        }
-                    }
-                    MediaPillHit::CcBtn => {
-                        if media_bridge::is_connected_fresh() {
-                            media_bridge::queue_command(media_bridge::BridgeCmd::ToggleCc);
-                        } else {
-                            app.set_media_drawer(MediaDrawerMode::Settings);
-                        }
-                    }
-                    MediaPillHit::QualityOption(idx) => {
-                        if app.is_media_quality_switching() {
-                            return;
-                        }
-                        if media_bridge::is_connected_fresh() {
-                            let defaults = media_default_quality_tokens();
-                            let tok = app
-                                .media_bridge
-                                .qualities
-                                .get(idx as usize)
-                                .cloned()
-                                .unwrap_or_else(|| defaults[(idx as usize).min(5)].to_string());
-                            let exact_lbl = app
-                                .media_bridge
-                                .quality_labels
-                                .get(idx as usize)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    media_bridge::quality_display_label(&tok).to_string()
-                                });
-                            app.media_bridge.quality = tok.clone();
-                            app.media_bridge.quality_label = exact_lbl;
-                            app.media_quality_target = Some(tok.clone());
-                            app.media_quality_switching_until =
-                                Some(Instant::now() + std::time::Duration::from_millis(2400));
-                            media_bridge::queue_command(media_bridge::BridgeCmd::SetQuality(tok));
-                            app.redraw_media_pill();
-                        } else if let Some(dir) = media_bridge::extract_and_open_extension_folder() {
-                            let _ = write_clipboard_text(app.dock_hwnd, &dir.to_string_lossy());
                         }
                     }
                     MediaPillHit::SpeedMaxCycle => {
@@ -7710,6 +7794,7 @@ unsafe extern "system" fn media_wnd_proc(
                     }
                     MediaPillHit::ToggleAutoPip => {
                         app.media_auto_pip = !app.media_auto_pip;
+                        media_bridge::set_auto_pip_pref(app.media_auto_pip);
                         if media_bridge::is_connected_fresh() {
                             media_bridge::queue_command(media_bridge::BridgeCmd::SetAutoPip(
                                 app.media_auto_pip,
@@ -9197,19 +9282,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 if !app.media_speed_dragging && media_bridge::is_connected_fresh() {
                     app.media_speed_rate = app.media_bridge.playback_rate;
                 }
-                // Release quality-switch grey-out early once YouTube confirms the new quality is playing
-                if let Some(until) = app.media_quality_switching_until {
-                    let settled = Instant::now() >= until
-                        || (app.media_bridge.playing
-                            && app.media_quality_target.as_deref()
-                                == Some(app.media_bridge.quality.as_str())
-                            && until.saturating_duration_since(Instant::now())
-                                <= std::time::Duration::from_millis(1700));
-                    if settled {
-                        app.media_quality_switching_until = None;
-                        app.media_quality_target = None;
-                    }
-                }
                 if app.media_pill_shown {
                     app.redraw_media_pill();
                 }
@@ -10030,15 +10102,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 });
             } else if wparam == TIMER_MEDIA_DISMISS {
                 with_app(|app| {
-                    if let Some(until) = app.media_quality_switching_until {
-                        if Instant::now() >= until {
-                            app.media_quality_switching_until = None;
-                            app.media_quality_target = None;
-                            if app.media_pill_shown {
-                                app.redraw_media_pill();
-                            }
-                        }
-                    }
                     if app.media_drawer == MediaDrawerMode::Closed || !app.media_pill_shown {
                         KillTimer(hwnd, TIMER_MEDIA_DISMISS);
                         return;
@@ -10066,6 +10129,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                 app.media_expand_spring.pos,
                                 app.media_drawer,
                                 has_sub,
+                                app.media_dock_edge,
                             );
                             lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                         } else {
@@ -10916,6 +10980,7 @@ fn main() {
 
         let dock_settings = apps::load_dock_settings();
         media::start_media_watcher(dock_hwnd, WM_MEDIA_WATCH, dock_settings.floating_media_pill);
+        media_bridge::set_auto_pip_pref(dock_settings.media_auto_pip);
         media_bridge::start_bridge_server(dock_hwnd, WM_MEDIA_BRIDGE);
         let clock_fmt = ClockFormat {
             use_24h: dock_settings.clock_24h,
@@ -11019,6 +11084,9 @@ fn main() {
                 media_ambient_glow: dock_settings.media_ambient_glow,
                 media_click_focus: dock_settings.media_click_focus,
                 media_always_show: dock_settings.media_always_show,
+                media_dock_edge: dock_settings.media_dock_edge,
+                media_top_x_pct: dock_settings.media_top_x_pct,
+                media_side_y_pct: dock_settings.media_side_y_pct,
                 show_corner_clock: dock_settings.show_corner_clock,
                 opt_eco_mode: dock_settings.opt_eco_mode,
                 opt_timer_throttle: dock_settings.opt_timer_throttle,
@@ -11149,8 +11217,8 @@ fn main() {
                 media_bridge: media_bridge::BridgeState::default(),
                 media_was_source_fg: false,
                 media_auto_pip_sent_title: None,
-                media_quality_switching_until: None,
-                media_quality_target: None,
+                media_pos_drag_start: None,
+                media_pos_dragging: false,
                 osd: OsdState::new(),
                 osd_shown: false,
                 ai_open: false,
@@ -12223,26 +12291,9 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             UsageHit::None,
             &text,
         );
-        let demo_qualities = vec![
-            "hd2160".to_string(),
-            "hd1440".to_string(),
-            "hd1080".to_string(),
-            "hd720".to_string(),
-            "large".to_string(),
-            "small".to_string(),
-        ];
-        let demo_qlabels = vec![
-            "2160p60 4K".to_string(),
-            "1440p60".to_string(),
-            "1080p60 HD".to_string(),
-            "720p60 HD".to_string(),
-            "480p".to_string(),
-            "240p".to_string(),
-        ];
         let demo_view = MediaPillView {
             drawer: MediaDrawerMode::Closed,
             subtitle_line: Some("Waiting in a car, waiting for a ride in the dark"),
-            subtitle_is_cc: false,
             speed_rate: 1.5,
             speed_max: 3.0,
             speed_dragging: false,
@@ -12252,14 +12303,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             click_focus: true,
             always_show: false,
             bridge_connected: true,
-            cc_available: true,
-            cc_on: true,
-            quality_raw: "hd1080",
-            quality_label: "1080p60 HD",
-            quality_options: &demo_qualities,
-            quality_option_labels: &demo_qlabels,
-            quality_switching: false,
             pip_active: false,
+            dock_edge: 0,
         };
         let media_pw = scale_px(MEDIA_W);
         let media_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Closed, true));
@@ -12311,33 +12356,30 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &demo_view,
             &text,
         );
-        // Render all 3 focused mini-drawers side-by-side (Speed, Quality, Settings) for showcase!
+        // Render Speed, Side-Docked Edge Capsule, and Settings drawers side-by-side for showcase!
         let mut speed_view = MediaPillView {
             drawer: MediaDrawerMode::Speed,
             ..demo_view
         };
         speed_view.speed_rate = 3.5;
         speed_view.speed_max = 5.0;
-        let mut qual_view = MediaPillView {
-            drawer: MediaDrawerMode::Quality,
+        let side_view = MediaPillView {
+            drawer: MediaDrawerMode::Closed,
+            dock_edge: 1,
             ..demo_view
         };
-        qual_view.quality_raw = "hd2160";
-        qual_view.quality_label = "2160p60 4K";
-        let mut set_view = MediaPillView {
+        let set_view = MediaPillView {
             drawer: MediaDrawerMode::Settings,
             ..demo_view
         };
-        set_view.quality_raw = "small";
-        set_view.quality_label = "240p";
         let sp_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Speed, true));
-        let qu_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Quality, true));
+        let sd_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Closed, true));
         let st_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Settings, true));
         let mut sp_buf = vec![0u8; (media_pw * sp_ph * 4) as usize];
-        let mut qu_buf = vec![0u8; (media_pw * qu_ph * 4) as usize];
+        let mut sd_buf = vec![0u8; (media_pw * sd_ph * 4) as usize];
         let mut st_buf = vec![0u8; (media_pw * st_ph * 4) as usize];
         render_media_pill(&mut sp_buf, &demo_media, 1.0, 1.3, None, MediaPillHit::SpeedBadge, &speed_view, &text);
-        render_media_pill(&mut qu_buf, &demo_media, 1.0, 1.3, None, MediaPillHit::QualityBtn, &qual_view, &text);
+        render_media_pill(&mut sd_buf, &demo_media, 0.0, 1.3, None, MediaPillHit::None, &side_view, &text);
         render_media_pill(&mut st_buf, &demo_media, 1.0, 1.3, None, MediaPillHit::SettingsBtn, &set_view, &text);
         let ms_path = if let Some(stem) = path.strip_suffix(".bmp") {
             format!("{stem}_media_settings.bmp")
@@ -12359,7 +12401,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             }
         }
         composite(&mut ms_bg, ms_w, ms_h, &sp_buf, media_pw, sp_ph, pad, pad);
-        composite(&mut ms_bg, ms_w, ms_h, &qu_buf, media_pw, qu_ph, pad + media_pw + gap, pad);
+        composite(&mut ms_bg, ms_w, ms_h, &sd_buf, media_pw, sd_ph, pad + media_pw + gap, pad);
         composite(&mut ms_bg, ms_w, ms_h, &st_buf, media_pw, st_ph, pad + (media_pw + gap) * 2, pad);
         // Write standalone preview BMP for visual inspection
         {

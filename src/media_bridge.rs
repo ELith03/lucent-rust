@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindowAsync,
-    SW_MINIMIZE, SW_SHOWNORMAL,
+    GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SetWindowPos, ShowWindowAsync,
+    SC_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_SHOWNORMAL, WM_SYSCOMMAND,
 };
 
 pub const BRIDGE_PORT: u16 = 47621;
@@ -44,13 +44,6 @@ pub struct BridgeState {
     pub playing: bool,
     pub title: String,
     pub playback_rate: f32,
-    pub cc_available: bool,
-    pub cc_on: bool,
-    pub cc_text: String,
-    pub quality: String,
-    pub quality_label: String,
-    pub qualities: Vec<String>,
-    pub quality_labels: Vec<String>,
     pub pip_active: bool,
 }
 
@@ -63,13 +56,6 @@ impl Default for BridgeState {
             playing: false,
             title: String::new(),
             playback_rate: 1.0,
-            cc_available: false,
-            cc_on: false,
-            cc_text: String::new(),
-            quality: String::new(),
-            quality_label: String::new(),
-            qualities: Vec::new(),
-            quality_labels: Vec::new(),
             pip_active: false,
         }
     }
@@ -89,9 +75,9 @@ impl BridgeState {
 #[derive(Clone, Debug)]
 pub enum BridgeCmd {
     FocusTab,
+    ActivateTabOnly,
+    RestorePrevTab,
     SetRate(f32),
-    SetQuality(String),
-    ToggleCc,
     ExitPip,
     SetAutoPip(bool),
 }
@@ -100,15 +86,9 @@ impl BridgeCmd {
     fn to_json(&self) -> String {
         match self {
             BridgeCmd::FocusTab => "{\"cmd\":\"focus_tab\"}".to_string(),
+            BridgeCmd::ActivateTabOnly => "{\"cmd\":\"activate_tab_only\"}".to_string(),
+            BridgeCmd::RestorePrevTab => "{\"cmd\":\"restore_prev_tab\"}".to_string(),
             BridgeCmd::SetRate(r) => format!("{{\"cmd\":\"set_rate\",\"value\":{:.2}}}", r),
-            BridgeCmd::SetQuality(q) => {
-                let clean: String = q
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                    .collect();
-                format!("{{\"cmd\":\"set_quality\",\"value\":\"{clean}\"}}")
-            }
-            BridgeCmd::ToggleCc => "{\"cmd\":\"toggle_cc\"}".to_string(),
             BridgeCmd::ExitPip => "{\"cmd\":\"exit_pip\"}".to_string(),
             BridgeCmd::SetAutoPip(on) => {
                 format!("{{\"cmd\":\"set_auto_pip\",\"value\":{}}}", if *on { "true" } else { "false" })
@@ -118,9 +98,14 @@ impl BridgeCmd {
 }
 
 static PIP_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_PIP_PREF: AtomicBool = AtomicBool::new(true);
 
 pub fn is_pip_op_active() -> bool {
     PIP_OP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_auto_pip_pref(enabled: bool) {
+    AUTO_PIP_PREF.store(enabled, Ordering::Release);
 }
 
 unsafe fn send_f20() {
@@ -147,13 +132,13 @@ unsafe fn send_f20() {
 
 /// Reliably enters real Chrome/Edge HTML5 Picture-in-Picture even when the browser is minimized
 /// or on a different tab:
-/// 1. Briefly focuses the playing browser window + switches to the exact playing tab (`FocusTab`).
-/// 2. Injects a genuine OS `F20` keystroke (`VK_F20 = 0x83`, zero Chrome/Windows/website bindings)
-///    directly into the page's synchronous trusted `keydown` handler in `page_hook.js` (grants real
-///    Blink `isTrusted` user activation without colliding with Chrome's `Alt+Shift+P` tab groups!).
-/// 3. Immediately restores the user's previous foreground window (and re-minimizes the browser if
-///    it was minimized) while the floating PiP video stays on top!
-pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
+/// 1. If triggered by Auto-PiP (`grace_ms > 0`), waits briefly in case Chrome's own native
+///    `enterpictureinpicture` handler already popped out PiP with 0ms flash!
+/// 2. Only switches the tab (`ActivateTabOnly`, which never steals window focus back later) if
+///    the browser isn't already showing the playing video tab.
+/// 3. Injects a genuine OS `F20` keystroke (`VK_F20 = 0x83`) directly into `page_hook.js`, then
+///    immediately drains any leftover `ActivateTabOnly` and re-minimizes / restores previous focus!
+pub fn trigger_pip_enter_reliable(source_app: String, media_title: String, grace_ms: u64) {
     if PIP_OP_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -169,6 +154,17 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
     let _ = std::thread::Builder::new()
         .name("lucent-pip-trigger".into())
         .spawn(move || {
+            if grace_ms > 0 {
+                let g_start = Instant::now();
+                while g_start.elapsed() < Duration::from_millis(grace_ms) {
+                    if snapshot().pip_active {
+                        PIP_OP_ACTIVE.store(false, Ordering::Release);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+
             let target = target_raw as HWND;
             let prev_fg = prev_fg_raw as HWND;
             let was_iconic = unsafe { IsIconic(target) != 0 };
@@ -180,12 +176,19 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
                 .take(12)
                 .collect();
 
-            // 1. Activate the exact playing tab & bring browser forward
-            queue_command(BridgeCmd::FocusTab);
+            let already_on_tab = needle.is_empty()
+                || crate::apps::get_window_title(target)
+                    .to_ascii_lowercase()
+                    .contains(&needle);
+
+            // 1. Only ask the extension to switch tabs if the video is in a background tab!
+            //    Uses ActivateTabOnly so background.js NEVER re-focuses/un-minimizes Chrome afterward.
+            if !already_on_tab {
+                queue_command(BridgeCmd::ActivateTabOnly);
+            }
             crate::apps::focus_hwnd_preserve_state(target);
 
             // 2. Wait cleanly until target window is foreground AND showing the playing tab title
-            //    (exits in ~45ms if already on that tab; allows up to 1650ms for throttled background tabs)
             let wait_start = Instant::now();
             let mut ready = false;
             while wait_start.elapsed() < Duration::from_millis(1650) {
@@ -198,11 +201,11 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
                         .contains(&needle)
                 };
                 if is_fg && title_ok {
-                    std::thread::sleep(Duration::from_millis(55));
+                    std::thread::sleep(Duration::from_millis(if already_on_tab { 35 } else { 55 }));
                     ready = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(15));
             }
 
             // 3. Only send F20 if the playing video tab is confirmed foreground (never misfire!)
@@ -211,14 +214,14 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
                     send_f20();
                 }
 
-                // 4. Wait briefly for Chrome to pop out PiP; retry F20 once at 240ms if page focus just settled
+                // 4. Poll rapidly (15ms) so we re-minimize the exact instant PiP pops out!
                 let pip_wait = Instant::now();
                 let mut retried = false;
-                while pip_wait.elapsed() < Duration::from_millis(480) {
+                while pip_wait.elapsed() < Duration::from_millis(420) {
                     if snapshot().pip_active {
                         break;
                     }
-                    if !retried && pip_wait.elapsed() >= Duration::from_millis(230) {
+                    if !retried && pip_wait.elapsed() >= Duration::from_millis(200) {
                         retried = true;
                         if unsafe { GetForegroundWindow() == target } {
                             unsafe {
@@ -226,19 +229,52 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(30));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             }
 
+            // Drain any unconsumed ActivateTabOnly so a late heartbeat can't disturb Chrome,
+            // and if we switched away from another Chrome tab, snap Chrome right back to it!
+            if let Ok(mut g) = shared().lock() {
+                g.cmds.retain(|c| !matches!(c, BridgeCmd::ActivateTabOnly));
+            }
+            if !already_on_tab && snapshot().pip_active {
+                queue_command(BridgeCmd::RestorePrevTab);
+            }
+
             // 5. Restore browser minimized state & previous active window cleanly
-            unsafe {
-                if was_iconic && IsWindow(target) != 0 {
-                    ShowWindowAsync(target, SW_MINIMIZE);
-                    std::thread::sleep(Duration::from_millis(35));
+            //    Wait 65ms after PiP appears so Chrome finishes activating the new PiP window before we
+            //    minimize the main browser window (and verify IsIconic actually took effect!).
+            if was_iconic && unsafe { IsWindow(target) != 0 } {
+                std::thread::sleep(Duration::from_millis(65));
+                let min_start = Instant::now();
+                while min_start.elapsed() < Duration::from_millis(420) {
+                    unsafe {
+                        if IsIconic(target) != 0 {
+                            break;
+                        }
+                        PostMessageW(target, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+                        ShowWindowAsync(target, SW_MINIMIZE);
+                    }
+                    std::thread::sleep(Duration::from_millis(55));
                 }
-                if !was_same_fg && !prev_fg.is_null() && IsWindow(prev_fg) != 0 {
-                    SetForegroundWindow(prev_fg);
+            }
+            if !was_same_fg && !prev_fg.is_null() && unsafe { IsWindow(prev_fg) != 0 } {
+                if !was_iconic && unsafe { IsWindow(target) != 0 } {
+                    // Place Chrome right back behind the user's previous active window
+                    unsafe {
+                        SetWindowPos(
+                            target,
+                            prev_fg,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
+                crate::apps::focus_hwnd_preserve_state(prev_fg);
             }
             // Brief settle grace so sync_media_pill_visibility doesn't re-trigger Auto-PiP on restore
             std::thread::sleep(Duration::from_millis(350));
@@ -247,6 +283,7 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
 }
 
 /// Converts YouTube internal quality tokens into crisp display labels (`"hd1080"` -> `"1080p"`).
+#[cfg(test)]
 pub fn quality_display_label(raw: &str) -> &'static str {
     match raw {
         "highres" => "4320p",
@@ -271,6 +308,7 @@ pub fn quality_display_label(raw: &str) -> &'static str {
 /// - `1080p` / `720p` -> `(Some("1080p/60" or "1080p" / "720p/60" or "720p"), "HD")`
 /// - `480p` / `360p` / `240p` / `144p` -> `(None, "480p" / "360p" / "240p" / "144p")` (never "HD"!)
 /// - `Auto` / unknown -> `(None, "Auto")`
+#[cfg(test)]
 pub fn quality_button_parts(raw_tok: &str, exact_label: &str) -> (Option<String>, String) {
     let trimmed = exact_label.trim();
     // Extract numeric resolution height (e.g. "2160") and optional high-fps suffix (e.g. "60"/"50")
@@ -313,6 +351,8 @@ pub fn quality_button_parts(raw_tok: &str, exact_label: &str) -> (Option<String>
 }
 
 /// Formats a single option pill label cleanly (`"1080p60"` -> `"1080p/60"`, `"480p"` -> `"480p"`).
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn quality_option_display(raw_tok: &str, exact_label: Option<&str>) -> String {
     if let Some(lbl) = exact_label {
         if let Some((res, fps)) = parse_res_and_fps(lbl) {
@@ -329,6 +369,7 @@ pub fn quality_option_display(raw_tok: &str, exact_label: Option<&str>) -> Strin
     quality_display_label(raw_tok).to_string()
 }
 
+#[cfg(test)]
 fn parse_res_and_fps(label: &str) -> Option<(u32, Option<u32>)> {
     let low = label.trim().to_ascii_lowercase();
     let p_idx = low.find('p')?;
@@ -418,6 +459,7 @@ pub fn start_bridge_server(notify_hwnd: HWND, msg: u32) {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
+    sync_extension_folder_if_exists();
     let hwnd_raw = notify_hwnd as isize;
     let _ = std::thread::Builder::new()
         .name("lucent-media-bridge".into())
@@ -508,7 +550,24 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
 
     // Handle CORS & Chromium Private Network Access preflight cleanly
     if req_hdr.starts_with("OPTIONS ") {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    // Read-only health check for extension popup (never wipes state or drains queued commands!)
+    if req_hdr.starts_with("GET /ping") || req_hdr.starts_with("POST /ping") {
+        let tab_ok = is_connected_fresh();
+        let ping_body = format!(
+            "{{\"ok\":true,\"tabConnected\":{}}}",
+            if tab_ok { "true" } else { "false" }
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
         return;
@@ -518,10 +577,11 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
     let mut pending_json = String::from("{\"commands\":[");
 
     if let Ok(mut g) = shared().lock() {
-        if !body.trim().is_empty() {
+        let has_telemetry = body.contains("\"isVideo\"") || body.contains("\"playing\"");
+        if has_telemetry {
             let prev = g.state.clone();
             let prev_fresh = prev.is_fresh();
-            let mut next = BridgeState {
+            let next = BridgeState {
                 connected: true,
                 last_seen: Some(Instant::now()),
                 is_video: json_bool(&body, "isVideo").unwrap_or(prev.is_video),
@@ -530,41 +590,32 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
                 playback_rate: json_f32(&body, "playbackRate")
                     .unwrap_or(prev.playback_rate)
                     .clamp(0.25, 5.0),
-                cc_available: json_bool(&body, "ccAvailable").unwrap_or(false),
-                cc_on: json_bool(&body, "ccOn").unwrap_or(false),
-                cc_text: json_str(&body, "ccText").unwrap_or_default(),
-                quality: json_str(&body, "quality").unwrap_or_default(),
-                quality_label: json_str(&body, "qualityLabel").unwrap_or_default(),
-                qualities: json_str_array(&body, "qualities"),
-                quality_labels: json_str_array(&body, "qualityLabels"),
                 pip_active: json_bool(&body, "pipActive").unwrap_or(false),
             };
-            if next.qualities.is_empty() && !next.quality.is_empty() {
-                next.qualities.push(next.quality.clone());
-            }
             changed = !prev_fresh
                 || prev.is_video != next.is_video
                 || prev.playing != next.playing
                 || (prev.playback_rate - next.playback_rate).abs() > 0.01
-                || prev.cc_available != next.cc_available
-                || prev.cc_on != next.cc_on
-                || prev.cc_text != next.cc_text
-                || prev.quality != next.quality
-                || prev.quality_label != next.quality_label
-                || prev.qualities != next.qualities
                 || prev.pip_active != next.pip_active;
             g.state = next;
         }
-        let mut first = true;
-        while let Some(c) = g.cmds.pop_front() {
-            if !first {
-                pending_json.push(',');
+        if has_telemetry {
+            let mut first = true;
+            while let Some(c) = g.cmds.pop_front() {
+                if !first {
+                    pending_json.push(',');
+                }
+                first = false;
+                pending_json.push_str(&c.to_json());
             }
-            first = false;
-            pending_json.push_str(&c.to_json());
         }
     }
-    pending_json.push_str("]}");
+    let auto_pip_now = AUTO_PIP_PREF.load(Ordering::Acquire);
+    pending_json.push_str(if auto_pip_now {
+        "],\"autoPip\":true}"
+    } else {
+        "],\"autoPip\":false}"
+    });
 
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -581,11 +632,7 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
     }
 }
 
-/// Extracts the bundled 4-file Manifest V3 extension into `%APPDATA%\lucent-rust\browser-bridge\`
-/// and opens the folder in Explorer so the user can load it in Chrome/Edge in 1 click.
-pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
+fn write_extension_files(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir.join("icons"));
     let _ = std::fs::write(dir.join("manifest.json"), EXT_MANIFEST);
     let _ = std::fs::write(dir.join("page_hook.js"), EXT_PAGE_HOOK);
@@ -602,6 +649,26 @@ pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
         3. Click 'Load unpacked' and pick this folder!\r\n\
         4. Refresh any open YouTube/video tab once.\r\n";
     let _ = std::fs::write(dir.join("HOW_TO_INSTALL.txt"), readme);
+}
+
+/// Silently keeps `%APPDATA%\lucent-rust\browser-bridge\` in sync with the latest bundled
+/// extension files on startup whenever the user has previously extracted it.
+pub fn sync_extension_folder_if_exists() {
+    let Some(base) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
+    if dir.is_dir() {
+        write_extension_files(&dir);
+    }
+}
+
+/// Extracts the bundled Manifest V3 extension into `%APPDATA%\lucent-rust\browser-bridge\`
+/// and opens the folder in Explorer so the user can load it in Chrome/Edge in 1 click.
+pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
+    write_extension_files(&dir);
 
     let path_str = dir.to_string_lossy().to_string();
     let op: Vec<u16> = "open\0".encode_utf16().collect();
@@ -688,6 +755,7 @@ fn json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn json_str_array(json: &str, key: &str) -> Vec<String> {
     let Some(i) = find_json_val_start(json, key) else {
         return Vec::new();

@@ -48,7 +48,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindowAsync, SwitchToThisWindow, DI_NORMAL, GCLP_HICON, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
     HICON, ICON_BIG, ICON_SMALL2, SC_CLOSE, SC_RESTORE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, WM_GETICON, WM_SYSCOMMAND, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 mod package_identity;
@@ -2363,7 +2363,10 @@ pub struct DockSettings {
     pub media_speed_max_x10: u8,   // Max playback speed x10 (20=2.0x, 30=3.0x default, 40=4.0x, 50=5.0x)
     pub media_ambient_glow: bool,  // Album-art ambient color tint on Floating Media Pill
     pub media_click_focus: bool,   // Clicking Floating Media Pill jumps to running media app/tab
-    pub media_always_show: bool,   // Keep Media Pill visible even while viewing source window
+    pub media_always_show: bool,   // Keep Media Pill visible even while viewing source window or paused
+    pub media_dock_edge: u8,       // 0=Top, 1=Left, 2=Right
+    pub media_top_x_pct: u16,      // 0..=1000 horizontal anchor along Top edge (500 = center)
+    pub media_side_y_pct: u16,     // 0..=1000 vertical anchor along Left/Right edge (320 default)
 }
 
 impl Default for DockSettings {
@@ -2401,6 +2404,9 @@ impl Default for DockSettings {
             media_ambient_glow: true,
             media_click_focus: true,
             media_always_show: false,
+            media_dock_edge: 0,
+            media_top_x_pct: 500,
+            media_side_y_pct: 320,
         }
     }
 }
@@ -2511,6 +2517,18 @@ pub fn load_dock_settings() -> DockSettings {
                     s.media_click_focus = parse_bool_pref(val);
                 } else if let Some(val) = line.strip_prefix("media_always_show=") {
                     s.media_always_show = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("media_dock_edge=") {
+                    if let Ok(v) = val.trim().parse::<u8>() {
+                        s.media_dock_edge = v.min(2);
+                    }
+                } else if let Some(val) = line.strip_prefix("media_top_x_pct=") {
+                    if let Ok(v) = val.trim().parse::<u16>() {
+                        s.media_top_x_pct = v.min(1000);
+                    }
+                } else if let Some(val) = line.strip_prefix("media_side_y_pct=") {
+                    if let Ok(v) = val.trim().parse::<u16>() {
+                        s.media_side_y_pct = v.min(1000);
+                    }
                 }
             }
         }
@@ -2527,7 +2545,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\ntray_drives_expanded={}\nmedia_lyrics_mode={}\nmedia_auto_pip={}\nmedia_speed_max_x10={}\nmedia_ambient_glow={}\nmedia_click_focus={}\nmedia_always_show={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\ntray_drives_expanded={}\nmedia_lyrics_mode={}\nmedia_auto_pip={}\nmedia_speed_max_x10={}\nmedia_ambient_glow={}\nmedia_click_focus={}\nmedia_always_show={}\nmedia_dock_edge={}\nmedia_top_x_pct={}\nmedia_side_y_pct={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2560,6 +2578,9 @@ pub fn save_dock_settings(s: &DockSettings) {
                 b(s.media_ambient_glow),
                 b(s.media_click_focus),
                 b(s.media_always_show),
+                s.media_dock_edge.min(2),
+                s.media_top_x_pct.min(1000),
+                s.media_side_y_pct.min(1000),
             ),
         );
     }
@@ -2580,7 +2601,7 @@ pub fn find_media_source_window(source_app: &str, media_title: &str) -> Option<H
             return 1;
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW) != 0 {
+        if (ex & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) != 0 {
             return 1;
         }
         let title = get_window_title(hwnd);

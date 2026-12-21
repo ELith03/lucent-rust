@@ -259,6 +259,9 @@
   setInterval(() => {
     if (pickPrimaryMedia()) {
       applyForcedRate();
+      if (autoPipEnabled) {
+        syncAutoPipHandler();
+      }
       emitState(false);
     }
   }, 700);

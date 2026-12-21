@@ -200,29 +200,82 @@ pub fn start_bridge_server(notify_hwnd: HWND, msg: u32) {
         });
 }
 
-fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+/// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body) even when Chrome
+/// splits headers and JSON body across separate TCP packets. Prevents premature close / TCP RST!
+fn read_full_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<(usize, usize)> = None; // (body_start, content_length)
+    let max_total = 32 * 1024;
 
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > max_total {
+            break;
+        }
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                let cl = parse_content_length(&hdr).unwrap_or(0);
+                header_end = Some((pos + 4, cl));
+            } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                let cl = parse_content_length(&hdr).unwrap_or(0);
+                header_end = Some((pos + 2, cl));
+            }
+        }
+        if let Some((body_start, cl)) = header_end {
+            if raw.len() >= body_start.saturating_add(cl) {
+                break;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let (body_start, cl) = header_end?;
+    let hdr = String::from_utf8_lossy(&raw[..body_start]).into_owned();
+    let end = if cl > 0 {
+        body_start.saturating_add(cl).min(raw.len())
+    } else {
+        raw.len()
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let body = String::from_utf8_lossy(&raw[body_start..end]).into_owned();
+    Some((hdr, body))
+}
 
-    // Handle CORS preflight cleanly for Chrome/Edge extension requests
-    if req.starts_with("OPTIONS ") {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+fn parse_content_length(headers: &str) -> Option<usize> {
+    for line in headers.lines() {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(650)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(650)));
+
+    let Some((req_hdr, body)) = read_full_http_request(stream) else {
+        return;
+    };
+
+    // Handle CORS & Chromium Private Network Access preflight cleanly
+    if req_hdr.starts_with("OPTIONS ") {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
         return;
     }
-
-    let body = req
-        .split_once("\r\n\r\n")
-        .or_else(|| req.split_once("\n\n"))
-        .map(|(_, b)| b)
-        .unwrap_or("");
 
     let mut changed = false;
     let mut pending_json = String::from("{\"commands\":[");
@@ -230,26 +283,27 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
     if let Ok(mut g) = shared().lock() {
         if !body.trim().is_empty() {
             let prev = g.state.clone();
+            let prev_fresh = prev.is_fresh();
             let mut next = BridgeState {
                 connected: true,
                 last_seen: Some(Instant::now()),
-                is_video: json_bool(body, "isVideo").unwrap_or(prev.is_video),
-                playing: json_bool(body, "playing").unwrap_or(prev.playing),
-                title: json_str(body, "title").unwrap_or(prev.title.clone()),
-                playback_rate: json_f32(body, "playbackRate")
+                is_video: json_bool(&body, "isVideo").unwrap_or(prev.is_video),
+                playing: json_bool(&body, "playing").unwrap_or(prev.playing),
+                title: json_str(&body, "title").unwrap_or(prev.title.clone()),
+                playback_rate: json_f32(&body, "playbackRate")
                     .unwrap_or(prev.playback_rate)
                     .clamp(0.25, 5.0),
-                cc_available: json_bool(body, "ccAvailable").unwrap_or(false),
-                cc_on: json_bool(body, "ccOn").unwrap_or(false),
-                cc_text: json_str(body, "ccText").unwrap_or_default(),
-                quality: json_str(body, "quality").unwrap_or_default(),
-                qualities: json_str_array(body, "qualities"),
-                pip_active: json_bool(body, "pipActive").unwrap_or(false),
+                cc_available: json_bool(&body, "ccAvailable").unwrap_or(false),
+                cc_on: json_bool(&body, "ccOn").unwrap_or(false),
+                cc_text: json_str(&body, "ccText").unwrap_or_default(),
+                quality: json_str(&body, "quality").unwrap_or_default(),
+                qualities: json_str_array(&body, "qualities"),
+                pip_active: json_bool(&body, "pipActive").unwrap_or(false),
             };
             if next.qualities.is_empty() && !next.quality.is_empty() {
                 next.qualities.push(next.quality.clone());
             }
-            changed = !prev.connected
+            changed = !prev_fresh
                 || prev.is_video != next.is_video
                 || prev.playing != next.playing
                 || (prev.playback_rate - next.playback_rate).abs() > 0.01
@@ -272,11 +326,12 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
     pending_json.push_str("]}");
 
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         pending_json.len(),
         pending_json
     );
     let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 
     if changed && hwnd_raw != 0 {
         unsafe {
@@ -432,5 +487,38 @@ mod tests {
         );
         assert_eq!(quality_display_label("hd2160"), "4K");
         assert_eq!(quality_display_label("hd1080"), "1080p");
+        assert_eq!(
+            parse_content_length("POST /state HTTP/1.1\r\ncontent-length: 123\r\n"),
+            Some(123)
+        );
+    }
+
+    #[test]
+    fn reads_split_header_and_body_over_tcp() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"isVideo":true,"playing":true,"title":"Split","playbackRate":1.25}"#;
+        let hdr = format!(
+            "POST /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            handle_client(&mut conn, 0, 0);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client.write_all(hdr.as_bytes()).expect("write hdr");
+        client.flush().expect("flush hdr");
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(body.as_bytes()).expect("write body");
+        client.flush().expect("flush body");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read resp");
+        srv.join().expect("server thread");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
+        assert!(resp.contains("Access-Control-Allow-Private-Network: true"));
+        let st = snapshot();
+        assert!(st.is_fresh());
+        assert_eq!(st.title, "Split");
     }
 }

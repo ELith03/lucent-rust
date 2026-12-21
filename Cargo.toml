@@ -1,6 +1,6 @@
 [package]
 name = "lucent-rust"
-version = "2.10.2"
+version = "2.10.3"
 edition = "2021"
 description = "Ultra-lightweight pure-Rust Liquid Glass smart dock & app launcher for Windows 11"
 

@@ -2598,7 +2598,7 @@ impl DockApp {
                 }
             }
         }
-        if self.media_bridge.is_fresh()
+        if media_bridge::is_connected_fresh()
             && self.media_bridge.cc_on
             && !self.media_bridge.cc_text.is_empty()
         {
@@ -2609,7 +2609,7 @@ impl DockApp {
 
     fn media_pill_view(&self) -> MediaPillView<'_> {
         let (subtitle_line, subtitle_is_cc) = self.current_media_subtitle();
-        let bridge_ok = self.media_bridge.is_fresh();
+        let bridge_ok = media_bridge::is_connected_fresh();
         let quality_raw = if bridge_ok && !self.media_bridge.quality.is_empty() {
             self.media_bridge.quality.as_str()
         } else {
@@ -2644,6 +2644,7 @@ impl DockApp {
         }
         self.media_drawer = next;
         if next != MediaDrawerMode::Closed {
+            self.media_bridge = media_bridge::snapshot();
             self.media_expand_spring.snap(1.0);
             self.media_drawer_mouse_was_down = GetAsyncKeyState(VK_LBUTTON as i32) < 0
                 || GetAsyncKeyState(VK_RBUTTON as i32) < 0;
@@ -2665,7 +2666,7 @@ impl DockApp {
         let max_s = self.media_speed_max_f32();
         let clamped = ((rate * 20.0).round() / 20.0).clamp(0.5, max_s);
         self.media_speed_rate = clamped;
-        if self.media_bridge.is_fresh() {
+        if media_bridge::is_connected_fresh() {
             media_bridge::queue_command(media_bridge::BridgeCmd::SetRate(clamped));
         }
         self.trigger_media_action(MediaAction::SetPlaybackRate(clamped as f64));
@@ -2866,7 +2867,7 @@ impl DockApp {
         // Detect leaving/minimizing the playing video tab -> trigger Auto Picture-in-Picture if enabled!
         let src_fg = self.is_media_source_foreground();
         if self.media_was_source_fg && !src_fg && self.media.playing && self.media_auto_pip {
-            if self.media_bridge.is_fresh()
+            if media_bridge::is_connected_fresh()
                 && self.media_bridge.is_video
                 && !self.media_bridge.pip_active
                 && self.media_auto_pip_sent_title.as_deref() != Some(self.media.title.as_str())
@@ -7303,7 +7304,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    app.media_bridge.is_fresh(),
+                    media_bridge::is_connected_fresh(),
                 ) {
                     MediaPillHit::SeekBar => {
                         let frac = media_seek_frac_from_x(x);
@@ -7378,7 +7379,7 @@ unsafe extern "system" fn media_wnd_proc(
                     let rate = media_speed_from_x(x, app.media_speed_max_f32());
                     if (rate - app.media_speed_rate).abs() >= 0.04 {
                         app.media_speed_rate = rate;
-                        if app.media_bridge.is_fresh() {
+                        if media_bridge::is_connected_fresh() {
                             media_bridge::queue_command(media_bridge::BridgeCmd::SetRate(rate));
                         }
                         app.redraw_media_pill();
@@ -7409,7 +7410,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    app.media_bridge.is_fresh(),
+                    media_bridge::is_connected_fresh(),
                 );
                 if h != app.media_pill_hover {
                     app.media_pill_hover = h;
@@ -7518,7 +7519,7 @@ unsafe extern "system" fn media_wnd_proc(
                     can_seek,
                     app.media_drawer,
                     has_sub,
-                    app.media_bridge.is_fresh(),
+                    media_bridge::is_connected_fresh(),
                 );
                 match hit {
                     MediaPillHit::SeekBar => {
@@ -7580,21 +7581,21 @@ unsafe extern "system" fn media_wnd_proc(
                         app.set_media_drawer(next);
                     }
                     MediaPillHit::PipBtn => {
-                        if app.media_bridge.is_fresh() {
+                        if media_bridge::is_connected_fresh() {
                             media_bridge::queue_command(media_bridge::BridgeCmd::TogglePip);
                         } else {
                             app.set_media_drawer(MediaDrawerMode::Settings);
                         }
                     }
                     MediaPillHit::CcBtn => {
-                        if app.media_bridge.is_fresh() {
+                        if media_bridge::is_connected_fresh() {
                             media_bridge::queue_command(media_bridge::BridgeCmd::ToggleCc);
                         } else {
                             app.set_media_drawer(MediaDrawerMode::Settings);
                         }
                     }
                     MediaPillHit::QualityOption(idx) => {
-                        if app.media_bridge.is_fresh() {
+                        if media_bridge::is_connected_fresh() {
                             let defaults = media_default_quality_tokens();
                             let tok = app
                                 .media_bridge
@@ -7652,7 +7653,7 @@ unsafe extern "system" fn media_wnd_proc(
                     }
                     MediaPillHit::ToggleAutoPip => {
                         app.media_auto_pip = !app.media_auto_pip;
-                        if app.media_bridge.is_fresh() {
+                        if media_bridge::is_connected_fresh() {
                             media_bridge::queue_command(media_bridge::BridgeCmd::SetAutoPip(
                                 app.media_auto_pip,
                             ));
@@ -7684,7 +7685,7 @@ unsafe extern "system" fn media_wnd_proc(
                     MediaPillHit::Body => {
                         if app.media_click_focus {
                             app.set_media_drawer(MediaDrawerMode::Closed);
-                            if app.media_bridge.is_fresh() {
+                            if media_bridge::is_connected_fresh() {
                                 media_bridge::queue_command(media_bridge::BridgeCmd::FocusTab);
                             }
                             let _ = apps::focus_media_source_window(
@@ -9136,7 +9137,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         app.media_auto_pip,
                     ));
                 }
-                if !app.media_speed_dragging && app.media_bridge.is_fresh() {
+                if !app.media_speed_dragging && media_bridge::is_connected_fresh() {
                     app.media_speed_rate = app.media_bridge.playback_rate;
                 }
                 if app.media_pill_shown {

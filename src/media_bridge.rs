@@ -168,6 +168,15 @@ pub fn snapshot() -> BridgeState {
         .unwrap_or_default()
 }
 
+/// Authoritative live freshness check against the shared bridge server state.
+/// Never goes stale even when steady-state heartbeats suppress UI redraw messages!
+pub fn is_connected_fresh() -> bool {
+    shared()
+        .lock()
+        .map(|g| g.state.is_fresh())
+        .unwrap_or(false)
+}
+
 pub fn stop_bridge_server() {
     RUNNING.store(false, Ordering::Release);
     // Poke the loopback listener once so `accept()` unblocks immediately on clean exit
@@ -520,5 +529,15 @@ mod tests {
         let st = snapshot();
         assert!(st.is_fresh());
         assert_eq!(st.title, "Split");
+    }
+
+    #[test]
+    fn live_freshness_updates_without_waiting_for_state_change() {
+        let now = Instant::now();
+        if let Ok(mut g) = shared().lock() {
+            g.state.connected = true;
+            g.state.last_seen = Some(now);
+        }
+        assert!(is_connected_fresh());
     }
 }

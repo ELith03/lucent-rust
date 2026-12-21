@@ -8150,7 +8150,7 @@ pub unsafe fn render_calendar_popup(
                 cw,
                 ch,
                 text.font_small_10,
-                if focus_auto_dnd { "Auto-DND" } else { "DND Off" },
+                if focus_auto_dnd { "DND" } else { "DND Off" },
                 r_ad[0] + r_ad[2] * 0.5,
                 r_ad[1] as i32 + 2,
                 if focus_auto_dnd {

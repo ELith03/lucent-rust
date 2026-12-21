@@ -2,7 +2,22 @@
   "manifest_version": 3,
   "name": "Lucent Media Bridge",
   "version": "1.0.0",
-  "description": "Connects browser video/audio tabs to Lucent Rust's Floating Media Pill for exact tab jump, 0.5x-5x speed, quality, [CC] captions, and Picture-in-Picture.",
+  "author": "ELith",
+  "homepage_url": "https://github.com/ELith03/lucent-rust",
+  "description": "Connects browser media tabs to Lucent Rust on Windows 11 for exact tab jump, 0.5x–5x speed, HD quality, [CC] captions, and PiP.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Lucent Media Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
   "permissions": [
     "tabs"
   ],

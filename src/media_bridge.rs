@@ -22,6 +22,11 @@ const EXT_MANIFEST: &str = include_str!("../browser-bridge/manifest.json");
 const EXT_PAGE_HOOK: &str = include_str!("../browser-bridge/page_hook.js");
 const EXT_CONTENT: &str = include_str!("../browser-bridge/content.js");
 const EXT_BACKGROUND: &str = include_str!("../browser-bridge/background.js");
+const EXT_POPUP_HTML: &str = include_str!("../browser-bridge/popup.html");
+const EXT_POPUP_JS: &str = include_str!("../browser-bridge/popup.js");
+const EXT_ICON_16: &[u8] = include_bytes!("../browser-bridge/icons/icon16.png");
+const EXT_ICON_48: &[u8] = include_bytes!("../browser-bridge/icons/icon48.png");
+const EXT_ICON_128: &[u8] = include_bytes!("../browser-bridge/icons/icon128.png");
 
 /// Live browser media telemetry pushed by the optional Lucent Media Bridge extension.
 #[derive(Clone, Debug)]
@@ -285,11 +290,16 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
 pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
     let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join("icons"));
     let _ = std::fs::write(dir.join("manifest.json"), EXT_MANIFEST);
     let _ = std::fs::write(dir.join("page_hook.js"), EXT_PAGE_HOOK);
     let _ = std::fs::write(dir.join("content.js"), EXT_CONTENT);
     let _ = std::fs::write(dir.join("background.js"), EXT_BACKGROUND);
+    let _ = std::fs::write(dir.join("popup.html"), EXT_POPUP_HTML);
+    let _ = std::fs::write(dir.join("popup.js"), EXT_POPUP_JS);
+    let _ = std::fs::write(dir.join("icons").join("icon16.png"), EXT_ICON_16);
+    let _ = std::fs::write(dir.join("icons").join("icon48.png"), EXT_ICON_48);
+    let _ = std::fs::write(dir.join("icons").join("icon128.png"), EXT_ICON_128);
     let readme = "Lucent Media Bridge (Chrome / Edge / Brave)\r\n\
         1. Open chrome://extensions (or edge://extensions)\r\n\
         2. Enable 'Developer mode' (top-right)\r\n\

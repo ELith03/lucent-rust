@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Lucent Media Bridge</title>
+  <style>
+    body {
+      margin: 0;
+      width: 268px;
+      padding: 14px;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #101522;
+      color: #eef4ff;
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .hdr img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+    }
+    .title {
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.2;
+    }
+    .sub {
+      font-size: 11px;
+      color: #9bb0d4;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #7c8ca8;
+      flex-shrink: 0;
+    }
+    .dot.ok {
+      background: #38e084;
+      box-shadow: 0 0 8px rgba(56, 224, 132, 0.65);
+    }
+    .meta {
+      margin-top: 10px;
+      font-size: 11px;
+      color: #9bb0d4;
+      line-height: 1.45;
+    }
+    a {
+      color: #5cb6ff;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <img src="icons/icon48.png" alt="" />
+    <div>
+      <div class="title">Lucent Media Bridge</div>
+      <div class="sub">by ELith · Localhost 127.0.0.1</div>
+    </div>
+  </div>
+  <div class="card">
+    <span id="dot" class="dot"></span>
+    <span id="status">Checking Lucent Rust...</span>
+  </div>
+  <div class="meta">
+    Enables exact tab jump, 0.5x–5.0x playback speed, video quality, [CC] subtitles, and Picture-in-Picture from Lucent Rust's Floating Media Pill.<br /><br />
+    Zero data leaves your PC · <a href="https://github.com/ELith03/lucent-rust" target="_blank" rel="noreferrer">GitHub</a>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

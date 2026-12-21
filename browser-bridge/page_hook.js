@@ -244,6 +244,15 @@
         setTimeout(() => emitState(true), 200);
         break;
       }
+      case 'exit_pip': {
+        if (document.pictureInPictureElement) {
+          try {
+            await document.exitPictureInPicture();
+          } catch (_) {}
+        }
+        setTimeout(() => emitState(true), 180);
+        break;
+      }
       case 'set_auto_pip': {
         autoPipEnabled = Boolean(cmd.value);
         syncAutoPipHandler();
@@ -256,6 +265,33 @@
     if (ev.source !== window || !ev.data || ev.data.__lucentMedia !== 'CMD') return;
     handleCommand(ev.data.cmd);
   });
+
+  // Synchronous trusted keydown handler (Alt+Shift+P) -> carries genuine Blink user activation
+  // so video.requestPictureInPicture() succeeds 100% on YouTube and any HTML5 video site!
+  window.addEventListener(
+    'keydown',
+    (ev) => {
+      if (!ev.isTrusted) return;
+      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === 'KeyP') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (document.pictureInPictureElement) {
+          document.exitPictureInPicture().catch(() => {});
+          setTimeout(() => emitState(true), 160);
+          return;
+        }
+        const picked = pickPrimaryMedia();
+        if (picked && picked.isVideo) {
+          try {
+            picked.el.disablePictureInPicture = false;
+            picked.el.removeAttribute('disablepictureinpicture');
+          } catch (_) {}
+          picked.el.requestPictureInPicture().then(() => emitState(true)).catch(() => {});
+        }
+      }
+    },
+    true
+  );
 
   // Enforce custom speed seamlessly across YouTube ads, seeks, and SPA navigations
   document.addEventListener(

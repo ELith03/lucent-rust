@@ -19,24 +19,11 @@
     }
   },
   "permissions": [
-    "tabs",
-    "scripting"
+    "tabs"
   ],
   "host_permissions": [
-    "http://127.0.0.1:47621/*",
-    "http://*/*",
-    "https://*/*"
+    "http://127.0.0.1:47621/*"
   ],
-  "commands": {
-    "toggle-pip": {
-      "suggested_key": {
-        "default": "Ctrl+Shift+9",
-        "mac": "Command+Shift+9"
-      },
-      "global": true,
-      "description": "Toggle Picture-in-Picture on the playing video (works even while minimized)"
-    }
-  },
   "background": {
     "service_worker": "background.js"
   },

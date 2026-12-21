@@ -4,65 +4,6 @@ let activeTabId = null;
 let activeWindowId = null;
 let inFlight = false;
 
-function togglePipInPage() {
-  if (document.pictureInPictureElement) {
-    document.exitPictureInPicture().catch(() => {});
-    return true;
-  }
-  const videos = Array.from(document.querySelectorAll('video')).filter(
-    (v) => v.readyState >= 1 || v.currentSrc || v.src
-  );
-  if (videos.length === 0) return false;
-  const target =
-    videos.find((v) => !v.paused && !v.ended) ||
-    videos.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
-  if (!target) return false;
-  try {
-    target.disablePictureInPicture = false;
-    target.removeAttribute('disablepictureinpicture');
-  } catch (_) {}
-  target.requestPictureInPicture().catch(() => {});
-  return true;
-}
-
-function executePipOnTab(tabId) {
-  if (tabId === null || tabId === undefined) return;
-  try {
-    chrome.scripting.executeScript(
-      {
-        target: { tabId },
-        func: togglePipInPage,
-      },
-      () => {
-        void chrome.runtime.lastError;
-      }
-    );
-  } catch (_) {}
-}
-
-// Global shortcut (Ctrl+Shift+9) carries a REAL Chrome trusted user gesture even when minimized!
-// Do NOT await anything before executeScript when activeTabId is already known so gesture stays valid.
-chrome.commands.onCommand.addListener((command) => {
-  if (command !== 'toggle-pip') return;
-  if (activeTabId !== null) {
-    executePipOnTab(activeTabId);
-    return;
-  }
-  chrome.tabs.query({ audible: true }, (audibleTabs) => {
-    if (audibleTabs && audibleTabs.length > 0 && audibleTabs[0].id !== undefined) {
-      activeTabId = audibleTabs[0].id;
-      activeWindowId = audibleTabs[0].windowId;
-      executePipOnTab(activeTabId);
-      return;
-    }
-    chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-      if (tabs && tabs.length > 0 && tabs[0].id !== undefined) {
-        executePipOnTab(tabs[0].id);
-      }
-    });
-  });
-});
-
 async function syncWithLucent(tabId, windowId, payload) {
   if (inFlight) return;
   inFlight = true;
@@ -103,20 +44,7 @@ async function syncWithLucent(tabId, windowId, payload) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (!msg) return;
-  if (msg.type === 'POPUP_TOGGLE_PIP') {
-    if (activeTabId !== null) {
-      executePipOnTab(activeTabId);
-    } else {
-      chrome.tabs.query({ audible: true }, (tabs) => {
-        if (tabs && tabs.length > 0 && tabs[0].id !== undefined) {
-          executePipOnTab(tabs[0].id);
-        }
-      });
-    }
-    return;
-  }
-  if (msg.type !== 'MEDIA_STATE' || !sender.tab) return;
+  if (!msg || msg.type !== 'MEDIA_STATE' || !sender.tab) return;
   const tabId = sender.tab.id;
   const winId = sender.tab.windowId;
   if (msg.payload && (msg.payload.playing || activeTabId === null || activeTabId === tabId)) {

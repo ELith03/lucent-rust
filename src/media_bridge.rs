@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_SHIFT,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindowAsync,
+    SW_MINIMIZE, SW_SHOWNORMAL,
+};
 
 pub const BRIDGE_PORT: u16 = 47621;
 
@@ -88,6 +91,7 @@ pub enum BridgeCmd {
     SetRate(f32),
     SetQuality(String),
     ToggleCc,
+    ExitPip,
     SetAutoPip(bool),
 }
 
@@ -104,6 +108,7 @@ impl BridgeCmd {
                 format!("{{\"cmd\":\"set_quality\",\"value\":\"{clean}\"}}")
             }
             BridgeCmd::ToggleCc => "{\"cmd\":\"toggle_cc\"}".to_string(),
+            BridgeCmd::ExitPip => "{\"cmd\":\"exit_pip\"}".to_string(),
             BridgeCmd::SetAutoPip(on) => {
                 format!("{{\"cmd\":\"set_auto_pip\",\"value\":{}}}", if *on { "true" } else { "false" })
             }
@@ -111,37 +116,125 @@ impl BridgeCmd {
     }
 }
 
-/// Triggers Chrome's global `Ctrl+Shift+9` (`toggle-pip`) extension command via `SendInput`.
-/// Because Chrome treats global extension commands as a real trusted user gesture, this unlocks
-/// native HTML5 `video.requestPictureInPicture()` even when Chrome is minimized or unfocused!
-pub fn trigger_global_pip_shortcut() {
-    unsafe {
-        let key_ev = |vk: u16, up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+static PIP_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_pip_op_active() -> bool {
+    PIP_OP_ACTIVE.load(Ordering::Acquire)
+}
+
+unsafe fn send_alt_shift_p() {
+    let key_ev = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
             },
-        };
-        let inputs = [
-            key_ev(VK_CONTROL, false),
-            key_ev(VK_SHIFT, false),
-            key_ev(b'9' as u16, false),
-            key_ev(b'9' as u16, true),
-            key_ev(VK_SHIFT, true),
-            key_ev(VK_CONTROL, true),
-        ];
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
+        },
+    };
+    let inputs = [
+        key_ev(VK_MENU, false),
+        key_ev(VK_SHIFT, false),
+        key_ev(b'P' as u16, false),
+        key_ev(b'P' as u16, true),
+        key_ev(VK_SHIFT, true),
+        key_ev(VK_MENU, true),
+    ];
+    SendInput(
+        inputs.len() as u32,
+        inputs.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
+}
+
+/// Reliably enters real Chrome/Edge HTML5 Picture-in-Picture even when the browser is minimized
+/// or on a different tab:
+/// 1. Briefly focuses the playing browser window + switches to the exact playing tab (`FocusTab`).
+/// 2. Injects a genuine OS `Alt+Shift+P` keystroke directly into the page's synchronous trusted
+///    `keydown` handler in `page_hook.js` (grants real Blink `isTrusted` user activation!).
+/// 3. Immediately restores the user's previous foreground window (and re-minimizes the browser if
+///    it was minimized) while the floating PiP video stays on top!
+pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
+    if PIP_OP_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
     }
+    let prev_fg_raw = unsafe { GetForegroundWindow() as isize };
+    let target_raw = crate::apps::find_media_source_window(&source_app, &media_title)
+        .map(|h| h as isize)
+        .unwrap_or(0);
+    if target_raw == 0 {
+        PIP_OP_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("lucent-pip-trigger".into())
+        .spawn(move || {
+            let target = target_raw as HWND;
+            let prev_fg = prev_fg_raw as HWND;
+            let was_iconic = unsafe { IsIconic(target) != 0 };
+            let was_same_fg = prev_fg == target;
+            let needle: String = media_title
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .take(12)
+                .collect();
+
+            // 1. Activate the exact playing tab & bring browser forward
+            queue_command(BridgeCmd::FocusTab);
+            crate::apps::focus_hwnd_preserve_state(target);
+
+            // 2. Wait cleanly until target window is foreground AND showing the playing tab title
+            //    (typically ~40ms if already on that tab, ~200-650ms if switching from another tab)
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_millis(950) {
+                let is_fg = unsafe { GetForegroundWindow() == target };
+                let title_ok = if needle.is_empty() {
+                    true
+                } else {
+                    crate::apps::get_window_title(target)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                };
+                if is_fg && title_ok {
+                    std::thread::sleep(Duration::from_millis(55));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            // 3. Send real OS Alt+Shift+P -> triggers synchronous page_hook.js keydown -> PiP!
+            unsafe {
+                send_alt_shift_p();
+            }
+
+            // 4. Wait briefly for Chrome to pop out the PiP window (exits immediately once pip_active=true)
+            let pip_wait = Instant::now();
+            while pip_wait.elapsed() < Duration::from_millis(360) {
+                if snapshot().pip_active {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+
+            // 5. Restore browser minimized state & previous active window cleanly
+            unsafe {
+                if was_iconic && IsWindow(target) != 0 {
+                    ShowWindowAsync(target, SW_MINIMIZE);
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                if !was_same_fg && !prev_fg.is_null() && IsWindow(prev_fg) != 0 {
+                    SetForegroundWindow(prev_fg);
+                }
+            }
+            // Brief settle grace so sync_media_pill_visibility doesn't re-trigger Auto-PiP on restore
+            std::thread::sleep(Duration::from_millis(350));
+            PIP_OP_ACTIVE.store(false, Ordering::Release);
+        });
 }
 
 /// Converts YouTube internal quality tokens into crisp display labels (`"hd1080"` -> `"1080p"`).

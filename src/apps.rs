@@ -2565,9 +2565,8 @@ pub fn save_dock_settings(s: &DockSettings) {
     }
 }
 
-/// Finds, restores (if minimized), and brings to the foreground the top-level window matching the
-/// currently playing SMTC `source_app` (e.g. Chrome, Edge, Spotify, VLC) and `media_title`.
-pub fn focus_media_source_window(source_app: &str, media_title: &str) -> bool {
+/// Finds the top-level window matching the currently playing SMTC `source_app` and `media_title`.
+pub fn find_media_source_window(source_app: &str, media_title: &str) -> Option<HWND> {
     struct MatchCtx {
         src_lower: String,
         title_needle: String,
@@ -2646,13 +2645,31 @@ pub fn focus_media_source_window(source_app: &str, media_title: &str) -> bool {
     unsafe {
         EnumWindows(Some(enum_cb), &mut ctx as *mut MatchCtx as LPARAM);
         if !ctx.best_hwnd.is_null() && IsWindow(ctx.best_hwnd) != 0 {
-            // Reuse battle-tested SC_RESTORE helper so maximized/fullscreen windows restore
-            // to their exact pre-minimize state instead of shrinking to a small window!
-            restore_and_focus_window(ctx.best_hwnd, "");
-            return true;
+            Some(ctx.best_hwnd)
+        } else {
+            None
         }
     }
-    false
+}
+
+/// Restores (preserving maximized/normal state) and focuses a specific window handle.
+pub fn focus_hwnd_preserve_state(hwnd: HWND) {
+    unsafe {
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            restore_and_focus_window(hwnd, "");
+        }
+    }
+}
+
+/// Finds, restores (if minimized), and brings to the foreground the top-level window matching the
+/// currently playing SMTC `source_app` (e.g. Chrome, Edge, Spotify, VLC) and `media_title`.
+pub fn focus_media_source_window(source_app: &str, media_title: &str) -> bool {
+    if let Some(hwnd) = find_media_source_window(source_app, media_title) {
+        focus_hwnd_preserve_state(hwnd);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]

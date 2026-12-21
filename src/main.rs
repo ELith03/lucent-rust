@@ -2884,21 +2884,25 @@ impl DockApp {
 
         // Detect leaving/minimizing the playing video tab -> trigger Auto Picture-in-Picture if enabled!
         let src_fg = self.is_media_source_foreground();
-        if self.media_was_source_fg && !src_fg && self.media.playing && self.media_auto_pip {
-            if media_bridge::is_connected_fresh()
-                && self.media_bridge.is_video
-                && !self.media_bridge.pip_active
-                && self.media_auto_pip_sent_title.as_deref() != Some(self.media.title.as_str())
-            {
-                self.media_auto_pip_sent_title = Some(self.media.title.clone());
-                // Fire Chrome's global Ctrl+Shift+9 command (real Chrome user gesture even when minimized!)
-                media_bridge::trigger_global_pip_shortcut();
+        if !media_bridge::is_pip_op_active() {
+            if self.media_was_source_fg && !src_fg && self.media.playing && self.media_auto_pip {
+                if media_bridge::is_connected_fresh()
+                    && self.media_bridge.is_video
+                    && !self.media_bridge.pip_active
+                    && self.media_auto_pip_sent_title.as_deref() != Some(self.media.title.as_str())
+                {
+                    self.media_auto_pip_sent_title = Some(self.media.title.clone());
+                    media_bridge::trigger_pip_enter_reliable(
+                        self.media.source_app.clone(),
+                        self.media.title.clone(),
+                    );
+                }
             }
+            if src_fg {
+                self.media_auto_pip_sent_title = None;
+            }
+            self.media_was_source_fg = src_fg;
         }
-        if src_fg {
-            self.media_auto_pip_sent_title = None;
-        }
-        self.media_was_source_fg = src_fg;
 
         // Hide automatically whenever you are already looking at the playing tab/app (unless Always Show,
         // a Media Pill drawer is open, or YouTube is mid-quality-switch), and reset temporary `×` dismiss!
@@ -7610,9 +7614,17 @@ unsafe extern "system" fn media_wnd_proc(
                     }
                     MediaPillHit::PipBtn => {
                         if media_bridge::is_connected_fresh() {
-                            // Fire Chrome's global Ctrl+Shift+9 command (carries trusted user gesture
-                            // so Chrome actually pops out native HTML5 PiP even when minimized!)
-                            media_bridge::trigger_global_pip_shortcut();
+                            if app.media_bridge.pip_active {
+                                // Exiting PiP requires zero user gesture — runs silently!
+                                media_bridge::queue_command(media_bridge::BridgeCmd::ExitPip);
+                            } else {
+                                // Entering PiP briefly activates the playing tab, sends genuine OS
+                                // Alt+Shift+P into page_hook.js, and restores prior focus/minimize!
+                                media_bridge::trigger_pip_enter_reliable(
+                                    app.media.source_app.clone(),
+                                    app.media.title.clone(),
+                                );
+                            }
                         } else {
                             app.set_media_drawer(MediaDrawerMode::Settings);
                         }

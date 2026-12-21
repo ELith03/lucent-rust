@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU, VK_SHIFT,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, VK_F20,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -122,27 +123,21 @@ pub fn is_pip_op_active() -> bool {
     PIP_OP_ACTIVE.load(Ordering::Acquire)
 }
 
-unsafe fn send_alt_shift_p() {
-    let key_ev = |vk: u16, up: bool| INPUT {
+unsafe fn send_f20() {
+    let scan = MapVirtualKeyW(VK_F20 as u32, MAPVK_VK_TO_VSC) as u16;
+    let key_ev = |up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
+                wVk: VK_F20,
+                wScan: scan,
                 dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     };
-    let inputs = [
-        key_ev(VK_MENU, false),
-        key_ev(VK_SHIFT, false),
-        key_ev(b'P' as u16, false),
-        key_ev(b'P' as u16, true),
-        key_ev(VK_SHIFT, true),
-        key_ev(VK_MENU, true),
-    ];
+    let inputs = [key_ev(false), key_ev(true)];
     SendInput(
         inputs.len() as u32,
         inputs.as_ptr(),
@@ -153,8 +148,9 @@ unsafe fn send_alt_shift_p() {
 /// Reliably enters real Chrome/Edge HTML5 Picture-in-Picture even when the browser is minimized
 /// or on a different tab:
 /// 1. Briefly focuses the playing browser window + switches to the exact playing tab (`FocusTab`).
-/// 2. Injects a genuine OS `Alt+Shift+P` keystroke directly into the page's synchronous trusted
-///    `keydown` handler in `page_hook.js` (grants real Blink `isTrusted` user activation!).
+/// 2. Injects a genuine OS `F20` keystroke (`VK_F20 = 0x83`, zero Chrome/Windows/website bindings)
+///    directly into the page's synchronous trusted `keydown` handler in `page_hook.js` (grants real
+///    Blink `isTrusted` user activation without colliding with Chrome's `Alt+Shift+P` tab groups!).
 /// 3. Immediately restores the user's previous foreground window (and re-minimizes the browser if
 ///    it was minimized) while the floating PiP video stays on top!
 pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
@@ -189,9 +185,10 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
             crate::apps::focus_hwnd_preserve_state(target);
 
             // 2. Wait cleanly until target window is foreground AND showing the playing tab title
-            //    (typically ~40ms if already on that tab, ~200-650ms if switching from another tab)
+            //    (exits in ~45ms if already on that tab; allows up to 1650ms for throttled background tabs)
             let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_millis(950) {
+            let mut ready = false;
+            while wait_start.elapsed() < Duration::from_millis(1650) {
                 let is_fg = unsafe { GetForegroundWindow() == target };
                 let title_ok = if needle.is_empty() {
                     true
@@ -202,23 +199,35 @@ pub fn trigger_pip_enter_reliable(source_app: String, media_title: String) {
                 };
                 if is_fg && title_ok {
                     std::thread::sleep(Duration::from_millis(55));
+                    ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
 
-            // 3. Send real OS Alt+Shift+P -> triggers synchronous page_hook.js keydown -> PiP!
-            unsafe {
-                send_alt_shift_p();
-            }
-
-            // 4. Wait briefly for Chrome to pop out the PiP window (exits immediately once pip_active=true)
-            let pip_wait = Instant::now();
-            while pip_wait.elapsed() < Duration::from_millis(360) {
-                if snapshot().pip_active {
-                    break;
+            // 3. Only send F20 if the playing video tab is confirmed foreground (never misfire!)
+            if ready {
+                unsafe {
+                    send_f20();
                 }
-                std::thread::sleep(Duration::from_millis(30));
+
+                // 4. Wait briefly for Chrome to pop out PiP; retry F20 once at 240ms if page focus just settled
+                let pip_wait = Instant::now();
+                let mut retried = false;
+                while pip_wait.elapsed() < Duration::from_millis(480) {
+                    if snapshot().pip_active {
+                        break;
+                    }
+                    if !retried && pip_wait.elapsed() >= Duration::from_millis(230) {
+                        retried = true;
+                        if unsafe { GetForegroundWindow() == target } {
+                            unsafe {
+                                send_f20();
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
             }
 
             // 5. Restore browser minimized state & previous active window cleanly

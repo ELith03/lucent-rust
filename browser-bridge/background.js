@@ -19,15 +19,20 @@ async function syncWithLucent(tabId, windowId, payload) {
       for (const cmd of data.commands) {
         if (!cmd || !cmd.cmd) continue;
         if (cmd.cmd === 'focus_tab') {
+          if (activeTabId !== null) {
+            try {
+              await chrome.tabs.update(activeTabId, { active: true });
+            } catch (_) {}
+          }
           if (activeWindowId !== null) {
             try {
               await chrome.windows.update(activeWindowId, { focused: true });
             } catch (_) {}
           }
           if (activeTabId !== null) {
-            try {
-              await chrome.tabs.update(activeTabId, { active: true });
-            } catch (_) {}
+            chrome.tabs.sendMessage(activeTabId, { type: 'LUCENT_CMD', cmd: { cmd: 'focus_page' } }, () => {
+              void chrome.runtime.lastError;
+            });
           }
         } else if (activeTabId !== null) {
           chrome.tabs.sendMessage(activeTabId, { type: 'LUCENT_CMD', cmd }, () => {

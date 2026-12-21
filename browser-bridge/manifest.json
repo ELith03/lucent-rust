@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lucent Media Bridge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "ELith",
   "homepage_url": "https://github.com/ELith03/lucent-rust",
   "description": "Connects browser media tabs to Lucent Rust on Windows 11 for exact tab jump, 0.5x–5x speed, HD quality, [CC] captions, and PiP.",

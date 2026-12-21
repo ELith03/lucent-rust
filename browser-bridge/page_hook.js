@@ -244,6 +244,15 @@
         setTimeout(() => emitState(true), 200);
         break;
       }
+      case 'focus_page': {
+        try {
+          window.focus();
+          if (picked && picked.el && typeof picked.el.focus === 'function') {
+            picked.el.focus({ preventScroll: true });
+          }
+        } catch (_) {}
+        break;
+      }
       case 'exit_pip': {
         if (document.pictureInPictureElement) {
           try {
@@ -266,13 +275,13 @@
     handleCommand(ev.data.cmd);
   });
 
-  // Synchronous trusted keydown handler (Alt+Shift+P) -> carries genuine Blink user activation
-  // so video.requestPictureInPicture() succeeds 100% on YouTube and any HTML5 video site!
+  // Synchronous trusted keydown handler (F20, injected by Lucent Rust) -> carries genuine Blink
+  // user activation with ZERO Chrome/Windows/website shortcut conflicts!
   window.addEventListener(
     'keydown',
     (ev) => {
       if (!ev.isTrusted) return;
-      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.code === 'KeyP') {
+      if (ev.key === 'F20' || ev.code === 'F20' || ev.keyCode === 131) {
         ev.preventDefault();
         ev.stopPropagation();
         if (document.pictureInPictureElement) {

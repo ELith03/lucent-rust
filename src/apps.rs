@@ -38,8 +38,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHParseDisplayName, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SIGDN_NORMALDISPLAY,
+    SHGetFileInfoW, SHGetImageList, SHParseDisplayName, ShellExecuteW, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, FindWindowW, GetClassLongPtrW, GetClassNameW,
@@ -566,9 +566,82 @@ pub fn shell_display_name(path: &str) -> Option<String> {
     }
 }
 
+const IID_IIMAGE_LIST: GUID = GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+const IID_ISHELL_FOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_000000000046);
+const SHIL_EXTRALARGE: i32 = 2; // 48x48 pure system image list (no shortcut arrow overlay!)
+const ILD_TRANSPARENT: u32 = 0x0000_0001;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHBindToObject(
+        psf: *mut c_void,
+        pidl: *const c_void,
+        pbc: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    fn ILCombine(pidl1: *const c_void, pidl2: *const c_void) -> *mut c_void;
+}
+
+/// Extracts a clean 48x48 shell icon WITHOUT shortcut-arrow overlays via SHGFI_SYSICONINDEX +
+/// SHGetImageList(SHIL_EXTRALARGE). Works for `.lnk`, MSI advertised shortcuts (Office), `.exe`,
+/// and Control Panel / System Tools!
+unsafe fn extract_shell_icon_no_overlay(path: &str) -> Option<IconRgba> {
+    let wpath = wide(path);
+    let mut shfi: SHFILEINFOW = std::mem::zeroed();
+    let res = SHGetFileInfoW(
+        wpath.as_ptr(),
+        0,
+        &mut shfi,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_SYSICONINDEX,
+    );
+    if res == 0 || shfi.iIcon < 0 {
+        return None;
+    }
+    let mut img_list: *mut c_void = null_mut();
+    if SHGetImageList(SHIL_EXTRALARGE, &IID_IIMAGE_LIST, &mut img_list) < 0 || img_list.is_null() {
+        return None;
+    }
+    let vt = *(img_list as *const *const usize);
+    // IImageList::GetIcon is at vtable slot 10 (0..2 IUnknown, 3 Add, 4 ReplaceIcon, 5 SetOverlayImage,
+    // 6 Replace, 7 AddMasked, 8 Draw, 9 Remove, 10 GetIcon).
+    let get_icon: unsafe extern "system" fn(*mut c_void, i32, u32, *mut HICON) -> i32 =
+        std::mem::transmute(*vt.add(10));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+    let mut hicon: HICON = null_mut();
+    let hr = get_icon(img_list, shfi.iIcon, ILD_TRANSPARENT, &mut hicon);
+    release(img_list);
+    if hr >= 0 && !hicon.is_null() {
+        let icon = hicon_to_rgba(hicon, 64);
+        DestroyIcon(hicon);
+        return icon;
+    }
+    None
+}
+
+fn resolve_bare_system_exe(exe_only: &str) -> Option<String> {
+    if exe_only.contains('\\') || exe_only.contains('/') || !exe_only.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    for cand in [
+        format!("{windir}\\System32\\{exe_only}"),
+        format!("{windir}\\{exe_only}"),
+        format!("{windir}\\System32\\WindowsPowerShell\\v1.0\\{exe_only}"),
+    ] {
+        if Path::new(&cand).is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
     unsafe {
-        let (exe_only, _) = split_exe_and_args(path);
+        let (exe_raw, _) = split_exe_and_args(path);
+        let resolved_sys = resolve_bare_system_exe(exe_raw);
+        let exe_only = resolved_sys.as_deref().unwrap_or(exe_raw);
         let exe_lower = exe_only.to_ascii_lowercase();
         let is_uwp_host = exe_lower.ends_with("applicationframehost.exe");
         let is_shell_uri = exe_lower.starts_with("shell:appsfolder\\");
@@ -604,9 +677,12 @@ pub fn extract_best_icon(path: &str, hwnd: HWND) -> Option<IconRgba> {
             }
         }
 
-        // 1. Try shell icon for the executable/shortcut path first (crisp high-res!),
-        //    except for UWP ApplicationFrameHost / URI schemes.
+        // 1. Prefer clean 48x48 shell icon WITHOUT shortcut-arrow overlays (crisp for `.lnk`,
+        //    Office advertised shortcuts, Control Panel tools, and `.exe`!).
         if !exe_only.is_empty() && !exe_lower.starts_with("ms-") && !is_shell_uri && !is_uwp_host {
+            if let Some(icon) = extract_shell_icon_no_overlay(exe_only) {
+                return Some(icon);
+            }
             let wpath = wide(exe_only);
             let mut shfi: SHFILEINFOW = std::mem::zeroed();
             let res = SHGetFileInfoW(
@@ -1657,23 +1733,160 @@ fn scan_shortcuts(dir: &Path, depth: usize, folder_hint: &str, out: &mut Vec<Sea
     }
 }
 
+/// Enumerates installed Windows 11 Store/UWP/Win32 apps from `shell:AppsFolder` via COM so
+/// built-in apps like Calculator, Settings, Photos, Snipping Tool, Paint, Notepad, and Store
+/// apps always have real high-res icons in Custom Quick Search!
+fn scan_apps_folder(out: &mut Vec<SearchEntry>) {
+    unsafe {
+        let hr_co = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr_co < 0 && hr_co != RPC_E_CHANGED_MODE {
+            return;
+        }
+        let w_apps = wide("shell:AppsFolder");
+        let mut root_pidl = null_mut();
+        if SHParseDisplayName(w_apps.as_ptr(), null_mut(), &mut root_pidl, 0, null_mut()) >= 0
+            && !root_pidl.is_null()
+        {
+            let mut folder: *mut c_void = null_mut();
+            if SHBindToObject(
+                null_mut(),
+                root_pidl.cast(),
+                null_mut(),
+                &IID_ISHELL_FOLDER,
+                &mut folder,
+            ) >= 0
+                && !folder.is_null()
+            {
+                let fv = *(folder as *const *const usize);
+                // IShellFolder::EnumObjects is vtable slot 4 (0..2 IUnknown, 3 ParseDisplayName, 4 EnumObjects)
+                let enum_objs: unsafe extern "system" fn(
+                    *mut c_void,
+                    HWND,
+                    u32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*fv.add(4));
+                let f_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*fv.add(2));
+
+                let mut penum: *mut c_void = null_mut();
+                // SHCONTF_NONFOLDERS (0x40) | SHCONTF_FOLDERS (0x20)
+                if enum_objs(folder, null_mut(), 0x40, &mut penum) == 0 && !penum.is_null() {
+                    let ev = *(penum as *const *const usize);
+                    // IEnumIDList::Next is vtable slot 3
+                    let next_fn: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        *mut *mut c_void,
+                        *mut u32,
+                    ) -> i32 = std::mem::transmute(*ev.add(3));
+                    let e_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*ev.add(2));
+
+                    let mut count = 0usize;
+                    while count < 450 {
+                        let mut child: *mut c_void = null_mut();
+                        let mut fetched = 0u32;
+                        if next_fn(penum, 1, &mut child, &mut fetched) != 0
+                            || fetched == 0
+                            || child.is_null()
+                        {
+                            break;
+                        }
+                        let full_pidl = ILCombine(root_pidl.cast(), child);
+                        CoTaskMemFree(child);
+                        if !full_pidl.is_null() {
+                            let disp = taskbar_pins::shell_name(full_pidl.cast(), SIGDN_NORMALDISPLAY);
+                            let parse = taskbar_pins::shell_name(
+                                full_pidl.cast(),
+                                SIGDN_DESKTOPABSOLUTEPARSING,
+                            );
+                            CoTaskMemFree(full_pidl);
+                            if let (Some(name), Some(aumid)) = (disp, parse) {
+                                let name_t = name.trim();
+                                let aumid_t = aumid.trim();
+                                let name_l = name_t.to_ascii_lowercase();
+                                if !name_t.is_empty()
+                                    && !aumid_t.is_empty()
+                                    && !name_l.contains("uninstall")
+                                {
+                                    // Store/UWP apps carry `!` in their AUMID; desktop apps in AppsFolder
+                                    // are also valid `shell:AppsFolder\<id>` launch targets with crisp icons!
+                                    let target = if aumid_t.to_ascii_lowercase().starts_with("shell:")
+                                    {
+                                        aumid_t.to_string()
+                                    } else {
+                                        format!("shell:AppsFolder\\{aumid_t}")
+                                    };
+                                    let is_uwp = aumid_t.contains('!');
+                                    let initials: String = name_l
+                                        .split(|c: char| !c.is_alphanumeric())
+                                        .filter_map(|w| w.chars().next())
+                                        .collect();
+                                    out.push(SearchEntry {
+                                        name: name_t.to_string(),
+                                        name_lower: name_l,
+                                        initials,
+                                        path: target,
+                                        subtitle: if is_uwp {
+                                            "App".to_string()
+                                        } else {
+                                            "Desktop App".to_string()
+                                        },
+                                    });
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    e_rel(penum);
+                }
+                f_rel(folder);
+            }
+            CoTaskMemFree(root_pidl.cast());
+        }
+        if hr_co >= 0 {
+            CoUninitialize();
+        }
+    }
+}
+
 pub fn build_search_index() -> Vec<SearchEntry> {
     let mut entries = Vec::new();
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
 
-    // Essential built-in Windows apps & system destinations
-    let builtins: &[(&str, &str, &str)] = &[
-        ("Settings", "ms-settings:", "System"),
-        ("File Explorer", "explorer.exe", "System"),
-        ("Task Manager", "taskmgr.exe", "System"),
-        ("Control Panel", "control.exe", "System"),
-        ("Calculator", "calc.exe", "System"),
-        ("Notepad", "notepad.exe", "System"),
-        ("Command Prompt", "cmd.exe", "System"),
-        ("PowerShell", "powershell.exe", "System"),
-        ("Paint", "mspaint.exe", "System"),
-        ("Snipping Tool", "ms-screenclip:", "System"),
+    // 1. Discover ALL installed Windows 11 Store/UWP & AppsFolder apps first (exact crisp icons!)
+    scan_apps_folder(&mut entries);
+
+    // 2. Essential built-in Windows apps & system destinations with full resolvable paths / AUMIDs
+    let builtins: [(&str, String, &str); 10] = [
+        (
+            "Settings",
+            "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".to_string(),
+            "System",
+        ),
+        ("File Explorer", format!("{windir}\\explorer.exe"), "System"),
+        ("Task Manager", format!("{windir}\\System32\\Taskmgr.exe"), "System"),
+        ("Control Panel", format!("{windir}\\System32\\control.exe"), "System"),
+        (
+            "Calculator",
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+            "System",
+        ),
+        ("Notepad", format!("{windir}\\System32\\notepad.exe"), "System"),
+        ("Command Prompt", format!("{windir}\\System32\\cmd.exe"), "System"),
+        (
+            "PowerShell",
+            format!("{windir}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
+            "System",
+        ),
+        ("Paint", format!("{windir}\\System32\\mspaint.exe"), "System"),
+        (
+            "Snipping Tool",
+            "shell:AppsFolder\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App".to_string(),
+            "System",
+        ),
     ];
-    for &(name, target, sub) in builtins {
+    for (name, target, sub) in builtins {
         let lower = name.to_ascii_lowercase();
         let initials: String = lower
             .split(|c: char| !c.is_alphanumeric())
@@ -1683,7 +1896,7 @@ pub fn build_search_index() -> Vec<SearchEntry> {
             name: name.to_string(),
             name_lower: lower,
             initials,
-            path: target.to_string(),
+            path: target,
             subtitle: sub.to_string(),
         });
     }
@@ -1875,8 +2088,10 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                     if let Some(pids) = running.get(&leaf) {
                         if let Some(&slot) = seen_leaf.get(&leaf) {
                             if out[slot].icon.is_none() {
-                                out[slot].icon = decoder.as_ref()
-                                    .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()));
+                                out[slot].icon = decoder
+                                    .as_ref()
+                                    .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()))
+                                    .filter(|ic| !tray_icons::is_monochrome_white_silhouette(ic));
                             }
                         } else {
                             let mut resolved = String::new();
@@ -1906,8 +2121,13 @@ pub fn collect_tray_entries() -> Vec<TrayEntry> {
                                 .filter(|t| t.len() >= 3)
                                 .map(|t| t.lines().next().unwrap_or(&t).trim().to_string())
                                 .unwrap_or_else(|| friendly_name_from_path(&exe_path, &leaf));
-                            let icon = decoder.as_ref()
-                                .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()));
+                            let icon = decoder
+                                .as_ref()
+                                .and_then(|decoder| decoder.read_snapshot(root, name_buf.as_ptr()))
+                                .filter(|ic| {
+                                    // Prefer full-color `.exe` icon over monochrome-white tray silhouettes (e.g. Telegram)
+                                    exe_path.is_empty() || !tray_icons::is_monochrome_white_silhouette(ic)
+                                });
                             seen_leaf.insert(leaf, out.len());
                             out.push(TrayEntry {
                                 name: tip,
@@ -2137,6 +2357,7 @@ pub struct DockSettings {
     pub opt_auto_boost_fullscreen: bool, // Opt-in: auto Eco-throttle idle background apps in fullscreen
     pub glass_theme: u8,           // 0=Obsidian, 1=Midnight, 2=Emerald, 3=Frosted Graphite, 4=Windows Accent
     pub monitor_mode: u8,          // 0=Primary, 1=Follow Cursor, 2+=Fixed Monitor (idx = mode - 2)
+    pub tray_drives_expanded: bool, // Remember More/Less state for Drives strip in Hidden Icons (`^`)
 }
 
 impl Default for DockSettings {
@@ -2167,6 +2388,7 @@ impl Default for DockSettings {
             opt_auto_boost_fullscreen: false,
             glass_theme: 0,
             monitor_mode: 0,
+            tray_drives_expanded: false,
         }
     }
 }
@@ -2255,6 +2477,8 @@ pub fn load_dock_settings() -> DockSettings {
                             s.monitor_mode = n;
                         }
                     }
+                } else if let Some(val) = line.strip_prefix("tray_drives_expanded=") {
+                    s.tray_drives_expanded = parse_bool_pref(val);
                 }
             }
         }
@@ -2271,7 +2495,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\ntray_drives_expanded={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2297,7 +2521,53 @@ pub fn save_dock_settings(s: &DockSettings) {
                 b(s.opt_auto_boost_fullscreen),
                 s.glass_theme.min(4),
                 s.monitor_mode.min(17),
+                b(s.tray_drives_expanded),
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod icon_and_search_tests {
+    use super::*;
+
+    #[test]
+    fn quick_search_and_tray_icons_resolve_cleanly() {
+        let idx = build_search_index();
+        assert!(idx.len() >= 10, "expected >=10 indexed apps, got {}", idx.len());
+        for must_have in ["calculator", "settings", "notepad", "file explorer"] {
+            let entry = idx
+                .iter()
+                .find(|e| e.name_lower == must_have)
+                .unwrap_or_else(|| panic!("missing built-in/UWP search entry: {must_have}"));
+            let icon = extract_best_icon(&entry.path, null_mut());
+            assert!(
+                icon.is_some(),
+                "expected crisp icon for '{}' (path={})",
+                entry.name,
+                entry.path
+            );
+        }
+
+        // Verify pure-white monochrome silhouette detector (e.g. Telegram tray) vs full-color icons
+        let white_icon = IconRgba {
+            w: 16,
+            h: 16,
+            bgra: vec![255u8; 16 * 16 * 4],
+        };
+        assert!(tray_icons::is_monochrome_white_silhouette(&white_icon));
+        let mut blue_bgra = vec![0u8; 16 * 16 * 4];
+        for px in blue_bgra.chunks_exact_mut(4) {
+            px[0] = 235; // B
+            px[1] = 160; // G
+            px[2] = 40;  // R
+            px[3] = 255; // A
+        }
+        let blue_icon = IconRgba {
+            w: 16,
+            h: 16,
+            bgra: blue_bgra,
+        };
+        assert!(!tray_icons::is_monochrome_white_silhouette(&blue_icon));
     }
 }

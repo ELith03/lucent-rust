@@ -8,7 +8,10 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FILETIME, HWND};
+use windows_sys::Win32::Foundation::{FreeLibrary, FILETIME, HWND};
+use windows_sys::Win32::Graphics::GdiPlus::{
+    BitmapData, GdiplusStartupInput, GpBitmap, ImageLockModeRead, Rect,
+};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
@@ -18,6 +21,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+/// Compact downsampled 48x48 premultiplied BGRA album art + extracted vibrant dominant RGB color.
+/// Freed immediately when playback stops or the pill hides (`0 B` idle RAM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaArt {
+    pub w: i32,
+    pub h: i32,
+    pub bgra: Vec<u8>,
+    pub accent: [u8; 3],
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaSnapshot {
@@ -30,6 +43,7 @@ pub struct MediaSnapshot {
     pub duration_ms: u64,     // total length in ms (0 if live stream / unknown)
     pub position_ms: u64,     // position in ms at pos_updated_ft
     pub pos_updated_ft: i64,  // UTC FILETIME (100ns ticks since 1601-01-01)
+    pub art: Option<MediaArt>,
 }
 
 impl MediaSnapshot {
@@ -312,7 +326,275 @@ unsafe fn read_session_playback_and_timeline(session: *mut c_void, snap: &mut Me
     }
 }
 
-unsafe fn read_session_snapshot(cb: &CombaseMediaProcs, session: *mut c_void) -> MediaSnapshot {
+const IID_ISTREAM: GUID = GUID::from_u128(0x0000000c_0000_0000_c000_000000000046);
+
+type FnCreateStreamOverRas =
+    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+
+fn shcore_create_stream_fn() -> Option<FnCreateStreamOverRas> {
+    static CACHE: OnceLock<Option<FnCreateStreamOverRas>> = OnceLock::new();
+    *CACHE.get_or_init(|| unsafe {
+        let dll = wide_z("shcore.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        GetProcAddress(hmod, b"CreateStreamOverRandomAccessStream\0".as_ptr())
+            .map(|p| std::mem::transmute(p))
+    })
+}
+
+/// Decodes a COM `IStream` (PNG/JPEG/BMP/WebP) via on-demand `gdiplus.dll` (unloaded immediately
+/// before returning so GDI+ uses 0 B at idle), center-crops to square, downsamples to 48x48
+/// premultiplied BGRA, and extracts the dominant vibrant RGB accent color.
+unsafe fn decode_istream_to_media_art(istream: *mut c_void) -> Option<MediaArt> {
+    type FnStartup = unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut c_void) -> i32;
+    type FnShutdown = unsafe extern "system" fn(usize);
+    type FnFromStream = unsafe extern "system" fn(*mut c_void, *mut *mut GpBitmap) -> i32;
+    type FnGetDim = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type FnLockBits = unsafe extern "system" fn(*mut GpBitmap, *const Rect, u32, i32, *mut BitmapData) -> i32;
+    type FnUnlockBits = unsafe extern "system" fn(*mut GpBitmap, *mut BitmapData) -> i32;
+    type FnDispose = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    const PREMULTIPLIED_BGRA: i32 = 0x000e_200b;
+    let dll = wide_z("gdiplus.dll");
+    let hmod = LoadLibraryW(dll.as_ptr());
+    if hmod.is_null() {
+        return None;
+    }
+
+    let result = (|| -> Option<MediaArt> {
+        let startup: FnStartup = std::mem::transmute(GetProcAddress(hmod, b"GdiplusStartup\0".as_ptr())?);
+        let shutdown: FnShutdown = std::mem::transmute(GetProcAddress(hmod, b"GdiplusShutdown\0".as_ptr())?);
+        let from_stream: FnFromStream = std::mem::transmute(GetProcAddress(hmod, b"GdipCreateBitmapFromStream\0".as_ptr())?);
+        let get_w: FnGetDim = std::mem::transmute(GetProcAddress(hmod, b"GdipGetImageWidth\0".as_ptr())?);
+        let get_h: FnGetDim = std::mem::transmute(GetProcAddress(hmod, b"GdipGetImageHeight\0".as_ptr())?);
+        let lock_bits: FnLockBits = std::mem::transmute(GetProcAddress(hmod, b"GdipBitmapLockBits\0".as_ptr())?);
+        let unlock_bits: FnUnlockBits = std::mem::transmute(GetProcAddress(hmod, b"GdipBitmapUnlockBits\0".as_ptr())?);
+        let dispose: FnDispose = std::mem::transmute(GetProcAddress(hmod, b"GdipDisposeImage\0".as_ptr())?);
+
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 1,
+        };
+        let mut token = 0usize;
+        if startup(&mut token, &input, null_mut()) != 0 {
+            return None;
+        }
+
+        let mut bmp: *mut GpBitmap = null_mut();
+        let art = if from_stream(istream, &mut bmp) == 0 && !bmp.is_null() {
+            let mut sw = 0u32;
+            let mut sh = 0u32;
+            let decoded = if get_w(bmp.cast(), &mut sw) == 0
+                && get_h(bmp.cast(), &mut sh) == 0
+                && (4..=4096).contains(&sw)
+                && (4..=4096).contains(&sh)
+            {
+                let rect = Rect {
+                    X: 0,
+                    Y: 0,
+                    Width: sw as i32,
+                    Height: sh as i32,
+                };
+                let mut data: BitmapData = std::mem::zeroed();
+                if lock_bits(bmp, &rect, ImageLockModeRead as u32, PREMULTIPLIED_BGRA, &mut data) == 0 {
+                    let out = if !data.Scan0.is_null() && data.Stride.unsigned_abs() >= sw * 4 {
+                        downsample_square_and_accent(
+                            data.Scan0.cast::<u8>(),
+                            data.Stride as isize,
+                            sw as i32,
+                            sh as i32,
+                            48,
+                        )
+                    } else {
+                        None
+                    };
+                    unlock_bits(bmp, &mut data);
+                    out
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            dispose(bmp.cast());
+            decoded
+        } else {
+            None
+        };
+
+        shutdown(token);
+        art
+    })();
+
+    FreeLibrary(hmod);
+    result
+}
+
+unsafe fn downsample_square_and_accent(
+    scan0: *const u8,
+    stride: isize,
+    sw: i32,
+    sh: i32,
+    dst_sz: i32,
+) -> Option<MediaArt> {
+    // Center-crop rectangle (handles 16:9 YouTube thumbnails cleanly without stretching!)
+    let crop = sw.min(sh);
+    let ox = (sw - crop) / 2;
+    let oy = (sh - crop) / 2;
+    let mut bgra = vec![0u8; (dst_sz as usize) * (dst_sz as usize) * 4];
+    let scale = crop as f32 / dst_sz as f32;
+
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut sum_w = 0.0f64;
+    let mut any_opaque = false;
+
+    for dy in 0..dst_sz {
+        let sy_f = oy as f32 + (dy as f32 + 0.5) * scale - 0.5;
+        let sy0 = (sy_f.floor() as i32).clamp(0, sh - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
+        let row0 = scan0.offset(sy0 as isize * stride);
+        let row1 = scan0.offset(sy1 as isize * stride);
+
+        for dx in 0..dst_sz {
+            let sx_f = ox as f32 + (dx as f32 + 0.5) * scale - 0.5;
+            let sx0 = (sx_f.floor() as i32).clamp(0, sw - 1);
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
+
+            let p00 = std::slice::from_raw_parts(row0.offset(sx0 as isize * 4), 4);
+            let p10 = std::slice::from_raw_parts(row0.offset(sx1 as isize * 4), 4);
+            let p01 = std::slice::from_raw_parts(row1.offset(sx0 as isize * 4), 4);
+            let p11 = std::slice::from_raw_parts(row1.offset(sx1 as isize * 4), 4);
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let b = (p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11)
+                .clamp(0.0, 255.0) as u8;
+            let g = (p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11)
+                .clamp(0.0, 255.0) as u8;
+            let r = (p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11)
+                .clamp(0.0, 255.0) as u8;
+            let a = (p00[3] as f32 * w00 + p10[3] as f32 * w10 + p01[3] as f32 * w01 + p11[3] as f32 * w11)
+                .clamp(0.0, 255.0) as u8;
+
+            let idx = ((dy * dst_sz + dx) * 4) as usize;
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = a;
+
+            if a >= 128 {
+                any_opaque = true;
+                let rf = r as f64;
+                let gf = g as f64;
+                let bf = b as f64;
+                let max_c = rf.max(gf).max(bf);
+                let min_c = rf.min(gf).min(bf);
+                let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+                let lum = (0.299 * rf + 0.587 * gf + 0.114 * bf) / 255.0;
+                // Favor vibrant mid-tone pixels so black letterboxes & white text don't wash out glow
+                if lum > 0.10 && lum < 0.92 {
+                    let wt = 0.08 + sat * sat * 4.5 * (1.0 - (lum - 0.52).abs());
+                    sum_r += rf * wt;
+                    sum_g += gf * wt;
+                    sum_b += bf * wt;
+                    sum_w += wt;
+                }
+            }
+        }
+    }
+    if !any_opaque {
+        return None;
+    }
+
+    let accent = if sum_w > 1.0 {
+        let mut r = (sum_r / sum_w) as f32;
+        let mut g = (sum_g / sum_w) as f32;
+        let mut b = (sum_b / sum_w) as f32;
+        // Gently lift dark accents so the Liquid-Glass tint always reads cleanly on dark glass
+        let max_c = r.max(g).max(b).max(1.0);
+        if max_c < 155.0 {
+            let k = 155.0 / max_c;
+            r = (r * k).min(255.0);
+            g = (g * k).min(255.0);
+            b = (b * k).min(255.0);
+        }
+        [r.round() as u8, g.round() as u8, b.round() as u8]
+    } else {
+        [36, 156, 255]
+    };
+
+    Some(MediaArt {
+        w: dst_sz,
+        h: dst_sz,
+        bgra,
+        accent,
+    })
+}
+
+/// Fetches live album art from SMTC `IGlobalSystemMediaTransportControlsSessionMediaProperties::Thumbnail`
+/// (vtable slot 15) only when the track actually changed.
+unsafe fn read_props_thumbnail(props: *mut c_void) -> Option<MediaArt> {
+    let create_stream = shcore_create_stream_fn()?;
+    let prvtbl = *(props as *const *const usize);
+    // IGlobalSystemMediaTransportControlsSessionMediaProperties::get_Thumbnail = vtable slot 15
+    let get_thumb: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*prvtbl.add(15));
+    let mut thumb_ref: *mut c_void = null_mut();
+    if get_thumb(props, &mut thumb_ref) < 0 || thumb_ref.is_null() {
+        return None;
+    }
+
+    let rvtbl = *(thumb_ref as *const *const usize);
+    // IRandomAccessStreamReference::OpenReadAsync = vtable slot 6
+    let open_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*rvtbl.add(6));
+    let mut op: *mut c_void = null_mut();
+    let hr_open = open_async(thumb_ref, &mut op);
+    com_release(thumb_ref);
+    if hr_open < 0 || op.is_null() {
+        return None;
+    }
+
+    let mut ras: *mut c_void = null_mut();
+    if winrt_wait_async(op, 280) {
+        let ovtbl = *(op as *const *const usize);
+        let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*ovtbl.add(8));
+        let _ = get_res(op, &mut ras);
+    }
+    com_release(op);
+    if ras.is_null() {
+        return None;
+    }
+
+    let mut istream: *mut c_void = null_mut();
+    let hr_st = create_stream(ras, &IID_ISTREAM, &mut istream);
+    com_release(ras);
+    if hr_st < 0 || istream.is_null() {
+        return None;
+    }
+
+    let art = decode_istream_to_media_art(istream);
+    com_release(istream);
+    art
+}
+
+unsafe fn read_session_snapshot(
+    cb: &CombaseMediaProcs,
+    session: *mut c_void,
+    cached_art: Option<&(String, String, Option<MediaArt>)>,
+) -> MediaSnapshot {
     let mut snap = MediaSnapshot::default();
     let svtbl = *(session as *const *const usize);
 
@@ -326,7 +608,7 @@ unsafe fn read_session_snapshot(cb: &CombaseMediaProcs, session: *mut c_void) ->
 
     read_session_playback_and_timeline(session, &mut snap);
 
-    // 3. TryGetMediaPropertiesAsync -> Title + Artist (slot 7)
+    // 3. TryGetMediaPropertiesAsync -> Title + Artist + live Thumbnail (slot 7)
     let get_props_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
         std::mem::transmute(*svtbl.add(7));
     let mut op: *mut c_void = null_mut();
@@ -350,6 +632,17 @@ unsafe fn read_session_snapshot(cb: &CombaseMediaProcs, session: *mut c_void) ->
                 if get_artist(props, &mut hs_a) >= 0 {
                     snap.artist = hstr_to_string(cb, hs_a);
                 }
+                if !snap.title.is_empty() || !snap.artist.is_empty() {
+                    if let Some((ct, ca, ref cart)) = cached_art {
+                        if ct == &snap.title && ca == &snap.artist {
+                            snap.art = cart.clone();
+                        } else {
+                            snap.art = read_props_thumbnail(props);
+                        }
+                    } else {
+                        snap.art = read_props_thumbnail(props);
+                    }
+                }
                 com_release(props);
             }
         }
@@ -364,7 +657,7 @@ unsafe fn read_session_snapshot(cb: &CombaseMediaProcs, session: *mut c_void) ->
 
 unsafe fn read_media_snapshot_inner(cb: &CombaseMediaProcs) -> MediaSnapshot {
     if let Some(session) = get_current_smtc_session(cb) {
-        let snap = read_session_snapshot(cb, session);
+        let snap = read_session_snapshot(cb, session, None);
         com_release(session);
         snap
     } else {
@@ -425,6 +718,7 @@ fn media_changed_semantically(a: &MediaSnapshot, b: &MediaSnapshot) -> bool {
         || a.artist != b.artist
         || a.source_app != b.source_app
         || a.duration_ms != b.duration_ms
+        || a.art.is_some() != b.art.is_some()
     {
         return true;
     }
@@ -476,6 +770,7 @@ pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
             let hr_co = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
             let co_owned = hr_co >= 0;
             let mut last = MediaSnapshot::default();
+            let mut cached_art: Option<(String, String, Option<MediaArt>)> = None;
             let mut cached_mgr: Option<*mut c_void> = None;
             let mut was_enabled = false;
 
@@ -487,6 +782,7 @@ pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
                     };
                     while g.run && !g.enabled {
                         was_enabled = false;
+                        cached_art = None;
                         // Release cached SMTC manager while disabled so idle RAM stays minimal
                         if let Some(m) = cached_mgr.take() {
                             com_release(m);
@@ -505,6 +801,7 @@ pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
                     if !was_enabled {
                         // Force fresh UI sync when re-enabled
                         last = MediaSnapshot::default();
+                        cached_art = None;
                         was_enabled = true;
                     }
                     if let Some(cb) = combase_media_procs() {
@@ -514,18 +811,28 @@ pub fn start_media_watcher(notify_hwnd: HWND, msg: u32, enabled: bool) {
                         let snap = if let Some(mgr) = cached_mgr {
                             match get_session_from_manager(mgr) {
                                 Ok(Some(session)) => {
-                                    let s = read_session_snapshot(cb, session);
+                                    let s = read_session_snapshot(cb, session, cached_art.as_ref());
                                     com_release(session);
+                                    if s.has_session {
+                                        cached_art = Some((s.title.clone(), s.artist.clone(), s.art.clone()));
+                                    } else {
+                                        cached_art = None;
+                                    }
                                     s
                                 }
-                                Ok(None) => MediaSnapshot::default(),
+                                Ok(None) => {
+                                    cached_art = None;
+                                    MediaSnapshot::default()
+                                }
                                 Err(_) => {
                                     com_release(mgr);
                                     cached_mgr = None;
+                                    cached_art = None;
                                     MediaSnapshot::default()
                                 }
                             }
                         } else {
+                            cached_art = None;
                             MediaSnapshot::default()
                         };
                         if media_changed_semantically(&snap, &last) {

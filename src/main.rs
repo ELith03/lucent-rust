@@ -15,6 +15,7 @@ mod speedtest;
 mod spring;
 mod sysinfo;
 mod taskbar;
+mod tools;
 mod updater;
 mod winkey;
 
@@ -28,7 +29,7 @@ use std::time::Instant;
 
 use aimonitor::{AiMonitorConfig, AiProvider, AuthStatus, ProviderQuota, QuotaBar};
 use apps::{wide, DockItem, DockSettings, IconCache, SearchEntry, TrayEntry, WindowEntry};
-use audio_mixer::AudioMixerSnapshot;
+use audio_mixer::{exe_stem_lower_from_path, AudioMixerSnapshot, DockAudioIndicators};
 use calendar::{
     add_minutes_to_datetime, build_month_grid, next_month, prev_month, CalendarNotes, FocusTimer,
     ReminderItem, Ymd,
@@ -52,7 +53,7 @@ use render::{
     tray_popup_hit_test, tray_popup_size, usage_popup_hit_test, winlist_popup_hit_test,
     winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage, ControlHit, ControlPage, DockHit,
     DockMetrics, GrokField, LauncherHit, MediaPillHit, OptHit, OptPage, PowerHit, ReminderPopupHit,
-    TextPainter, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
+    TextPainter, TrayHit, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
     CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OPT_H,
     OPT_W, OSD_H, OSD_W, POWER_H, POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W,
     WINLIST_W,
@@ -61,7 +62,7 @@ use screentime::ScreenTimeTracker;
 use speedtest::{SpeedPhase, SpeedTestHandle, SpeedTestSnapshot};
 use spring::Spring;
 use sysinfo::{
-    BtDevice, ClockFormat, KeepAwakeMode, KeepAwakeState, NetSpeedMeter, NetSpeedSample,
+    BtDevice, ClockFormat, DriveInfo, KeepAwakeMode, KeepAwakeState, NetSpeedMeter, NetSpeedSample,
     SysSnapshot, Telemetry, WifiNetwork,
 };
 use taskbar::TaskbarMode;
@@ -129,6 +130,7 @@ const WM_MEDIA_READY: u32 = WM_USER + 15;
 const WM_AI_READY: u32 = WM_USER + 16;
 const WM_MEDIA_WATCH: u32 = WM_USER + 17;
 const WM_AI_BADGES_READY: u32 = WM_USER + 18;
+const WM_COLOR_PICKED: u32 = WM_USER + 19;
 
 static LATEST_MEDIA: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
 
@@ -265,6 +267,35 @@ const CORNER_CLOCK_MAX_ALPHA: u8 = 148;
 const CMD_APP_NEW: usize = 3001;
 const CMD_APP_PIN: usize = 3002;
 const CMD_APP_CLOSE: usize = 3003;
+const CMD_APP_MUTE: usize = 3004;
+
+const MF_OWNERDRAW_FLAG: u32 = 0x0000_0100;
+const WM_MEASUREITEM_MSG: u32 = 0x002C;
+const WM_DRAWITEM_MSG: u32 = 0x002B;
+const ODS_SELECTED_FLAG: u32 = 0x0001;
+
+#[repr(C)]
+struct MeasureItemRaw {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct DrawItemRaw {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
 
 const CMD_TRAY_OPEN: usize = 4001;
 const CMD_TRAY_PIN: usize = 4002;
@@ -513,6 +544,7 @@ struct DockApp {
     net_meter: NetSpeedMeter,
     net_speed: NetSpeedSample,
     audio_mixer: AudioMixerSnapshot,
+    dock_audio_ind: DockAudioIndicators,
     audio_drag_app_idx: Option<usize>,
     // Spring-loaded OLE drag-and-drop state (file/text/link hover -> auto-switch or open Window Picker)
     ole_drag_active: bool,
@@ -549,7 +581,9 @@ struct DockApp {
     tray_open: bool,
     last_tray_close: Instant,
     tray_entries: Vec<TrayEntry>,
-    tray_hover: Option<usize>,
+    tray_drives: Vec<DriveInfo>,
+    tray_drives_expanded: bool,
+    tray_hover: TrayHit,
     tracking_tray_mouse: bool,
 
     // Liquid-Glass Battery & Power popup state
@@ -604,6 +638,8 @@ struct DockApp {
     calendar_note_draft: String,
     calendar_copied_until: Option<Instant>,
     calendar_last_note_click: Option<(u64, Instant)>,
+    calc_expr: String,
+    calc_copied_until: Option<Instant>,
     focus_timer: FocusTimer,
 
     // Floating Liquid-Glass Reminder Alarm Popup state (on-demand DIB, non-focus-stealing)
@@ -1330,6 +1366,7 @@ impl DockApp {
             opt_auto_boost_fullscreen: self.opt_auto_boost_fullscreen,
             glass_theme: self.glass_theme,
             monitor_mode: self.monitor_mode,
+            tray_drives_expanded: self.tray_drives_expanded,
         }
     }
 
@@ -1496,6 +1533,7 @@ impl DockApp {
                 ole_dock_prog,
                 self.ai_lowest_pct,
                 self.ai_tooltip_cache.as_deref(),
+                &self.dock_audio_ind,
                 &self.text,
             );
             let pos = self.dock_origin();
@@ -1801,6 +1839,11 @@ impl DockApp {
 
         // Check auto-hide cursor state cleanly
         self.check_auto_hide();
+
+        // Refresh live dock audio-playing & active-microphone privacy indicators at 0.5 Hz (only while dock is visible!)
+        if (self.dock_shown || !self.is_fully_hidden()) && (self.radio_poll_ticks & 1 == 0) {
+            self.dock_audio_ind = audio_mixer::read_dock_audio_indicators();
+        }
 
         // Only redraw if currently visible (skip drawing while fully hidden!)
         if self.dock_shown || !self.is_fully_hidden() {
@@ -2833,7 +2876,8 @@ impl DockApp {
         self.close_optimizer();
         self.close_winlist();
         self.tray_entries = apps::collect_tray_entries();
-        self.tray_hover = None;
+        self.tray_drives = sysinfo::read_drives();
+        self.tray_hover = TrayHit::None;
         self.tracking_tray_mouse = false;
         self.tray_open = true;
         self.last_dock_active = Instant::now();
@@ -2841,7 +2885,8 @@ impl DockApp {
         self.dock_slide = 0.0;
         self.dock_slide_spring.snap(0.0);
 
-        let (tw_l, th_l) = tray_popup_size(self.tray_entries.len());
+        let (tw_l, th_l) =
+            tray_popup_size(self.tray_entries.len(), &self.tray_drives, self.tray_drives_expanded);
         let tw = scale_px(tw_l);
         let th = scale_px(th_l);
         let (dx, dy) = self.dock_origin();
@@ -2860,23 +2905,48 @@ impl DockApp {
         self.redraw_dock();
     }
 
+    unsafe fn reposition_tray_now(&mut self) {
+        if !self.tray_open {
+            return;
+        }
+        let (tw_l, th_l) =
+            tray_popup_size(self.tray_entries.len(), &self.tray_drives, self.tray_drives_expanded);
+        let tw = scale_px(tw_l);
+        let th = scale_px(th_l);
+        let (dx, dy) = self.dock_rest_origin();
+        let anchor_cx = dx
+            + ((self.metrics.tray_rect[0] + self.metrics.tray_rect[2] * 0.5) * self.ui_scale)
+                .round() as i32;
+        let tx = (anchor_cx - tw / 2).clamp(
+            self.screen_rect.left + 8,
+            (self.screen_rect.right - tw - 8).max(self.screen_rect.left + 8),
+        );
+        let ty =
+            (dy + scale_px(self.metrics.pill_y) - th - scale_px(6)).max(self.screen_rect.top + 8);
+        self.popup_anim_pos = (tx, ty);
+        SetWindowPos(self.tray_hwnd, HWND_TOPMOST, tx, ty, tw, th, SWP_NOACTIVATE);
+        self.redraw_tray(Some((tx, ty)));
+    }
+
     unsafe fn close_tray(&mut self) {
         if !self.tray_open {
             return;
         }
         self.tray_open = false;
         self.tracking_tray_mouse = false;
-        self.tray_hover = None;
+        self.tray_hover = TrayHit::None;
         self.last_tray_close = Instant::now();
         ShowWindow(self.tray_hwnd, SW_HIDE);
         self.tray_dib.destroy();
         self.tray_entries.clear();
+        self.tray_drives.clear();
         self.maybe_clear_popup_cache();
         self.redraw_dock();
     }
 
     unsafe fn redraw_tray(&mut self, pos: Option<(i32, i32)>) {
-        let (tw_l, th_l) = tray_popup_size(self.tray_entries.len());
+        let (tw_l, th_l) =
+            tray_popup_size(self.tray_entries.len(), &self.tray_drives, self.tray_drives_expanded);
         let tw = scale_px(tw_l);
         let th = scale_px(th_l);
         self.tray_dib.ensure(tw, th);
@@ -2888,6 +2958,8 @@ impl DockApp {
             out,
             tw_l,
             th_l,
+            &self.tray_drives,
+            self.tray_drives_expanded,
             &self.tray_entries,
             self.tray_hover,
             &mut self.icons,
@@ -3575,6 +3647,15 @@ impl DockApp {
             }
         }
         let out = std::slice::from_raw_parts_mut(self.calendar_dib.bits, (cw * ch * 4) as usize);
+        let calc_res = if self.calendar_page == CalendarPage::Calc {
+            tools::eval_calc_input(&self.calc_expr)
+        } else {
+            None
+        };
+        let calc_copied = self
+            .calc_copied_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false);
         render_calendar_popup(
             out,
             self.calendar_page,
@@ -3601,6 +3682,9 @@ impl DockApp {
             self.reminder_chime,
             self.reminder_pos,
             self.reminder_snooze_mins,
+            &self.calc_expr,
+            calc_res.as_deref(),
+            calc_copied,
             self.calendar_hover,
             &self.text,
         );
@@ -4427,7 +4511,21 @@ impl DockApp {
                     false,
                 );
                 if !item.hwnds.is_empty() {
-                    add(CMD_APP_CLOSE, "Close Window", false);
+                    let stem = exe_stem_lower_from_path(&item.launch_path);
+                    let has_audio = !stem.is_empty()
+                        && (self.dock_audio_ind.playing_exe_stems.iter().any(|s| s == &stem)
+                            || self.dock_audio_ind.muted_exe_stems.iter().any(|s| s == &stem));
+                    if has_audio {
+                        let is_muted = self.dock_audio_ind.muted_exe_stems.iter().any(|s| s == &stem);
+                        let mute_lbl = if is_muted {
+                            format!("Unmute {}", item.label)
+                        } else {
+                            format!("Mute {}", item.label)
+                        };
+                        add(CMD_APP_MUTE, &mute_lbl, false);
+                    }
+                    // Owner-drawn soft pastel-red row so "Close Window" is unmistakably clear!
+                    AppendMenuW(menu, MF_OWNERDRAW_FLAG, CMD_APP_CLOSE, null());
                 }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
@@ -4457,7 +4555,7 @@ impl DockApp {
         );
         add(
             CMD_TOGGLE_CUSTOM_CALENDAR,
-            "Use Custom Calendar & Focus",
+            "Use Custom Calendar && Focus",
             self.custom_calendar,
         );
         add(
@@ -4591,6 +4689,29 @@ impl DockApp {
                         }
                         apps::save_pinned(&self.pinned);
                         self.refresh_data();
+                    }
+                }
+            }
+            CMD_APP_MUTE => {
+                if let Some(i) = self.context_app_idx {
+                    if let Some(item) = self.items.get(i) {
+                        let stem = exe_stem_lower_from_path(&item.launch_path);
+                        let lbl = item.label.clone();
+                        if let Some(muted) = audio_mixer::toggle_app_mute_by_exe(&stem) {
+                            self.dock_audio_ind = audio_mixer::read_dock_audio_indicators();
+                            self.redraw_dock();
+                            self.show_osd(
+                                OsdKind::AiQuota {
+                                    label: if muted {
+                                        format!("Muted {lbl}")
+                                    } else {
+                                        format!("Unmuted {lbl}")
+                                    },
+                                    low: muted,
+                                },
+                                1500,
+                            );
+                        }
                     }
                 }
             }
@@ -5217,6 +5338,55 @@ unsafe extern "system" fn calendar_wnd_proc(
                         }
                         _ => {}
                     }
+                } else if app.calendar_page == CalendarPage::Calc {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                    match vk {
+                        VK_ESCAPE => {
+                            app.calendar_page = CalendarPage::Main;
+                            app.calendar_hover = CalendarHit::None;
+                            app.redraw_calendar(None);
+                        }
+                        VK_BACK => {
+                            if app.calc_expr.pop().is_some() {
+                                app.calc_copied_until = None;
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        0x2E => {
+                            app.calc_expr.clear();
+                            app.calc_copied_until = None;
+                            app.redraw_calendar(None);
+                        }
+                        VK_RETURN => {
+                            if let Some(res) = tools::eval_calc_input(&app.calc_expr) {
+                                app.calc_expr = res;
+                                app.calc_copied_until = None;
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        0x43 if ctrl => {
+                            if let Some(res) = tools::eval_calc_input(&app.calc_expr) {
+                                write_clipboard_text(hwnd, &res);
+                                app.calc_copied_until = Some(Instant::now() + std::time::Duration::from_millis(1400));
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        0x56 if ctrl => {
+                            if let Some(clip) = read_clipboard_text(hwnd) {
+                                for c in clip.chars() {
+                                    if app.calc_expr.len() >= 64 {
+                                        break;
+                                    }
+                                    if c >= ' ' && c != '\x7F' {
+                                        app.calc_expr.push(c);
+                                    }
+                                }
+                                app.calc_copied_until = None;
+                                app.redraw_calendar(None);
+                            }
+                        }
+                        _ => {}
+                    }
                 } else if vk == VK_ESCAPE {
                     if app.calendar_time_picker_open {
                         app.calendar_time_picker_open = false;
@@ -5249,6 +5419,21 @@ unsafe extern "system" fn calendar_wnd_proc(
                                 }
                                 if app.calendar_note_draft.chars().count() < 160 {
                                     app.calendar_note_draft.push(c);
+                                    app.redraw_calendar(None);
+                                }
+                            } else if app.calendar_page == CalendarPage::Calc {
+                                if c == '=' {
+                                    if let Some(res) = tools::eval_calc_input(&app.calc_expr) {
+                                        app.calc_expr = res;
+                                        app.calc_copied_until = None;
+                                        app.redraw_calendar(None);
+                                    }
+                                } else if app.calc_expr.len() < 64
+                                    && (c.is_ascii_alphanumeric()
+                                        || "+-*/().%^ ".contains(c))
+                                {
+                                    app.calc_expr.push(c);
+                                    app.calc_copied_until = None;
                                     app.redraw_calendar(None);
                                 }
                             }
@@ -5438,6 +5623,7 @@ unsafe extern "system" fn calendar_wnd_proc(
                 None,
                 NativeNotifications,
                 OpenUri(&'static str),
+                StartColorPicker(HWND),
             }
             let act = with_app(|app| {
                 let rem_count = app.calendar_notes.list(app.calendar_selected).len();
@@ -5861,6 +6047,77 @@ unsafe extern "system" fn calendar_wnd_proc(
                         app.close_calendar();
                         CalPostAction::OpenUri("ms-settings:notifications")
                     }
+                    CalendarHit::ToolCalc => {
+                        app.calendar_page = CalendarPage::Calc;
+                        app.calendar_hover = CalendarHit::None;
+                        app.calc_copied_until = None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::ToolColorPicker => {
+                        let dock_h = app.dock_hwnd;
+                        app.close_calendar();
+                        CalPostAction::StartColorPicker(dock_h)
+                    }
+                    CalendarHit::ToolQuickSnip => {
+                        app.close_calendar();
+                        CalPostAction::OpenUri("ms-screenclip:")
+                    }
+                    CalendarHit::CalcBack => {
+                        app.calendar_page = CalendarPage::Main;
+                        app.calendar_hover = CalendarHit::None;
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
+                    CalendarHit::CalcCopyResult => {
+                        if let Some(res) = tools::eval_calc_input(&app.calc_expr) {
+                            write_clipboard_text(hwnd, &res);
+                            app.calc_copied_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(1400));
+                            app.redraw_calendar(None);
+                        }
+                        CalPostAction::None
+                    }
+                    CalendarHit::CalcKey(idx) => {
+                        app.calc_copied_until = None;
+                        match idx {
+                            0 => app.calc_expr.clear(),
+                            1 => {
+                                app.calc_expr.pop();
+                            }
+                            2 => {
+                                let opens = app.calc_expr.chars().filter(|&c| c == '(').count();
+                                let closes = app.calc_expr.chars().filter(|&c| c == ')').count();
+                                let last_is_num_or_close = app
+                                    .calc_expr
+                                    .trim_end()
+                                    .chars()
+                                    .last()
+                                    .is_some_and(|c| c.is_ascii_digit() || c == ')' || c == '%');
+                                if opens > closes && last_is_num_or_close {
+                                    app.calc_expr.push(')');
+                                } else {
+                                    app.calc_expr.push('(');
+                                }
+                            }
+                            19 => {
+                                if let Some(res) = tools::eval_calc_input(&app.calc_expr) {
+                                    app.calc_expr = res;
+                                }
+                            }
+                            other => {
+                                const TOK: [&str; 20] = [
+                                    "", "", "", "/", "7", "8", "9", "*", "4", "5", "6", "-",
+                                    "1", "2", "3", "+", "0", ".", "%", "",
+                                ];
+                                if app.calc_expr.len() < 64 {
+                                    app.calc_expr.push_str(TOK[other]);
+                                }
+                            }
+                        }
+                        app.redraw_calendar(None);
+                        CalPostAction::None
+                    }
                     CalendarHit::None => {
                         app.redraw_calendar(None);
                         CalPostAction::None
@@ -5872,6 +6129,9 @@ unsafe extern "system" fn calendar_wnd_proc(
             match act {
                 CalPostAction::NativeNotifications => winkey::trigger_calendar(),
                 CalPostAction::OpenUri(uri) => apps::launch_path(uri),
+                CalPostAction::StartColorPicker(dock_h) => {
+                    tools::start_color_picker(dock_h, WM_COLOR_PICKED);
+                }
                 CalPostAction::None => {}
             }
             return 0;
@@ -8127,7 +8387,13 @@ unsafe extern "system" fn tray_wnd_proc(
                     TrackMouseEvent(&mut tme);
                     app.tracking_tray_mouse = true;
                 }
-                let h = tray_popup_hit_test(x, y, app.tray_entries.len());
+                let h = tray_popup_hit_test(
+                    x,
+                    y,
+                    app.tray_entries.len(),
+                    &app.tray_drives,
+                    app.tray_drives_expanded,
+                );
                 if h != app.tray_hover {
                     app.tray_hover = h;
                     app.redraw_tray(None);
@@ -8139,8 +8405,8 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.tracking_tray_mouse = false;
-                if app.tray_hover.is_some() {
-                    app.tray_hover = None;
+                if app.tray_hover != TrayHit::None {
+                    app.tray_hover = TrayHit::None;
                     if app.tray_open {
                         app.redraw_tray(None);
                     }
@@ -8150,7 +8416,8 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         WM_SETCURSOR => {
-            let interactive = with_app_ref(|app| app.tray_hover.is_some()).unwrap_or(false);
+            let interactive =
+                with_app_ref(|app| app.tray_hover != TrayHit::None).unwrap_or(false);
             let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
             SetCursor(cur);
             return 1;
@@ -8159,15 +8426,45 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_LBUTTONUP => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
-            let target = with_app(|app| {
-                let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
-                let entry = app.tray_entries.get(idx).cloned();
-                app.close_tray();
-                entry
+            enum TrayClick {
+                App(TrayEntry),
+                Drive(String),
+                None,
+            }
+            let action = with_app(|app| {
+                let hit = tray_popup_hit_test(
+                    x,
+                    y,
+                    app.tray_entries.len(),
+                    &app.tray_drives,
+                    app.tray_drives_expanded,
+                );
+                match hit {
+                    TrayHit::DrivesMoreToggle => {
+                        app.tray_drives_expanded = !app.tray_drives_expanded;
+                        app.save_settings();
+                        app.tray_hover = TrayHit::None;
+                        app.reposition_tray_now();
+                        TrayClick::None
+                    }
+                    TrayHit::Drive(i) => {
+                        let root = app.tray_drives.get(i).map(|d| d.root.clone());
+                        app.close_tray();
+                        root.map(TrayClick::Drive).unwrap_or(TrayClick::None)
+                    }
+                    TrayHit::App(idx) => {
+                        let entry = app.tray_entries.get(idx).cloned();
+                        app.close_tray();
+                        entry.map(TrayClick::App).unwrap_or(TrayClick::None)
+                    }
+                    TrayHit::None => TrayClick::None,
+                }
             })
-            .flatten();
-            if let Some(entry) = target {
-                apps::activate_tray_entry(&entry);
+            .unwrap_or(TrayClick::None);
+            match action {
+                TrayClick::App(entry) => apps::activate_tray_entry(&entry),
+                TrayClick::Drive(root) => apps::launch_path(&root),
+                TrayClick::None => {}
             }
             return 0;
         }
@@ -8176,8 +8473,17 @@ unsafe extern "system" fn tray_wnd_proc(
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
             let entry = with_app_ref(|app| {
-                let idx = tray_popup_hit_test(x, y, app.tray_entries.len())?;
-                app.tray_entries.get(idx).cloned()
+                if let TrayHit::App(idx) = tray_popup_hit_test(
+                    x,
+                    y,
+                    app.tray_entries.len(),
+                    &app.tray_drives,
+                    app.tray_drives_expanded,
+                ) {
+                    app.tray_entries.get(idx).cloned()
+                } else {
+                    None
+                }
             })
             .flatten();
             if let Some(e) = entry {
@@ -8291,6 +8597,101 @@ unsafe extern "system" fn dock_wnd_proc(
 
         WM_EMERGENCY_RESTORE => {
             taskbar::apply(TaskbarMode::Native);
+            return 0;
+        }
+
+        WM_MEASUREITEM_MSG => {
+            let mis = lparam as *mut MeasureItemRaw;
+            if !mis.is_null() && (*mis).item_id as usize == CMD_APP_CLOSE {
+                let dpi_scale = render_scale().max(1.0);
+                (*mis).item_width = (140.0 * dpi_scale).round() as u32;
+                (*mis).item_height = (24.0 * dpi_scale).round() as u32;
+                return 1;
+            }
+            return 0;
+        }
+
+        WM_DRAWITEM_MSG => {
+            use windows_sys::Win32::Graphics::Gdi::{
+                CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject,
+                SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH,
+                DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, OUT_DEFAULT_PRECIS,
+                TRANSPARENT,
+            };
+            let dis = lparam as *const DrawItemRaw;
+            if !dis.is_null() && (*dis).item_id as usize == CMD_APP_CLOSE {
+                let hdc = (*dis).hdc;
+                let rc = (*dis).rc_item;
+                let selected = ((*dis).item_state & ODS_SELECTED_FLAG) != 0;
+                // Soft pastel red-ish column (slightly richer coral on hover) — COLORREF is 0x00BBGGRR
+                let bg_col: u32 = if selected { 0x00CE_CEFF } else { 0x00E8_E8FF };
+                let brush = CreateSolidBrush(bg_col);
+                if !brush.is_null() {
+                    FillRect(hdc, &rc, brush);
+                    DeleteObject(brush as _);
+                }
+                let dpi_scale = render_scale().max(1.0);
+                let face = wide("Segoe UI");
+                let font = CreateFontW(
+                    -(12.0 * dpi_scale).round() as i32,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    0,
+                    CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32,
+                    face.as_ptr(),
+                );
+                let old_font = if !font.is_null() {
+                    SelectObject(hdc, font as _)
+                } else {
+                    null_mut()
+                };
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, 0x0026_1CBA); // Crisp dark crimson text (RGB 186, 28, 38)
+                let mut text_rc = rc;
+                text_rc.left += (28.0 * dpi_scale).round() as i32;
+                let label = wide("Close Window");
+                DrawTextW(
+                    hdc,
+                    label.as_ptr(),
+                    (label.len() - 1) as i32,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !old_font.is_null() {
+                    SelectObject(hdc, old_font);
+                }
+                if !font.is_null() {
+                    DeleteObject(font as _);
+                }
+                return 1;
+            }
+            return 0;
+        }
+
+        WM_COLOR_PICKED => {
+            let packed = wparam as u32;
+            let r = ((packed >> 16) & 0xFF) as u8;
+            let g = ((packed >> 8) & 0xFF) as u8;
+            let b = (packed & 0xFF) as u8;
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            write_clipboard_text(hwnd, &hex);
+            with_app(|app| {
+                app.show_osd(
+                    OsdKind::AiQuota {
+                        label: format!("Copied {hex} · rgb({r},{g},{b})"),
+                        low: false,
+                    },
+                    2200,
+                );
+            });
             return 0;
         }
 
@@ -10060,6 +10461,7 @@ fn main() {
                 net_meter: NetSpeedMeter::new(),
                 net_speed: NetSpeedSample::default(),
                 audio_mixer: AudioMixerSnapshot::default(),
+                dock_audio_ind: DockAudioIndicators::default(),
                 audio_drag_app_idx: None,
                 ole_drag_active: false,
                 ole_drag_pinnable: false,
@@ -10091,7 +10493,9 @@ fn main() {
                 tray_open: false,
                 last_tray_close: Instant::now() - std::time::Duration::from_secs(5),
                 tray_entries: Vec::new(),
-                tray_hover: None,
+                tray_drives: Vec::new(),
+                tray_drives_expanded: dock_settings.tray_drives_expanded,
+                tray_hover: TrayHit::None,
                 tracking_tray_mouse: false,
                 power_open: false,
                 last_power_close: Instant::now() - std::time::Duration::from_secs(5),
@@ -10140,6 +10544,8 @@ fn main() {
                 calendar_note_draft: String::new(),
                 calendar_copied_until: None,
                 calendar_last_note_click: None,
+                calc_expr: String::new(),
+                calc_copied_until: None,
                 focus_timer: FocusTimer::new(),
                 rem_open: false,
                 rem_item: None,
@@ -10788,6 +11194,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             Some(84),
             None,
+            &DockAudioIndicators::default(),
             &text,
         );
         let demo_audio = AudioMixerSnapshot::default();
@@ -10882,6 +11289,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             Some(84),
             None,
+            &DockAudioIndicators::default(),
             &text,
         );
         render_power_popup(&mut power_buf, &sys_es, PowerHit::Brightness, None, true, "15m", &text);
@@ -10998,6 +11406,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             None,
             Some(84),
             None,
+            &DockAudioIndicators::default(),
             &text,
         );
         render_calendar_popup(
@@ -11026,6 +11435,9 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             true,
             0,
             5,
+            "",
+            None,
+            false,
             CalendarHit::None,
             &text,
         );
@@ -11055,6 +11467,9 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             true,
             0,
             5,
+            "",
+            None,
+            false,
             CalendarHit::None,
             &text,
         );
@@ -11069,7 +11484,7 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             fired: true,
         };
         render_reminder_popup(&mut rem_buf, &demo_alarm, false, 5, ReminderPopupHit::None, &text);
-        let h3 = scale_px(810);
+        let h3 = scale_px(848);
         let dock_x3 = (w - cal_dock_pw) / 2;
         let dock_y3 = h3 - cal_dock_ph - scale_px(DOCK_BOTTOM_MARGIN);
         let mut bg3 = make_bg_h(h3);
@@ -11235,6 +11650,33 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             duration_ms: 243_000,
             position_ms: 102_000,
             pos_updated_ft: 0,
+            art: {
+                // Crisp gradient demo album cover for preview PNG showcase
+                let mut bgra = vec![0u8; 48 * 48 * 4];
+                for y in 0..48 {
+                    for x in 0..48 {
+                        let fx = x as f32 / 47.0;
+                        let fy = y as f32 / 47.0;
+                        let dx = fx - 0.5;
+                        let dy = fy - 0.58;
+                        let sun = (1.0 - ((dx * dx + dy * dy).sqrt() / 0.32)).clamp(0.0, 1.0);
+                        let r = (36.0 + 185.0 * fy + 48.0 * sun).clamp(0.0, 255.0) as u8;
+                        let g = (24.0 + 54.0 * (1.0 - fy) + 125.0 * sun).clamp(0.0, 255.0) as u8;
+                        let b = (118.0 + 120.0 * (1.0 - fy) + 60.0 * fx).clamp(0.0, 255.0) as u8;
+                        let i = (y * 48 + x) * 4;
+                        bgra[i] = b;
+                        bgra[i + 1] = g;
+                        bgra[i + 2] = r;
+                        bgra[i + 3] = 255;
+                    }
+                }
+                Some(media::MediaArt {
+                    w: 48,
+                    h: 48,
+                    bgra,
+                    accent: [192, 92, 255],
+                })
+            },
         };
         render_media_pill(
             &mut media_exp_buf,

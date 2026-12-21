@@ -195,6 +195,31 @@ impl Decoder {
     }
 }
 
+/// Returns true if an icon is a plain monochrome-white silhouette (e.g. Telegram's default white
+/// Windows 11 tray icon), so Hidden Icons can prefer the app's full-color `.exe` icon instead
+/// while preserving status-colored or dark-outlined tray icons (OneDrive, Windows Security, etc.).
+pub(super) fn is_monochrome_white_silhouette(icon: &IconRgba) -> bool {
+    let mut visible = 0u32;
+    let mut white_like = 0u32;
+    for px in icon.bgra.chunks_exact(4) {
+        let a = px[3] as u32;
+        if a < 48 {
+            continue;
+        }
+        visible += 1;
+        // Unpremultiply BGRA -> RGB cleanly
+        let b = ((px[0] as u32 * 255) / a).min(255);
+        let g = ((px[1] as u32 * 255) / a).min(255);
+        let r = ((px[2] as u32 * 255) / a).min(255);
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if min_c >= 205 && (max_c - min_c) <= 24 {
+            white_like += 1;
+        }
+    }
+    visible >= 12 && (white_like * 100 / visible) >= 94
+}
+
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe {

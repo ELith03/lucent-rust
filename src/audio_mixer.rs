@@ -80,6 +80,59 @@ pub struct AudioMixerSnapshot {
     pub mic_muted: bool,
 }
 
+/// Ultra-lightweight live dock indicators (polled at 1 Hz only while dock is visible):
+/// - `playing_exe_stems`: lowercase `.exe` stems currently outputting sound (e.g. `"chrome"`, `"spotify"`)
+/// - `muted_exe_stems`: lowercase `.exe` stems currently muted in WASAPI
+/// - `mic_active_app`: friendly name of any app actively capturing from the microphone (macOS-style orange dot!)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockAudioIndicators {
+    pub playing_exe_stems: Vec<String>,
+    pub muted_exe_stems: Vec<String>,
+    pub mic_active_app: Option<String>,
+    pub mic_muted: bool,
+}
+
+pub fn exe_stem_lower_from_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let first = if trimmed.starts_with('"') {
+        trimmed
+    } else {
+        trimmed.split(" --").next().unwrap_or(trimmed).trim()
+    };
+    let file = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file);
+    stem.to_ascii_lowercase()
+}
+
+fn exe_stem_lower_from_pid(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; MAX_PATH as usize * 2];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = exe_stem_lower_from_path(&full);
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem)
+        }
+    }
+}
+
 unsafe fn com_release(ptr: *mut c_void) {
     if !ptr.is_null() {
         let vt = *(ptr as *const *const usize);
@@ -688,6 +741,365 @@ pub fn toggle_mic_mute() -> Option<bool> {
     }
 }
 
+/// Reads live per-app playing/muted audio stems (`eRender`) and active microphone capture (`eCapture`)
+/// for subtle dock indicators. Fast single-pass WASAPI enumeration; safe to poll at 1 Hz when dock is visible.
+pub fn read_dock_audio_indicators() -> DockAudioIndicators {
+    let mut out = DockAudioIndicators::default();
+    unsafe {
+        let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let did_init = hr_init == 0 || hr_init == 1;
+
+        let mut enumerator: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        ) >= 0
+            && !enumerator.is_null()
+        {
+            let ev = *(enumerator as *const *const usize);
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*ev.add(4));
+
+            // 1. Default playback endpoint -> active playing / muted apps
+            let mut def_render: *mut c_void = null_mut();
+            if get_default(enumerator, 0 /* eRender */, 0 /* eConsole */, &mut def_render) >= 0
+                && !def_render.is_null()
+            {
+                let dv = *(def_render as *const *const usize);
+                let activate: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    u32,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*dv.add(3));
+                let mut mgr: *mut c_void = null_mut();
+                if activate(def_render, &IID_IAUDIO_SESSION_MANAGER2, CLSCTX_ALL, null_mut(), &mut mgr)
+                    >= 0
+                    && !mgr.is_null()
+                {
+                    let mv = *(mgr as *const *const usize);
+                    let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*mv.add(5));
+                    let mut sess_enum: *mut c_void = null_mut();
+                    if get_enum(mgr, &mut sess_enum) >= 0 && !sess_enum.is_null() {
+                        let sv = *(sess_enum as *const *const usize);
+                        let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                            std::mem::transmute(*sv.add(3));
+                        let get_sess: unsafe extern "system" fn(
+                            *mut c_void,
+                            i32,
+                            *mut *mut c_void,
+                        ) -> i32 = std::mem::transmute(*sv.add(4));
+                        let mut count = 0i32;
+                        if get_count(sess_enum, &mut count) >= 0 {
+                            for i in 0..count.min(64) {
+                                let mut ctrl: *mut c_void = null_mut();
+                                if get_sess(sess_enum, i, &mut ctrl) >= 0 && !ctrl.is_null() {
+                                    let cv = *(ctrl as *const *const usize);
+                                    let get_state: unsafe extern "system" fn(
+                                        *mut c_void,
+                                        *mut i32,
+                                    ) -> i32 = std::mem::transmute(*cv.add(3));
+                                    let mut state = 0i32;
+                                    let _ = get_state(ctrl, &mut state);
+                                    if state != 2 {
+                                        let qi: unsafe extern "system" fn(
+                                            *mut c_void,
+                                            *const GUID,
+                                            *mut *mut c_void,
+                                        ) -> i32 = std::mem::transmute(*cv.add(0));
+                                        let mut ctrl2: *mut c_void = null_mut();
+                                        let mut simp: *mut c_void = null_mut();
+                                        if qi(ctrl, &IID_IAUDIO_SESSION_CONTROL2, &mut ctrl2) >= 0
+                                            && !ctrl2.is_null()
+                                            && qi(ctrl, &IID_ISIMPLE_AUDIO_VOLUME, &mut simp) >= 0
+                                            && !simp.is_null()
+                                        {
+                                            let c2v = *(ctrl2 as *const *const usize);
+                                            let get_pid: unsafe extern "system" fn(
+                                                *mut c_void,
+                                                *mut u32,
+                                            ) -> i32 = std::mem::transmute(*c2v.add(14));
+                                            let is_sys: unsafe extern "system" fn(*mut c_void) -> i32 =
+                                                std::mem::transmute(*c2v.add(15));
+                                            let mut pid = 0u32;
+                                            if is_sys(ctrl2) != 0 && get_pid(ctrl2, &mut pid) >= 0 && pid > 4 {
+                                                let sav = *(simp as *const *const usize);
+                                                let get_mute: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    *mut i32,
+                                                ) -> i32 = std::mem::transmute(*sav.add(6));
+                                                let mut muted = 0i32;
+                                                let _ = get_mute(simp, &mut muted);
+                                                let active = state == 1;
+                                                if active || muted != 0 {
+                                                    if let Some(stem) = exe_stem_lower_from_pid(pid) {
+                                                        if active && !out.playing_exe_stems.contains(&stem) {
+                                                            out.playing_exe_stems.push(stem.clone());
+                                                        }
+                                                        if muted != 0 && !out.muted_exe_stems.contains(&stem) {
+                                                            out.muted_exe_stems.push(stem);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        com_release(simp);
+                                        com_release(ctrl2);
+                                    }
+                                    com_release(ctrl);
+                                }
+                            }
+                        }
+                        com_release(sess_enum);
+                    }
+                    com_release(mgr);
+                }
+                com_release(def_render);
+            }
+
+            // 2. Default capture endpoint (`eCapture`) -> detect live microphone use!
+            let mut def_cap: *mut c_void = null_mut();
+            if get_default(enumerator, 1 /* eCapture */, 0 /* eConsole */, &mut def_cap) >= 0
+                && !def_cap.is_null()
+            {
+                let dv = *(def_cap as *const *const usize);
+                let activate: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    u32,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*dv.add(3));
+                let mut epv: *mut c_void = null_mut();
+                if activate(def_cap, &IID_IAUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, null_mut(), &mut epv)
+                    >= 0
+                    && !epv.is_null()
+                {
+                    let ev2 = *(epv as *const *const usize);
+                    let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                        std::mem::transmute(*ev2.add(15));
+                    let mut m = 0i32;
+                    if get_mute(epv, &mut m) >= 0 {
+                        out.mic_muted = m != 0;
+                    }
+                    com_release(epv);
+                }
+                let mut mgr: *mut c_void = null_mut();
+                if activate(def_cap, &IID_IAUDIO_SESSION_MANAGER2, CLSCTX_ALL, null_mut(), &mut mgr)
+                    >= 0
+                    && !mgr.is_null()
+                {
+                    let mv = *(mgr as *const *const usize);
+                    let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*mv.add(5));
+                    let mut sess_enum: *mut c_void = null_mut();
+                    if get_enum(mgr, &mut sess_enum) >= 0 && !sess_enum.is_null() {
+                        let sv = *(sess_enum as *const *const usize);
+                        let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                            std::mem::transmute(*sv.add(3));
+                        let get_sess: unsafe extern "system" fn(
+                            *mut c_void,
+                            i32,
+                            *mut *mut c_void,
+                        ) -> i32 = std::mem::transmute(*sv.add(4));
+                        let mut count = 0i32;
+                        if get_count(sess_enum, &mut count) >= 0 {
+                            for i in 0..count.min(32) {
+                                let mut ctrl: *mut c_void = null_mut();
+                                if get_sess(sess_enum, i, &mut ctrl) >= 0 && !ctrl.is_null() {
+                                    let cv = *(ctrl as *const *const usize);
+                                    let get_state: unsafe extern "system" fn(
+                                        *mut c_void,
+                                        *mut i32,
+                                    ) -> i32 = std::mem::transmute(*cv.add(3));
+                                    let mut state = 0i32;
+                                    if get_state(ctrl, &mut state) >= 0 && state == 1 {
+                                        let qi: unsafe extern "system" fn(
+                                            *mut c_void,
+                                            *const GUID,
+                                            *mut *mut c_void,
+                                        ) -> i32 = std::mem::transmute(*cv.add(0));
+                                        let mut ctrl2: *mut c_void = null_mut();
+                                        if qi(ctrl, &IID_IAUDIO_SESSION_CONTROL2, &mut ctrl2) >= 0
+                                            && !ctrl2.is_null()
+                                        {
+                                            let c2v = *(ctrl2 as *const *const usize);
+                                            let get_pid: unsafe extern "system" fn(
+                                                *mut c_void,
+                                                *mut u32,
+                                            ) -> i32 = std::mem::transmute(*c2v.add(14));
+                                            let is_sys: unsafe extern "system" fn(*mut c_void) -> i32 =
+                                                std::mem::transmute(*c2v.add(15));
+                                            let mut pid = 0u32;
+                                            if is_sys(ctrl2) != 0 && get_pid(ctrl2, &mut pid) >= 0 && pid > 4 {
+                                                out.mic_active_app = Some(friendly_exe_from_pid(pid));
+                                            }
+                                            com_release(ctrl2);
+                                        }
+                                    }
+                                    com_release(ctrl);
+                                    if out.mic_active_app.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        com_release(sess_enum);
+                    }
+                    com_release(mgr);
+                }
+                com_release(def_cap);
+            }
+            com_release(enumerator);
+        }
+
+        if did_init {
+            CoUninitialize();
+        }
+    }
+    out.playing_exe_stems.sort();
+    out.muted_exe_stems.sort();
+    out
+}
+
+/// Toggles mute on all WASAPI render sessions belonging to processes matching `exe_stem` (lowercase).
+/// Returns `Some(new_muted)` if at least one session was updated.
+pub fn toggle_app_mute_by_exe(exe_stem: &str) -> Option<bool> {
+    let target = exe_stem.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    unsafe {
+        let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let did_init = hr_init == 0 || hr_init == 1;
+        let mut new_muted: Option<bool> = None;
+
+        let mut enumerator: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        ) >= 0
+            && !enumerator.is_null()
+        {
+            let ev = *(enumerator as *const *const usize);
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*ev.add(4));
+            let mut def_render: *mut c_void = null_mut();
+            if get_default(enumerator, 0, 0, &mut def_render) >= 0 && !def_render.is_null() {
+                let dv = *(def_render as *const *const usize);
+                let activate: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    u32,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*dv.add(3));
+                let mut mgr: *mut c_void = null_mut();
+                if activate(def_render, &IID_IAUDIO_SESSION_MANAGER2, CLSCTX_ALL, null_mut(), &mut mgr)
+                    >= 0
+                    && !mgr.is_null()
+                {
+                    let mv = *(mgr as *const *const usize);
+                    let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*mv.add(5));
+                    let mut sess_enum: *mut c_void = null_mut();
+                    if get_enum(mgr, &mut sess_enum) >= 0 && !sess_enum.is_null() {
+                        let sv = *(sess_enum as *const *const usize);
+                        let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                            std::mem::transmute(*sv.add(3));
+                        let get_sess: unsafe extern "system" fn(
+                            *mut c_void,
+                            i32,
+                            *mut *mut c_void,
+                        ) -> i32 = std::mem::transmute(*sv.add(4));
+                        let mut count = 0i32;
+                        if get_count(sess_enum, &mut count) >= 0 {
+                            for i in 0..count.min(64) {
+                                let mut ctrl: *mut c_void = null_mut();
+                                if get_sess(sess_enum, i, &mut ctrl) >= 0 && !ctrl.is_null() {
+                                    let cv = *(ctrl as *const *const usize);
+                                    let qi: unsafe extern "system" fn(
+                                        *mut c_void,
+                                        *const GUID,
+                                        *mut *mut c_void,
+                                    ) -> i32 = std::mem::transmute(*cv.add(0));
+                                    let mut ctrl2: *mut c_void = null_mut();
+                                    let mut simp: *mut c_void = null_mut();
+                                    if qi(ctrl, &IID_IAUDIO_SESSION_CONTROL2, &mut ctrl2) >= 0
+                                        && !ctrl2.is_null()
+                                        && qi(ctrl, &IID_ISIMPLE_AUDIO_VOLUME, &mut simp) >= 0
+                                        && !simp.is_null()
+                                    {
+                                        let c2v = *(ctrl2 as *const *const usize);
+                                        let get_pid: unsafe extern "system" fn(
+                                            *mut c_void,
+                                            *mut u32,
+                                        ) -> i32 = std::mem::transmute(*c2v.add(14));
+                                        let mut pid = 0u32;
+                                        if get_pid(ctrl2, &mut pid) >= 0 {
+                                            if exe_stem_lower_from_pid(pid).as_deref() == Some(target.as_str()) {
+                                                let sav = *(simp as *const *const usize);
+                                                let set_mute: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    i32,
+                                                    *const GUID,
+                                                ) -> i32 = std::mem::transmute(*sav.add(5));
+                                                let get_mute: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    *mut i32,
+                                                ) -> i32 = std::mem::transmute(*sav.add(6));
+                                                let next = match new_muted {
+                                                    Some(v) => v,
+                                                    None => {
+                                                        let mut cur = 0i32;
+                                                        let _ = get_mute(simp, &mut cur);
+                                                        cur == 0
+                                                    }
+                                                };
+                                                if set_mute(simp, if next { 1 } else { 0 }, null()) >= 0 {
+                                                    new_muted = Some(next);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    com_release(simp);
+                                    com_release(ctrl2);
+                                    com_release(ctrl);
+                                }
+                            }
+                        }
+                        com_release(sess_enum);
+                    }
+                    com_release(mgr);
+                }
+                com_release(def_render);
+            }
+            com_release(enumerator);
+        }
+
+        if did_init {
+            CoUninitialize();
+        }
+        new_muted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +1109,7 @@ mod tests {
         let snap = read_audio_mixer_snapshot();
         // Should never panic; on a Windows desktop/laptop with audio, outputs list is readable.
         assert!(snap.outputs.len() <= 16);
+        let ind = read_dock_audio_indicators();
+        assert!(ind.playing_exe_stems.len() <= 64);
     }
 }

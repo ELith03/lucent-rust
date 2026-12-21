@@ -2703,6 +2703,229 @@ pub fn read_windows_accent_rgb() -> [u8; 3] {
     [10, 132, 255]
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Optical,
+    Network,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub letter: char,
+    pub root: String,
+    pub label: String,
+    pub kind: DriveKind,
+    pub is_installer: bool,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl DriveInfo {
+    pub fn used_frac(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let used = self.total_bytes.saturating_sub(self.free_bytes);
+        (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        let free_s = format_drive_bytes(self.free_bytes);
+        let tot_s = format_drive_bytes(self.total_bytes);
+        if self.is_installer {
+            format!("{} ({}:) · Installer · {} free / {}", self.label, self.letter, free_s, tot_s)
+        } else {
+            format!("{} ({}:) · {} free / {}", self.label, self.letter, free_s, tot_s)
+        }
+    }
+}
+
+pub fn format_drive_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= 100.0 * GB {
+        format!("{:.0} GB", b / GB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else {
+        format!("{:.0} KB", (b / KB).max(0.0))
+    }
+}
+
+fn detect_installer_drive(root: &str, label: &str, kind: DriveKind) -> bool {
+    if !matches!(kind, DriveKind::Removable | DriveKind::Optical) {
+        return false;
+    }
+    let base = std::path::Path::new(root);
+    // O(1) root-level marker checks (never walks subdirectories!)
+    if base.join("sources").join("install.wim").is_file()
+        || base.join("sources").join("install.esd").is_file()
+        || base.join("sources").join("install.swm").is_file()
+        || base.join("sources").join("boot.wim").is_file()
+        || base.join("ventoy").exists()
+        || base.join("casper").is_dir()
+        || base.join("isolinux").is_dir()
+        || base.join("LiveOS").is_dir()
+        || base.join(".disk").join("info").is_file()
+    {
+        return true;
+    }
+    let has_setup = base.join("setup.exe").is_file();
+    let has_boot = base.join("bootmgr").is_file()
+        || base.join("bootmgr.efi").is_file()
+        || base.join("efi").join("boot").is_dir();
+    if has_setup && has_boot {
+        return true;
+    }
+    let lbl = label.to_ascii_uppercase();
+    if has_boot
+        && (lbl.contains("ESD-USB")
+            || lbl.contains("WIN11")
+            || lbl.contains("WIN10")
+            || lbl.contains("CCCOMA")
+            || lbl.contains("INSTALL")
+            || lbl.contains("UBUNTU")
+            || lbl.contains("FEDORA")
+            || lbl.contains("VENTOY"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Enumerates all mounted drives (SSD/HDD, USB thumbdrives, optical, network) strictly on-demand
+/// when Hidden Icons opens (`0%` idle CPU/RAM). Never pops Windows "Insert a disk" dialogs.
+pub fn read_drives() -> Vec<DriveInfo> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDriveStringsW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+        fn GetVolumeInformationW(
+            lpRootPathName: *const u16,
+            lpVolumeNameBuffer: *mut u16,
+            nVolumeNameSize: u32,
+            lpVolumeSerialNumber: *mut u32,
+            lpMaximumComponentLength: *mut u32,
+            lpFileSystemFlags: *mut u32,
+            lpFileSystemNameBuffer: *mut u16,
+            nFileSystemNameSize: u32,
+        ) -> i32;
+        fn SetThreadErrorMode(dwNewMode: u32, lpOldMode: *mut u32) -> i32;
+    }
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+
+    let mut out = Vec::new();
+    unsafe {
+        let mut old_mode = 0u32;
+        let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old_mode);
+
+        let mut buf = [0u16; 256];
+        let n = GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) as usize;
+        let slice = &buf[..n.min(buf.len())];
+        for seg in slice.split(|&c| c == 0) {
+            if seg.len() < 2 {
+                continue;
+            }
+            let root = String::from_utf16_lossy(seg);
+            let Some(letter) = root.chars().next().map(|c| c.to_ascii_uppercase()) else {
+                continue;
+            };
+            if !letter.is_ascii_alphabetic() {
+                continue;
+            }
+            let wroot = wide_z(&root);
+            let dt = GetDriveTypeW(wroot.as_ptr());
+            let kind = match dt {
+                DRIVE_FIXED => DriveKind::Fixed,
+                DRIVE_REMOVABLE => DriveKind::Removable,
+                DRIVE_CDROM => DriveKind::Optical,
+                DRIVE_REMOTE => DriveKind::Network,
+                _ => continue,
+            };
+
+            let mut avail = 0u64;
+            let mut total = 0u64;
+            let mut free = 0u64;
+            if GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut total, &mut free) == 0
+                || total == 0
+            {
+                continue;
+            }
+
+            let mut vol_buf = [0u16; 128];
+            let vol_ok = GetVolumeInformationW(
+                wroot.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            ) != 0;
+            let vol_name = if vol_ok {
+                let len = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                String::from_utf16_lossy(&vol_buf[..len]).trim().to_string()
+            } else {
+                String::new()
+            };
+            let label = if !vol_name.is_empty() {
+                vol_name
+            } else {
+                match kind {
+                    DriveKind::Fixed => "Local Disk".to_string(),
+                    DriveKind::Removable => "USB Drive".to_string(),
+                    DriveKind::Optical => "Disc Drive".to_string(),
+                    DriveKind::Network => "Network Drive".to_string(),
+                }
+            };
+            let is_installer = detect_installer_drive(&root, &label, kind);
+            out.push(DriveInfo {
+                letter,
+                root,
+                label,
+                kind,
+                is_installer,
+                free_bytes: avail,
+                total_bytes: total,
+            });
+        }
+
+        let _ = SetThreadErrorMode(old_mode, null_mut());
+    }
+
+    // Sort: Fixed (C:, D:, E:...) first, then Removable (USB/pendrive), then Optical, then Network
+    out.sort_by_key(|d| {
+        let rank = match d.kind {
+            DriveKind::Fixed => 0u8,
+            DriveKind::Removable => 1,
+            DriveKind::Optical => 2,
+            DriveKind::Network => 3,
+        };
+        (rank, d.letter)
+    });
+    out
+}
+
 #[cfg(test)]
 mod net_tests {
     use super::*;
@@ -2714,5 +2937,8 @@ mod net_tests {
         assert!(s1.rx_bytes_per_sec >= 0.0 && s1.tx_bytes_per_sec >= 0.0);
         let rgb = read_windows_accent_rgb();
         assert!(rgb[0] > 0 || rgb[1] > 0 || rgb[2] > 0);
+        let drives = read_drives();
+        assert!(!drives.is_empty());
+        assert!(drives[0].total_bytes > 0);
     }
 }

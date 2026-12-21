@@ -2352,6 +2352,50 @@ fn ntdll_wnf_procs() -> Option<&'static NtdllWnfProcs> {
         .as_ref()
 }
 
+const CLSID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0xf53321fa_34f8_4b7f_b9a3_361877cb94cf);
+const IID_IQUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0x6bff4732_81ec_4ffb_ae67_b6c1bc29631f);
+
+/// Queries or sets Windows 11's real `WpnUserService` Quiet Hours profile via `IQuietHoursSettings`.
+/// Updating only `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` is transient and ignored by Windows 11's
+/// Notification Platform & apps like Telegram Desktop; calling `put_UserSelectedProfile` switches
+/// the real OS Do Not Disturb state and broadcasts the WNF update automatically.
+unsafe fn quiet_hours_com_set_profile(on: bool) -> bool {
+    let hr_co = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    let co_owned = hr_co >= 0;
+    if hr_co < 0 && hr_co != RPC_E_CHANGED_MODE {
+        return false;
+    }
+    let mut qh: *mut c_void = null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_QUIET_HOURS_SETTINGS,
+        null_mut(),
+        CLSCTX_ALL,
+        &IID_IQUIET_HOURS_SETTINGS,
+        &mut qh,
+    );
+    let ok = if hr >= 0 && !qh.is_null() {
+        let vtbl = *(qh as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let put_profile: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+            std::mem::transmute(*vtbl.add(4));
+        let profile = if on {
+            wide_z("Microsoft.QuietHoursProfile.PriorityOnly")
+        } else {
+            wide_z("Microsoft.QuietHoursProfile.Unrestricted")
+        };
+        let hr_put = put_profile(qh, profile.as_ptr());
+        release(qh);
+        hr_put >= 0
+    } else {
+        false
+    };
+    if co_owned {
+        CoUninitialize();
+    }
+    ok
+}
+
 /// Returns `true` when Windows 11 Do Not Disturb / Focus Assist is currently active.
 pub fn read_dnd_state() -> bool {
     let Some(wnf) = ntdll_wnf_procs() else {
@@ -2373,22 +2417,34 @@ pub fn read_dnd_state() -> bool {
     }
 }
 
-/// Sets Windows 11 Do Not Disturb (`true` = Priority Only / DND, `false` = Off) cleanly.
+/// Sets Windows 11 Do Not Disturb (`true` = Priority Only / DND, `false` = Unrestricted / Off)
+/// via `CLSID_QuietHoursSettings` (`WpnUserService`), so Windows Settings, Toast Notifications,
+/// and apps like Telegram Desktop genuinely suppress popups.
 pub fn set_dnd_state(on: bool) -> bool {
-    let Some(wnf) = ntdll_wnf_procs() else {
-        return false;
-    };
     unsafe {
-        let val: u32 = if on { 1 } else { 0 };
-        let _ = (wnf.update)(
-            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
-            &val as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-            null(),
-            null(),
-            0,
-            0,
-        );
+        if quiet_hours_com_set_profile(on) {
+            // WpnUserService updates WNF asynchronously (~10-60ms); return the requested state immediately
+            // while polling briefly so immediate follow-up reads stay consistent.
+            for _ in 0..8 {
+                if read_dnd_state() == on {
+                    return on;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            return on;
+        }
+        if let Some(wnf) = ntdll_wnf_procs() {
+            let val: u32 = if on { 1 } else { 0 };
+            let _ = (wnf.update)(
+                &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+                &val as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+                null(),
+                null(),
+                0,
+                0,
+            );
+        }
         read_dnd_state()
     }
 }

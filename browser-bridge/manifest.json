@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Lucent Media Bridge",
+  "version": "1.0.0",
+  "description": "Connects browser video/audio tabs to Lucent Rust's Floating Media Pill for exact tab jump, 0.5x-5x speed, quality, [CC] captions, and Picture-in-Picture.",
+  "permissions": [
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:47621/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page_hook.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "world": "ISOLATED",
+      "run_at": "document_idle"
+    }
+  ]
+}

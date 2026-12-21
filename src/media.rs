@@ -22,8 +22,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// Compact downsampled 48x48 premultiplied BGRA album art + extracted vibrant dominant RGB color.
-/// Freed immediately when playback stops or the pill hides (`0 B` idle RAM).
+/// Compact downsampled aspect-preserving premultiplied BGRA album/video art + dominant RGB accent.
+/// Landscape thumbnails (e.g. YouTube 16:9) stay 64x36 with black letterbox bars trimmed; square
+/// album covers (Spotify/YT Music) stay 48x48. Freed immediately when playback stops (`0 B` idle RAM).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaArt {
     pub w: i32,
@@ -88,12 +89,13 @@ fn current_filetime_i64() -> i64 {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum MediaAction {
     Prev,
     TogglePlayPause,
     Next,
     SeekMs(u64),
+    SetPlaybackRate(f64),
 }
 
 const IID_IASYNC_INFO: GUID = GUID {
@@ -402,12 +404,11 @@ unsafe fn decode_istream_to_media_art(istream: *mut c_void) -> Option<MediaArt> 
                 let mut data: BitmapData = std::mem::zeroed();
                 if lock_bits(bmp, &rect, ImageLockModeRead as u32, PREMULTIPLIED_BGRA, &mut data) == 0 {
                     let out = if !data.Scan0.is_null() && data.Stride.unsigned_abs() >= sw * 4 {
-                        downsample_square_and_accent(
+                        downsample_autofit_and_accent(
                             data.Scan0.cast::<u8>(),
                             data.Stride as isize,
                             sw as i32,
                             sh as i32,
-                            48,
                         )
                     } else {
                         None
@@ -434,19 +435,103 @@ unsafe fn decode_istream_to_media_art(istream: *mut c_void) -> Option<MediaArt> 
     result
 }
 
-unsafe fn downsample_square_and_accent(
+/// Checks if a horizontal row in the source image is a near-black letterbox bar.
+unsafe fn is_dark_letterbox_row(scan0: *const u8, stride: isize, sw: i32, y: i32) -> bool {
+    let row = scan0.offset(y as isize * stride);
+    let step = (sw / 24).max(1);
+    let mut x = 0;
+    while x < sw {
+        let p = std::slice::from_raw_parts(row.offset(x as isize * 4), 4);
+        if p[3] > 20 && (p[0] > 18 || p[1] > 18 || p[2] > 18) {
+            return false;
+        }
+        x += step;
+    }
+    true
+}
+
+/// Checks if a vertical column in the source image is a near-black pillarbox bar.
+unsafe fn is_dark_pillarbox_col(scan0: *const u8, stride: isize, y0: i32, y1: i32, x: i32) -> bool {
+    let step = ((y1 - y0) / 20).max(1);
+    let mut y = y0;
+    while y < y1 {
+        let row = scan0.offset(y as isize * stride);
+        let p = std::slice::from_raw_parts(row.offset(x as isize * 4), 4);
+        if p[3] > 20 && (p[0] > 18 || p[1] > 18 || p[2] > 18) {
+            return false;
+        }
+        y += step;
+    }
+    true
+}
+
+unsafe fn downsample_autofit_and_accent(
     scan0: *const u8,
     stride: isize,
     sw: i32,
     sh: i32,
-    dst_sz: i32,
 ) -> Option<MediaArt> {
-    // Center-crop rectangle (handles 16:9 YouTube thumbnails cleanly without stretching!)
-    let crop = sw.min(sh);
-    let ox = (sw - crop) / 2;
-    let oy = (sh - crop) / 2;
-    let mut bgra = vec![0u8; (dst_sz as usize) * (dst_sz as usize) * 4];
-    let scale = crop as f32 / dst_sz as f32;
+    // 1. Auto-trim pure-black letterbox / pillarbox bars (e.g. YouTube 480x360 hqdefault.jpg has
+    //    45px black bars top & bottom around a 16:9 thumbnail!). Clamp trim to <=22% per edge.
+    let max_trim_y = (sh * 22) / 100;
+    let mut ty0 = 0;
+    while ty0 < max_trim_y && is_dark_letterbox_row(scan0, stride, sw, ty0) {
+        ty0 += 1;
+    }
+    let mut ty1 = sh;
+    while (sh - ty1) < max_trim_y && ty1 > ty0 + 8 && is_dark_letterbox_row(scan0, stride, sw, ty1 - 1) {
+        ty1 -= 1;
+    }
+    // Only apply symmetric top+bottom letterbox trim if both edges actually had bars (avoids
+    // cropping intentional dark sky/bottom on square album art).
+    if ty0 < 4 || (sh - ty1) < 4 {
+        ty0 = 0;
+        ty1 = sh;
+    }
+
+    let max_trim_x = (sw * 20) / 100;
+    let mut tx0 = 0;
+    while tx0 < max_trim_x && is_dark_pillarbox_col(scan0, stride, ty0, ty1, tx0) {
+        tx0 += 1;
+    }
+    let mut tx1 = sw;
+    while (sw - tx1) < max_trim_x && tx1 > tx0 + 8 && is_dark_pillarbox_col(scan0, stride, ty0, ty1, tx1 - 1) {
+        tx1 -= 1;
+    }
+    if tx0 < 4 || (sw - tx1) < 4 {
+        tx0 = 0;
+        tx1 = sw;
+    }
+
+    let tw = (tx1 - tx0).max(1);
+    let th = (ty1 - ty0).max(1);
+    let aspect = tw as f32 / th as f32;
+
+    // 2. Choose aspect-preserving target canvas so 16:9 YouTube thumbnails show FULL width cleanly
+    //    (zero chopped-off title text!) while square Spotify/YT Music album covers stay 1:1.
+    let (dst_w, dst_h) = if aspect >= 1.22 {
+        (64i32, 36i32) // 16:9 widescreen thumbnail
+    } else if aspect <= 0.82 {
+        (36i32, 48i32) // 3:4 vertical / Shorts thumbnail
+    } else {
+        (48i32, 48i32) // 1:1 square album cover
+    };
+
+    // Fit full trimmed rectangle with minimal aspect-ratio cover adjustment
+    let dst_aspect = dst_w as f32 / dst_h as f32;
+    let (src_x0, src_y0, src_w, src_h) = if aspect > dst_aspect * 1.05 {
+        let cw = (th as f32 * dst_aspect).min(tw as f32);
+        (tx0 as f32 + (tw as f32 - cw) * 0.5, ty0 as f32, cw, th as f32)
+    } else if aspect < dst_aspect * 0.95 {
+        let ch = (tw as f32 / dst_aspect).min(th as f32);
+        (tx0 as f32, ty0 as f32 + (th as f32 - ch) * 0.5, tw as f32, ch)
+    } else {
+        (tx0 as f32, ty0 as f32, tw as f32, th as f32)
+    };
+
+    let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let scale_x = src_w / dst_w as f32;
+    let scale_y = src_h / dst_h as f32;
 
     let mut sum_r = 0.0f64;
     let mut sum_g = 0.0f64;
@@ -454,16 +539,16 @@ unsafe fn downsample_square_and_accent(
     let mut sum_w = 0.0f64;
     let mut any_opaque = false;
 
-    for dy in 0..dst_sz {
-        let sy_f = oy as f32 + (dy as f32 + 0.5) * scale - 0.5;
+    for dy in 0..dst_h {
+        let sy_f = src_y0 + (dy as f32 + 0.5) * scale_y - 0.5;
         let sy0 = (sy_f.floor() as i32).clamp(0, sh - 1);
         let sy1 = (sy0 + 1).min(sh - 1);
         let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
         let row0 = scan0.offset(sy0 as isize * stride);
         let row1 = scan0.offset(sy1 as isize * stride);
 
-        for dx in 0..dst_sz {
-            let sx_f = ox as f32 + (dx as f32 + 0.5) * scale - 0.5;
+        for dx in 0..dst_w {
+            let sx_f = src_x0 + (dx as f32 + 0.5) * scale_x - 0.5;
             let sx0 = (sx_f.floor() as i32).clamp(0, sw - 1);
             let sx1 = (sx0 + 1).min(sw - 1);
             let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
@@ -487,7 +572,7 @@ unsafe fn downsample_square_and_accent(
             let a = (p00[3] as f32 * w00 + p10[3] as f32 * w10 + p01[3] as f32 * w01 + p11[3] as f32 * w11)
                 .clamp(0.0, 255.0) as u8;
 
-            let idx = ((dy * dst_sz + dx) * 4) as usize;
+            let idx = ((dy * dst_w + dx) * 4) as usize;
             bgra[idx] = b;
             bgra[idx + 1] = g;
             bgra[idx + 2] = r;
@@ -502,7 +587,6 @@ unsafe fn downsample_square_and_accent(
                 let min_c = rf.min(gf).min(bf);
                 let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
                 let lum = (0.299 * rf + 0.587 * gf + 0.114 * bf) / 255.0;
-                // Favor vibrant mid-tone pixels so black letterboxes & white text don't wash out glow
                 if lum > 0.10 && lum < 0.92 {
                     let wt = 0.08 + sat * sat * 4.5 * (1.0 - (lum - 0.52).abs());
                     sum_r += rf * wt;
@@ -521,7 +605,6 @@ unsafe fn downsample_square_and_accent(
         let mut r = (sum_r / sum_w) as f32;
         let mut g = (sum_g / sum_w) as f32;
         let mut b = (sum_b / sum_w) as f32;
-        // Gently lift dark accents so the Liquid-Glass tint always reads cleanly on dark glass
         let max_c = r.max(g).max(b).max(1.0);
         if max_c < 155.0 {
             let k = 155.0 / max_c;
@@ -535,8 +618,8 @@ unsafe fn downsample_square_and_accent(
     };
 
     Some(MediaArt {
-        w: dst_sz,
-        h: dst_sz,
+        w: dst_w,
+        h: dst_h,
         bgra,
         accent,
     })
@@ -963,12 +1046,22 @@ pub fn send_media_action(action: MediaAction) {
                             st.saturating_add((pos_ms as i64).saturating_mul(10_000)),
                         );
                     }
+                    MediaAction::SetPlaybackRate(rate) => {
+                        // Slot 23: TryChangePlaybackRateAsync(double requestedPlaybackRate, IAsyncOperation<bool>**)
+                        let rate_fn: unsafe extern "system" fn(*mut c_void, f64, *mut *mut c_void) -> i32 =
+                            std::mem::transmute(*svtbl.add(23));
+                        let mut op: *mut c_void = null_mut();
+                        if rate_fn(session, rate.clamp(0.25, 5.0), &mut op) >= 0 && !op.is_null() {
+                            handled = winrt_bool_result(op);
+                            com_release(op);
+                        }
+                    }
                     MediaAction::Next | MediaAction::Prev | MediaAction::TogglePlayPause => {
                         let slot = match action {
                             MediaAction::Next => 16,
                             MediaAction::Prev => 17,
                             MediaAction::TogglePlayPause => 20,
-                            MediaAction::SeekMs(_) => 20,
+                            MediaAction::SeekMs(_) | MediaAction::SetPlaybackRate(_) => 20,
                         };
                         let act_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
                             std::mem::transmute(*svtbl.add(slot));
@@ -1013,7 +1106,7 @@ pub fn send_media_action(action: MediaAction) {
                 MediaAction::Next => send_media_vk(0xB0),            // VK_MEDIA_NEXT_TRACK
                 MediaAction::Prev => send_media_vk(0xB1),            // VK_MEDIA_PREV_TRACK
                 MediaAction::TogglePlayPause => send_media_vk(0xB3), // VK_MEDIA_PLAY_PAUSE
-                MediaAction::SeekMs(_) => {}
+                MediaAction::SeekMs(_) | MediaAction::SetPlaybackRate(_) => {}
             }
         }
     }

@@ -5,7 +5,9 @@ mod apps;
 mod audio_mixer;
 mod autostart;
 mod calendar;
+mod lyrics;
 mod media;
+mod media_bridge;
 mod ole_drop;
 mod optimizer;
 mod osd;
@@ -44,7 +46,8 @@ use render::{
     ai_max_scroll, ai_popup_hit_test, audio_app_pct_from_x, brightness_pct_from_x,
     calendar_popup_hit_test, clock_w_for_format, corner_clock_size, control_popup_hit_test,
     control_popup_size, control_volume_pct_from_x, launcher_hit_test, magnify_scale,
-    media_pill_active_rect, media_pill_hit_test, media_seek_frac_from_x, optimizer_popup_hit_test,
+    media_pill_active_rect, media_pill_canvas_h, media_pill_hit_test, media_seek_frac_from_x,
+    media_speed_from_x, media_speed_presets, optimizer_popup_hit_test,
     power_popup_hit_test, preview_close_hit, reminder_popup_hit_test, render_ai_popup,
     render_calendar_popup, render_control_popup, render_corner_clock, render_dock, render_launcher,
     render_media_pill, render_optimizer_popup, render_osd_popup, render_power_popup,
@@ -52,7 +55,8 @@ use render::{
     render_usage_popup, render_winlist_popup, scale_px, set_glass_theme, set_render_scale,
     tray_popup_hit_test, tray_popup_size, usage_popup_hit_test, winlist_popup_hit_test,
     winlist_popup_size, AiHit, AiPage, CalendarHit, CalendarPage, ControlHit, ControlPage, DockHit,
-    DockMetrics, GrokField, LauncherHit, MediaPillHit, OptHit, OptPage, PowerHit, ReminderPopupHit,
+    DockMetrics, GrokField, LauncherHit, MediaPillHit, MediaPillView, OptHit, OptPage, PowerHit,
+    ReminderPopupHit,
     TextPainter, TrayHit, UsageHit, WinListHit, AI_H, AI_W, CAL_H, CAL_W, CTRL_H_COMPACT,
     CTRL_SUB_MAX_ROWS, CTRL_W, LAUNCHER_H, LAUNCHER_MAX_ROWS, LAUNCHER_W, MEDIA_H, MEDIA_W, OPT_H,
     OPT_W, OSD_H, OSD_W, POWER_H, POWER_W, PREVIEW_HEADER_H, REM_H, REM_W, USAGE_H, USAGE_W,
@@ -131,6 +135,8 @@ const WM_AI_READY: u32 = WM_USER + 16;
 const WM_MEDIA_WATCH: u32 = WM_USER + 17;
 const WM_AI_BADGES_READY: u32 = WM_USER + 18;
 const WM_COLOR_PICKED: u32 = WM_USER + 19;
+const WM_LYRICS_READY: u32 = WM_USER + 20;
+const WM_MEDIA_BRIDGE: u32 = WM_USER + 21;
 
 static LATEST_MEDIA: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
 
@@ -528,6 +534,12 @@ struct DockApp {
     reminder_pos: u8,
     reminder_snooze_mins: u8,
     floating_media_pill: bool,
+    media_lyrics_mode: u8,
+    media_auto_pip: bool,
+    media_speed_max_x10: u8,
+    media_ambient_glow: bool,
+    media_click_focus: bool,
+    media_always_show: bool,
     show_corner_clock: bool,
     opt_eco_mode: bool,
     opt_timer_throttle: bool,
@@ -663,6 +675,15 @@ struct DockApp {
     media_seek_drag_ms: Option<u64>,
     media_fg_ticks: u8,
     tracking_media_mouse: bool,
+    media_settings_open: bool,
+    media_speed_rate: f32,
+    media_speed_dragging: bool,
+    media_lyrics: Option<lyrics::TrackLyrics>,
+    media_lyrics_key: String,
+    media_lyrics_gen: usize,
+    media_bridge: media_bridge::BridgeState,
+    media_was_source_fg: bool,
+    media_auto_pip_sent_title: Option<String>,
 
     // Floating OSD pill (Volume, Brightness, Charging, Caps Lock, DND, Energy Saver, Night Light)
     osd: OsdState,
@@ -1367,6 +1388,12 @@ impl DockApp {
             glass_theme: self.glass_theme,
             monitor_mode: self.monitor_mode,
             tray_drives_expanded: self.tray_drives_expanded,
+            media_lyrics_mode: self.media_lyrics_mode,
+            media_auto_pip: self.media_auto_pip,
+            media_speed_max_x10: self.media_speed_max_x10,
+            media_ambient_glow: self.media_ambient_glow,
+            media_click_focus: self.media_click_focus,
+            media_always_show: self.media_always_show,
         }
     }
 
@@ -2554,10 +2581,119 @@ impl DockApp {
         self.start_anim();
     }
 
+    fn media_speed_max_f32(&self) -> f32 {
+        (self.media_speed_max_x10 as f32 / 10.0).clamp(2.0, 5.0)
+    }
+
+    fn current_media_subtitle(&self) -> (Option<&str>, bool) {
+        if self.media_lyrics_mode != 0 {
+            if let Some(ref lyr) = self.media_lyrics {
+                let pos_ms = self
+                    .media_seek_drag_ms
+                    .unwrap_or_else(|| self.media.live_position_ms());
+                if let Some(line) = lyr.line_at(pos_ms) {
+                    return (Some(line), false);
+                }
+            }
+        }
+        if self.media_bridge.is_fresh()
+            && self.media_bridge.cc_on
+            && !self.media_bridge.cc_text.is_empty()
+        {
+            return (Some(self.media_bridge.cc_text.as_str()), true);
+        }
+        (None, false)
+    }
+
+    fn media_pill_view(&self) -> MediaPillView<'_> {
+        let (subtitle_line, subtitle_is_cc) = self.current_media_subtitle();
+        let bridge_ok = self.media_bridge.is_fresh();
+        let quality_label = if bridge_ok && !self.media_bridge.quality.is_empty() {
+            media_bridge::quality_display_label(&self.media_bridge.quality)
+        } else {
+            "Auto"
+        };
+        MediaPillView {
+            settings_open: self.media_settings_open,
+            subtitle_line,
+            subtitle_is_cc,
+            speed_rate: self.media_speed_rate,
+            speed_max: self.media_speed_max_f32(),
+            speed_dragging: self.media_speed_dragging,
+            lyrics_mode: self.media_lyrics_mode,
+            auto_pip: self.media_auto_pip,
+            ambient_glow: self.media_ambient_glow,
+            click_focus: self.media_click_focus,
+            always_show: self.media_always_show,
+            bridge_connected: bridge_ok,
+            cc_available: bridge_ok && self.media_bridge.cc_available,
+            cc_on: bridge_ok && self.media_bridge.cc_on,
+            quality_label,
+            pip_active: bridge_ok && self.media_bridge.pip_active,
+        }
+    }
+
+    unsafe fn apply_media_speed(&mut self, rate: f32) {
+        let max_s = self.media_speed_max_f32();
+        let clamped = ((rate * 20.0).round() / 20.0).clamp(0.5, max_s);
+        self.media_speed_rate = clamped;
+        if self.media_bridge.is_fresh() {
+            media_bridge::queue_command(media_bridge::BridgeCmd::SetRate(clamped));
+        }
+        self.trigger_media_action(MediaAction::SetPlaybackRate(clamped as f64));
+        self.redraw_media_pill();
+    }
+
+    unsafe fn maybe_fetch_lyrics_for_current(&mut self) {
+        if self.media_lyrics_mode == 0 || !self.media.has_session || self.media.title.is_empty() {
+            self.media_lyrics = None;
+            self.media_lyrics_key.clear();
+            return;
+        }
+        let key = format!("{}|{}", self.media.title, self.media.artist);
+        if key == self.media_lyrics_key {
+            return;
+        }
+        if self.media_lyrics_mode == 1
+            && !lyrics::looks_like_song(
+                &self.media.source_app,
+                &self.media.title,
+                &self.media.artist,
+                self.media.duration_ms,
+            )
+        {
+            self.media_lyrics = None;
+            self.media_lyrics_key = key;
+            return;
+        }
+        self.media_lyrics = None;
+        self.media_lyrics_key = key;
+        self.media_lyrics_gen = self.media_lyrics_gen.wrapping_add(1).max(1);
+        let gen = self.media_lyrics_gen;
+        let title = self.media.title.clone();
+        let artist = self.media.artist.clone();
+        let dur_ms = self.media.duration_ms;
+        let dock_raw = self.dock_hwnd as isize;
+        let _ = std::thread::Builder::new()
+            .name("lucent-lyrics".into())
+            .spawn(move || {
+                let fetched = lyrics::fetch_lyrics(&title, &artist, dur_ms);
+                let ptr = match fetched {
+                    Some(l) => Box::into_raw(Box::new(l)) as isize,
+                    None => 0isize,
+                };
+                unsafe {
+                    PostMessageW(dock_raw as HWND, WM_LYRICS_READY, gen, ptr);
+                }
+            });
+    }
+
     unsafe fn hide_media_pill_now(&mut self) {
-        if self.media_seek_drag_ms.take().is_some() {
+        if self.media_seek_drag_ms.take().is_some() || self.media_speed_dragging {
+            self.media_speed_dragging = false;
             ReleaseCapture();
         }
+        self.media_settings_open = false;
         if self.media_pill_shown {
             self.media_pill_shown = false;
             ShowWindow(self.media_hwnd, SW_HIDE);
@@ -2578,12 +2714,14 @@ impl DockApp {
         if !self.media_pill_shown {
             return;
         }
+        let has_sub = self.current_media_subtitle().0.is_some();
         let mw = scale_px(MEDIA_W);
-        let mh = scale_px(MEDIA_H);
+        let mh = scale_px(media_pill_canvas_h(self.media_settings_open, has_sub));
         self.media_dib.ensure(mw, mh);
         if self.media_dib.bits.is_null() {
             return;
         }
+        let view = self.media_pill_view();
         let out = std::slice::from_raw_parts_mut(self.media_dib.bits, (mw * mh * 4) as usize);
         render_media_pill(
             out,
@@ -2592,6 +2730,7 @@ impl DockApp {
             self.media_eq_phase,
             self.media_seek_drag_ms,
             self.media_pill_hover,
+            &view,
             &self.text,
         );
         self.sync_media_pill_window();
@@ -2695,9 +2834,32 @@ impl DockApp {
             return;
         }
 
-        // Hide automatically whenever you are already looking at the playing tab/app,
-        // and reset any temporary `×` dismiss so minimizing/switching away later brings the pill back!
-        if self.is_media_source_foreground() && !self.media_pill_hovered && self.media_seek_drag_ms.is_none() {
+        // Detect leaving/minimizing the playing video tab -> trigger Auto Picture-in-Picture if enabled!
+        let src_fg = self.is_media_source_foreground();
+        if self.media_was_source_fg && !src_fg && self.media.playing && self.media_auto_pip {
+            if self.media_bridge.is_fresh()
+                && self.media_bridge.is_video
+                && !self.media_bridge.pip_active
+                && self.media_auto_pip_sent_title.as_deref() != Some(self.media.title.as_str())
+            {
+                self.media_auto_pip_sent_title = Some(self.media.title.clone());
+                media_bridge::queue_command(media_bridge::BridgeCmd::EnterPip);
+            }
+        }
+        if src_fg {
+            self.media_auto_pip_sent_title = None;
+        }
+        self.media_was_source_fg = src_fg;
+
+        // Hide automatically whenever you are already looking at the playing tab/app (unless Always Show
+        // or the Gear Settings drawer is open), and reset any temporary `×` dismiss!
+        if src_fg
+            && !self.media_always_show
+            && !self.media_settings_open
+            && !self.media_pill_hovered
+            && self.media_seek_drag_ms.is_none()
+            && !self.media_speed_dragging
+        {
             self.media_dismissed_title = None;
             if self.media_pill_shown && self.media_reveal_spring.target > 0.5 {
                 self.media_reveal_spring.set_target(0.0);
@@ -2706,8 +2868,10 @@ impl DockApp {
             return;
         }
 
-        if self.media.playing {
-            self.media_paused_since = None;
+        if self.media.playing || self.media_settings_open {
+            if self.media.playing {
+                self.media_paused_since = None;
+            }
             if self.media_dismissed_title.as_deref() != Some(self.media.title.as_str()) {
                 if !self.media_pill_shown || self.media_reveal_spring.target < 0.5 {
                     self.show_media_pill();
@@ -2716,7 +2880,9 @@ impl DockApp {
         } else if self.media_pill_shown {
             KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
             if !self.media_pill_hovered
+                && !self.media_settings_open
                 && self.media_seek_drag_ms.is_none()
+                && !self.media_speed_dragging
                 && self
                     .media_paused_since
                     .map(|t| t.elapsed().as_secs() >= 4)
@@ -2733,8 +2899,12 @@ impl DockApp {
         let size_changed = snap.has_session != self.media.has_session;
         let was_shown = self.media_pill_shown;
         self.media = snap;
-        if title_changed && self.media.playing {
-            self.media_dismissed_title = None;
+        if title_changed {
+            self.media_auto_pip_sent_title = None;
+            if self.media.playing {
+                self.media_dismissed_title = None;
+            }
+            self.maybe_fetch_lyrics_for_current();
         }
         if self.control_open && self.control_page == ControlPage::Main {
             if size_changed {
@@ -4844,6 +5014,7 @@ impl DockApp {
         let _ = self.optimizer.restore_all();
         self.keep_awake.set_mode(KeepAwakeMode::Off);
         media::stop_media_watcher();
+        media_bridge::stop_bridge_server();
         self.screentime.save();
         self.stop_speed_test();
         self.close_preview();
@@ -7068,7 +7239,12 @@ unsafe extern "system" fn media_wnd_proc(
                 let lx = to_logical_f32(sx - wr.left);
                 let ly = to_logical_f32(sy - wr.top);
                 let inside = with_app_ref(|app| {
-                    let r = media_pill_active_rect(app.media_expand_spring.pos);
+                    let has_sub = app.current_media_subtitle().0.is_some();
+                    let r = media_pill_active_rect(
+                        app.media_expand_spring.pos,
+                        app.media_settings_open,
+                        has_sub,
+                    );
                     lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                 })
                 .unwrap_or(false);
@@ -7086,22 +7262,37 @@ unsafe extern "system" fn media_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
-            let started_seek = with_app(|app| {
+            let started_drag = with_app(|app| {
                 let can_seek = app.media.duration_ms > 0;
-                if media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek)
-                    == MediaPillHit::SeekBar
-                {
-                    let frac = media_seek_frac_from_x(x);
-                    let ms = (frac * app.media.duration_ms as f32).round() as u64;
-                    app.media_seek_drag_ms = Some(ms);
-                    app.redraw_media_pill();
-                    true
-                } else {
-                    false
+                let has_sub = app.current_media_subtitle().0.is_some();
+                match media_pill_hit_test(
+                    x,
+                    y,
+                    app.media_expand_spring.pos,
+                    can_seek,
+                    app.media_settings_open,
+                    has_sub,
+                ) {
+                    MediaPillHit::SeekBar => {
+                        let frac = media_seek_frac_from_x(x);
+                        let ms = (frac * app.media.duration_ms as f32).round() as u64;
+                        app.media_seek_drag_ms = Some(ms);
+                        app.redraw_media_pill();
+                        true
+                    }
+                    MediaPillHit::SpeedSlider => {
+                        let rate = media_speed_from_x(x, app.media_speed_max_f32());
+                        app.media_speed_dragging = true;
+                        app.media_speed_rate = rate;
+                        app.media_pill_hover = MediaPillHit::SpeedSlider;
+                        app.redraw_media_pill();
+                        true
+                    }
+                    _ => false,
                 }
             })
             .unwrap_or(false);
-            if started_seek {
+            if started_drag {
                 SetCapture(hwnd);
             }
             return 0;
@@ -7109,19 +7300,25 @@ unsafe extern "system" fn media_wnd_proc(
 
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                if app.media_seek_drag_ms.take().is_some() && app.media_pill_shown {
-                    // Check if pointer left the pill during seek drag so it doesn't stay stuck expanded!
+                let was_drag = app.media_seek_drag_ms.take().is_some() || app.media_speed_dragging;
+                app.media_speed_dragging = false;
+                if was_drag && app.media_pill_shown {
                     let mut pt: POINT = std::mem::zeroed();
                     let mut wr: RECT = std::mem::zeroed();
+                    let has_sub = app.current_media_subtitle().0.is_some();
                     let still_inside = if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 {
                         let lx = to_logical_f32(pt.x - wr.left);
                         let ly = to_logical_f32(pt.y - wr.top);
-                        let r = media_pill_active_rect(app.media_expand_spring.pos);
+                        let r = media_pill_active_rect(
+                            app.media_expand_spring.pos,
+                            app.media_settings_open,
+                            has_sub,
+                        );
                         lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                     } else {
                         false
                     };
-                    if !still_inside {
+                    if !still_inside && !app.media_settings_open {
                         app.media_pill_hovered = false;
                         app.media_pill_hover = MediaPillHit::None;
                         app.media_expand_spring.set_target(0.0);
@@ -7145,6 +7342,17 @@ unsafe extern "system" fn media_wnd_proc(
                     app.redraw_media_pill();
                     return;
                 }
+                if app.media_speed_dragging {
+                    let rate = media_speed_from_x(x, app.media_speed_max_f32());
+                    if (rate - app.media_speed_rate).abs() >= 0.04 {
+                        app.media_speed_rate = rate;
+                        if app.media_bridge.is_fresh() {
+                            media_bridge::queue_command(media_bridge::BridgeCmd::SetRate(rate));
+                        }
+                        app.redraw_media_pill();
+                    }
+                    return;
+                }
                 if !app.tracking_media_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -7161,7 +7369,15 @@ unsafe extern "system" fn media_wnd_proc(
                     app.start_anim();
                 }
                 let can_seek = app.media.duration_ms > 0;
-                let h = media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek);
+                let has_sub = app.current_media_subtitle().0.is_some();
+                let h = media_pill_hit_test(
+                    x,
+                    y,
+                    app.media_expand_spring.pos,
+                    can_seek,
+                    app.media_settings_open,
+                    has_sub,
+                );
                 if h != app.media_pill_hover {
                     app.media_pill_hover = h;
                     app.redraw_media_pill();
@@ -7173,13 +7389,15 @@ unsafe extern "system" fn media_wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.tracking_media_mouse = false;
-                if app.media_seek_drag_ms.is_some() {
+                if app.media_seek_drag_ms.is_some() || app.media_speed_dragging {
                     return;
                 }
                 app.media_pill_hovered = false;
                 app.media_pill_hover = MediaPillHit::None;
-                app.media_expand_spring.set_target(0.0);
-                app.start_anim();
+                if !app.media_settings_open {
+                    app.media_expand_spring.set_target(0.0);
+                    app.start_anim();
+                }
                 if app.media_pill_shown {
                     app.redraw_media_pill();
                 }
@@ -7189,14 +7407,10 @@ unsafe extern "system" fn media_wnd_proc(
 
         WM_SETCURSOR => {
             let interactive = with_app_ref(|app| {
-                matches!(
-                    app.media_pill_hover,
-                    MediaPillHit::SeekBar
-                        | MediaPillHit::Prev
-                        | MediaPillHit::PlayPause
-                        | MediaPillHit::Next
-                        | MediaPillHit::Dismiss
-                ) || app.media_seek_drag_ms.is_some()
+                (app.media_pill_hover != MediaPillHit::None
+                    && (app.media_pill_hover != MediaPillHit::Body || app.media_click_focus))
+                    || app.media_seek_drag_ms.is_some()
+                    || app.media_speed_dragging
             })
             .unwrap_or(false);
             let cur = LoadCursorW(null_mut(), if interactive { IDC_HAND } else { IDC_ARROW });
@@ -7207,7 +7421,7 @@ unsafe extern "system" fn media_wnd_proc(
         WM_LBUTTONUP => {
             let x = to_logical_i32((lparam as i32 & 0xFFFF) as i16 as i32);
             let y = to_logical_i32(((lparam as i32 >> 16) & 0xFFFF) as i16 as i32);
-            let finished_seek = with_app(|app| {
+            let finished_drag = with_app(|app| {
                 if let Some(target_ms) = app.media_seek_drag_ms.take() {
                     let frac = media_seek_frac_from_x(x);
                     let final_ms = if app.media.duration_ms > 0 {
@@ -7220,25 +7434,35 @@ unsafe extern "system" fn media_wnd_proc(
                     app.redraw_media_pill();
                     app.trigger_media_action(MediaAction::SeekMs(final_ms));
                     true
+                } else if app.media_speed_dragging {
+                    app.media_speed_dragging = false;
+                    let rate = media_speed_from_x(x, app.media_speed_max_f32());
+                    app.apply_media_speed(rate);
+                    true
                 } else {
                     false
                 }
             })
             .unwrap_or(false);
-            if finished_seek {
+            if finished_drag {
                 ReleaseCapture();
                 with_app(|app| {
                     let mut pt: POINT = std::mem::zeroed();
                     let mut wr: RECT = std::mem::zeroed();
+                    let has_sub = app.current_media_subtitle().0.is_some();
                     let still_inside = if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut wr) != 0 {
                         let lx = to_logical_f32(pt.x - wr.left);
                         let ly = to_logical_f32(pt.y - wr.top);
-                        let r = media_pill_active_rect(app.media_expand_spring.pos);
+                        let r = media_pill_active_rect(
+                            app.media_expand_spring.pos,
+                            app.media_settings_open,
+                            has_sub,
+                        );
                         lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3]
                     } else {
                         false
                     };
-                    if !still_inside {
+                    if !still_inside && !app.media_settings_open {
                         app.media_pill_hovered = false;
                         app.media_pill_hover = MediaPillHit::None;
                         app.media_expand_spring.set_target(0.0);
@@ -7253,7 +7477,15 @@ unsafe extern "system" fn media_wnd_proc(
 
             with_app(|app| {
                 let can_seek = app.media.duration_ms > 0;
-                let hit = media_pill_hit_test(x, y, app.media_expand_spring.pos, can_seek);
+                let has_sub = app.current_media_subtitle().0.is_some();
+                let hit = media_pill_hit_test(
+                    x,
+                    y,
+                    app.media_expand_spring.pos,
+                    can_seek,
+                    app.media_settings_open,
+                    has_sub,
+                );
                 match hit {
                     MediaPillHit::SeekBar => {
                         let frac = media_seek_frac_from_x(x);
@@ -7282,16 +7514,149 @@ unsafe extern "system" fn media_wnd_proc(
                         app.trigger_media_action(MediaAction::Next);
                     }
                     MediaPillHit::Dismiss => {
+                        app.media_settings_open = false;
                         app.media_dismissed_title = Some(app.media.title.clone());
                         app.media_pill_hovered = false;
                         app.media_expand_spring.set_target(0.0);
                         app.media_reveal_spring.set_target(0.0);
                         app.start_anim();
                     }
+                    MediaPillHit::SettingsBtn | MediaPillHit::SpeedBadge => {
+                        app.media_settings_open = !app.media_settings_open;
+                        if app.media_settings_open {
+                            app.media_expand_spring.snap(1.0);
+                        }
+                        render::clear_media_glass_cache();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::PipBtn | MediaPillHit::DrawerPip => {
+                        if app.media_bridge.is_fresh() {
+                            media_bridge::queue_command(media_bridge::BridgeCmd::TogglePip);
+                        } else {
+                            app.media_settings_open = true;
+                            app.media_expand_spring.snap(1.0);
+                            render::clear_media_glass_cache();
+                            app.redraw_media_pill();
+                        }
+                    }
+                    MediaPillHit::CcBtn | MediaPillHit::DrawerCc => {
+                        if app.media_bridge.is_fresh() {
+                            media_bridge::queue_command(media_bridge::BridgeCmd::ToggleCc);
+                        } else {
+                            app.media_settings_open = true;
+                            app.media_expand_spring.snap(1.0);
+                            render::clear_media_glass_cache();
+                            app.redraw_media_pill();
+                        }
+                    }
+                    MediaPillHit::DrawerQuality => {
+                        if app.media_bridge.is_fresh() {
+                            let list = if app.media_bridge.qualities.is_empty() {
+                                vec![
+                                    "hd1080".to_string(),
+                                    "hd720".to_string(),
+                                    "large".to_string(),
+                                    "auto".to_string(),
+                                ]
+                            } else {
+                                app.media_bridge.qualities.clone()
+                            };
+                            let cur_idx = list
+                                .iter()
+                                .position(|q| q == &app.media_bridge.quality)
+                                .unwrap_or(0);
+                            let next_q = list[(cur_idx + 1) % list.len()].clone();
+                            app.media_bridge.quality = next_q.clone();
+                            media_bridge::queue_command(media_bridge::BridgeCmd::SetQuality(next_q));
+                            app.redraw_media_pill();
+                        }
+                    }
+                    MediaPillHit::SpeedMaxCycle => {
+                        app.media_speed_max_x10 = match app.media_speed_max_x10 {
+                            20 => 30,
+                            30 => 40,
+                            40 => 50,
+                            _ => 20,
+                        };
+                        let max_s = app.media_speed_max_f32();
+                        if app.media_speed_rate > max_s {
+                            app.apply_media_speed(max_s);
+                        } else {
+                            app.redraw_media_pill();
+                        }
+                        app.save_settings();
+                    }
+                    MediaPillHit::SpeedMinus => {
+                        let next = (app.media_speed_rate - 0.25).max(0.5);
+                        app.apply_media_speed(next);
+                    }
+                    MediaPillHit::SpeedPlus => {
+                        let next = (app.media_speed_rate + 0.25).min(app.media_speed_max_f32());
+                        app.apply_media_speed(next);
+                    }
+                    MediaPillHit::SpeedSlider => {
+                        let rate = media_speed_from_x(x, app.media_speed_max_f32());
+                        app.apply_media_speed(rate);
+                    }
+                    MediaPillHit::SpeedPreset(i) => {
+                        let presets = media_speed_presets(app.media_speed_max_f32());
+                        if let Some(&val) = presets.get(i as usize) {
+                            app.apply_media_speed(val);
+                        }
+                    }
+                    MediaPillHit::LyricsMode(m) => {
+                        app.media_lyrics_mode = m.min(2);
+                        app.media_lyrics_key.clear();
+                        app.save_settings();
+                        app.maybe_fetch_lyrics_for_current();
+                        render::clear_media_glass_cache();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::ToggleAutoPip => {
+                        app.media_auto_pip = !app.media_auto_pip;
+                        if app.media_bridge.is_fresh() {
+                            media_bridge::queue_command(media_bridge::BridgeCmd::SetAutoPip(
+                                app.media_auto_pip,
+                            ));
+                        }
+                        app.save_settings();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::ToggleAmbientGlow => {
+                        app.media_ambient_glow = !app.media_ambient_glow;
+                        app.save_settings();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::ToggleClickFocus => {
+                        app.media_click_focus = !app.media_click_focus;
+                        app.save_settings();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::ToggleAlwaysShow => {
+                        app.media_always_show = !app.media_always_show;
+                        app.save_settings();
+                        app.sync_media_pill_visibility();
+                        app.redraw_media_pill();
+                    }
+                    MediaPillHit::SetupBridge => {
+                        if let Some(dir) = media_bridge::extract_and_open_extension_folder() {
+                            let _ = write_clipboard_text(app.dock_hwnd, &dir.to_string_lossy());
+                        }
+                    }
                     MediaPillHit::Body => {
-                        let next_t = if app.media_expand_spring.target > 0.5 { 0.0 } else { 1.0 };
-                        app.media_expand_spring.set_target(next_t);
-                        app.start_anim();
+                        if app.media_click_focus {
+                            if app.media_bridge.is_fresh() {
+                                media_bridge::queue_command(media_bridge::BridgeCmd::FocusTab);
+                            }
+                            let _ = apps::focus_media_source_window(
+                                &app.media.source_app,
+                                &app.media.title,
+                            );
+                        } else {
+                            let next_t = if app.media_expand_spring.target > 0.5 { 0.0 } else { 1.0 };
+                            app.media_expand_spring.set_target(next_t);
+                            app.start_anim();
+                        }
                     }
                     MediaPillHit::None => {}
                 }
@@ -8699,6 +9064,46 @@ unsafe extern "system" fn dock_wnd_proc(
             if let Some(snap) = media::take_watched_media() {
                 with_app(|app| app.on_media_snapshot_updated(snap));
             }
+            return 0;
+        }
+
+        WM_LYRICS_READY => {
+            let gen = wparam;
+            let ptr = lparam as *mut lyrics::TrackLyrics;
+            let boxed = if !ptr.is_null() {
+                Some(Box::from_raw(ptr))
+            } else {
+                None
+            };
+            with_app(|app| {
+                if gen == app.media_lyrics_gen {
+                    app.media_lyrics = boxed.map(|b| *b);
+                    render::clear_media_glass_cache();
+                    if app.media_pill_shown {
+                        app.redraw_media_pill();
+                    }
+                }
+            });
+            return 0;
+        }
+
+        WM_MEDIA_BRIDGE => {
+            let st = media_bridge::snapshot();
+            with_app(|app| {
+                let was_conn = app.media_bridge.connected;
+                app.media_bridge = st;
+                if app.media_bridge.connected && !was_conn {
+                    media_bridge::queue_command(media_bridge::BridgeCmd::SetAutoPip(
+                        app.media_auto_pip,
+                    ));
+                }
+                if !app.media_speed_dragging && app.media_bridge.is_fresh() {
+                    app.media_speed_rate = app.media_bridge.playback_rate;
+                }
+                if app.media_pill_shown {
+                    app.redraw_media_pill();
+                }
+            });
             return 0;
         }
 
@@ -10349,6 +10754,7 @@ fn main() {
 
         let dock_settings = apps::load_dock_settings();
         media::start_media_watcher(dock_hwnd, WM_MEDIA_WATCH, dock_settings.floating_media_pill);
+        media_bridge::start_bridge_server(dock_hwnd, WM_MEDIA_BRIDGE);
         let clock_fmt = ClockFormat {
             use_24h: dock_settings.clock_24h,
             show_seconds: dock_settings.clock_show_seconds,
@@ -10445,6 +10851,12 @@ fn main() {
                 reminder_pos: dock_settings.reminder_pos,
                 reminder_snooze_mins: dock_settings.reminder_snooze_mins,
                 floating_media_pill: dock_settings.floating_media_pill,
+                media_lyrics_mode: dock_settings.media_lyrics_mode,
+                media_auto_pip: dock_settings.media_auto_pip,
+                media_speed_max_x10: dock_settings.media_speed_max_x10,
+                media_ambient_glow: dock_settings.media_ambient_glow,
+                media_click_focus: dock_settings.media_click_focus,
+                media_always_show: dock_settings.media_always_show,
                 show_corner_clock: dock_settings.show_corner_clock,
                 opt_eco_mode: dock_settings.opt_eco_mode,
                 opt_timer_throttle: dock_settings.opt_timer_throttle,
@@ -10565,6 +10977,15 @@ fn main() {
                 media_seek_drag_ms: None,
                 media_fg_ticks: 0,
                 tracking_media_mouse: false,
+                media_settings_open: false,
+                media_speed_rate: 1.0,
+                media_speed_dragging: false,
+                media_lyrics: None,
+                media_lyrics_key: String::new(),
+                media_lyrics_gen: 0,
+                media_bridge: media_bridge::BridgeState::default(),
+                media_was_source_fg: false,
+                media_auto_pip_sent_title: None,
                 osd: OsdState::new(),
                 osd_shown: false,
                 ai_open: false,
@@ -11637,8 +12058,26 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             UsageHit::None,
             &text,
         );
+        let demo_view = MediaPillView {
+            settings_open: false,
+            subtitle_line: Some("Waiting in a car, waiting for a ride in the dark"),
+            subtitle_is_cc: false,
+            speed_rate: 1.5,
+            speed_max: 3.0,
+            speed_dragging: false,
+            lyrics_mode: 1,
+            auto_pip: true,
+            ambient_glow: true,
+            click_focus: true,
+            always_show: false,
+            bridge_connected: true,
+            cc_available: true,
+            cc_on: true,
+            quality_label: "1080p",
+            pip_active: false,
+        };
         let media_pw = scale_px(MEDIA_W);
-        let media_ph = scale_px(MEDIA_H);
+        let media_ph = scale_px(media_pill_canvas_h(false, true));
         let mut media_exp_buf = vec![0u8; (media_pw * media_ph * 4) as usize];
         let demo_media = MediaSnapshot {
             has_session: true,
@@ -11651,19 +12090,19 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             position_ms: 102_000,
             pos_updated_ft: 0,
             art: {
-                // Crisp gradient demo album cover for preview PNG showcase
-                let mut bgra = vec![0u8; 48 * 48 * 4];
-                for y in 0..48 {
-                    for x in 0..48 {
-                        let fx = x as f32 / 47.0;
-                        let fy = y as f32 / 47.0;
+                // Crisp 16:9 gradient demo thumbnail to verify auto-fit landscape framing
+                let mut bgra = vec![0u8; 64 * 36 * 4];
+                for y in 0..36 {
+                    for x in 0..64 {
+                        let fx = x as f32 / 63.0;
+                        let fy = y as f32 / 35.0;
                         let dx = fx - 0.5;
-                        let dy = fy - 0.58;
-                        let sun = (1.0 - ((dx * dx + dy * dy).sqrt() / 0.32)).clamp(0.0, 1.0);
+                        let dy = fy - 0.55;
+                        let sun = (1.0 - ((dx * dx + dy * dy).sqrt() / 0.34)).clamp(0.0, 1.0);
                         let r = (36.0 + 185.0 * fy + 48.0 * sun).clamp(0.0, 255.0) as u8;
                         let g = (24.0 + 54.0 * (1.0 - fy) + 125.0 * sun).clamp(0.0, 255.0) as u8;
                         let b = (118.0 + 120.0 * (1.0 - fy) + 60.0 * fx).clamp(0.0, 255.0) as u8;
-                        let i = (y * 48 + x) * 4;
+                        let i = (y * 64 + x) * 4;
                         bgra[i] = b;
                         bgra[i + 1] = g;
                         bgra[i + 2] = r;
@@ -11671,8 +12110,8 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
                     }
                 }
                 Some(media::MediaArt {
-                    w: 48,
-                    h: 48,
+                    w: 64,
+                    h: 36,
                     bgra,
                     accent: [192, 92, 255],
                 })
@@ -11685,8 +12124,81 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             1.3,
             None,
             MediaPillHit::PlayPause,
+            &demo_view,
             &text,
         );
+        // Also render the expanded Gear (`⚙`) Media Settings Drawer showcase preview!
+        let mut settings_view = MediaPillView {
+            settings_open: true,
+            ..demo_view
+        };
+        settings_view.speed_rate = 3.5;
+        settings_view.speed_max = 5.0;
+        let ms_ph = scale_px(media_pill_canvas_h(true, true));
+        let mut media_set_buf = vec![0u8; (media_pw * ms_ph * 4) as usize];
+        render_media_pill(
+            &mut media_set_buf,
+            &demo_media,
+            1.0,
+            1.3,
+            None,
+            MediaPillHit::SettingsBtn,
+            &settings_view,
+            &text,
+        );
+        let ms_path = if let Some(stem) = path.strip_suffix(".bmp") {
+            format!("{stem}_media_settings.bmp")
+        } else {
+            format!("{path}_media_settings.bmp")
+        };
+        let ms_w = media_pw + scale_px(32);
+        let ms_h = ms_ph + scale_px(24);
+        let mut ms_bg = vec![0u8; (ms_w * ms_h * 4) as usize];
+        for y in 0..ms_h {
+            for x in 0..ms_w {
+                let i = (y * ms_w + x) as usize * 4;
+                ms_bg[i] = 32;
+                ms_bg[i + 1] = 24;
+                ms_bg[i + 2] = 18;
+                ms_bg[i + 3] = 255;
+            }
+        }
+        composite(&mut ms_bg, ms_w, ms_h, &media_set_buf, media_pw, ms_ph, scale_px(16), scale_px(12));
+        // Write standalone preview BMP for visual inspection
+        {
+            let row_bytes = (ms_w * 3) as usize;
+            let pad = (4 - (row_bytes % 4)) % 4;
+            let img_bytes = (row_bytes + pad) * (ms_h as usize);
+            let mut bmp = Vec::with_capacity(54 + img_bytes);
+            let file_sz = (54 + img_bytes) as u32;
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&file_sz.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&ms_w.to_le_bytes());
+            bmp.extend_from_slice(&(-ms_h).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&24u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+            bmp.extend_from_slice(&2835i32.to_le_bytes());
+            bmp.extend_from_slice(&2835i32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            for y in 0..ms_h {
+                for x in 0..ms_w {
+                    let i = ((y * ms_w + x) * 4) as usize;
+                    bmp.push(ms_bg[i]);
+                    bmp.push(ms_bg[i + 1]);
+                    bmp.push(ms_bg[i + 2]);
+                }
+                for _ in 0..pad {
+                    bmp.push(0);
+                }
+            }
+            let _ = std::fs::write(&ms_path, bmp);
+        }
         render_osd_popup(&mut osd_buf, &OsdKind::NumLock { on: true }, &text);
 
         let h4 = scale_px(704);

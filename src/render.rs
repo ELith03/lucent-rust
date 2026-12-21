@@ -10603,8 +10603,51 @@ pub unsafe fn render_reminder_popup(
 // Isle-Style Dynamic-Island Floating Top Media Pill (Compact <-> Expanded Morph)
 // ============================================================================
 
-pub const MEDIA_W: i32 = 324;
-pub const MEDIA_H: i32 = 122;
+pub const MEDIA_W: i32 = 340;
+pub const MEDIA_H: i32 = 128;
+
+/// All runtime view state required to render and hit-test the Dynamic-Island Floating Media Pill.
+pub struct MediaPillView<'a> {
+    pub settings_open: bool,
+    pub subtitle_line: Option<&'a str>,
+    pub subtitle_is_cc: bool,
+    pub speed_rate: f32,
+    pub speed_max: f32, // 2.0, 3.0 (default), 4.0, or 5.0
+    pub speed_dragging: bool,
+    pub lyrics_mode: u8, // 0=Off, 1=Auto (Songs), 2=Always On
+    pub auto_pip: bool,
+    pub ambient_glow: bool,
+    pub click_focus: bool,
+    pub always_show: bool,
+    pub bridge_connected: bool,
+    pub cc_available: bool,
+    pub cc_on: bool,
+    pub quality_label: &'a str,
+    pub pip_active: bool,
+}
+
+impl Default for MediaPillView<'_> {
+    fn default() -> Self {
+        Self {
+            settings_open: false,
+            subtitle_line: None,
+            subtitle_is_cc: false,
+            speed_rate: 1.0,
+            speed_max: 3.0,
+            speed_dragging: false,
+            lyrics_mode: 1,
+            auto_pip: true,
+            ambient_glow: true,
+            click_focus: true,
+            always_show: false,
+            bridge_connected: false,
+            cc_available: false,
+            cc_on: false,
+            quality_label: "Auto",
+            pip_active: false,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MediaPillHit {
@@ -10615,58 +10658,244 @@ pub enum MediaPillHit {
     PlayPause,
     Next,
     Dismiss,
+    PipBtn,
+    CcBtn,
+    SpeedBadge,
+    SettingsBtn,
+    SpeedMaxCycle,
+    SpeedMinus,
+    SpeedSlider,
+    SpeedPlus,
+    SpeedPreset(u8),
+    DrawerCc,
+    DrawerQuality,
+    DrawerPip,
+    LyricsMode(u8),
+    ToggleAutoPip,
+    ToggleAmbientGlow,
+    ToggleClickFocus,
+    ToggleAlwaysShow,
+    SetupBridge,
+}
+
+pub fn media_speed_presets(max_speed: f32) -> [f32; 5] {
+    if max_speed <= 2.05 {
+        [0.75, 1.0, 1.25, 1.5, 2.0]
+    } else if max_speed <= 3.05 {
+        [1.0, 1.25, 1.5, 2.0, 3.0]
+    } else if max_speed <= 4.05 {
+        [1.0, 1.5, 2.0, 3.0, 4.0]
+    } else {
+        [1.0, 1.5, 2.0, 3.5, 5.0]
+    }
+}
+
+pub fn media_pill_canvas_h(settings_open: bool, has_sub: bool) -> i32 {
+    let sub_h = if has_sub { 18 } else { 0 };
+    if settings_open {
+        412 + sub_h
+    } else {
+        MEDIA_H + sub_h
+    }
+}
+
+fn media_sub_off(has_sub: bool) -> f32 {
+    if has_sub { 18.0 } else { 0.0 }
 }
 
 fn media_dismiss_rect() -> [f32; 4] {
-    [282.0, 16.0, 22.0, 22.0]
+    [296.0, 16.0, 22.0, 22.0]
 }
-fn media_seek_rect() -> [f32; 4] {
-    [54.0, 52.0, 216.0, 20.0]
+fn media_seek_rect(has_sub: bool) -> [f32; 4] {
+    [54.0, 52.0 + media_sub_off(has_sub), 232.0, 20.0]
 }
-fn media_prev_rect() -> [f32; 4] {
-    [76.0, 77.0, 44.0, 24.0]
+fn media_pip_rect(has_sub: bool) -> [f32; 4] {
+    [20.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
 }
-fn media_play_rect() -> [f32; 4] {
-    [128.0, 77.0, 68.0, 24.0]
+fn media_cc_rect(has_sub: bool) -> [f32; 4] {
+    [47.0, 80.0 + media_sub_off(has_sub), 26.0, 24.0]
 }
-fn media_next_rect() -> [f32; 4] {
-    [204.0, 77.0, 44.0, 24.0]
+fn media_prev_rect(has_sub: bool) -> [f32; 4] {
+    [84.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
+}
+fn media_play_rect(has_sub: bool) -> [f32; 4] {
+    [132.0, 80.0 + media_sub_off(has_sub), 64.0, 24.0]
+}
+fn media_next_rect(has_sub: bool) -> [f32; 4] {
+    [202.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
+}
+fn media_speed_badge_rect(has_sub: bool) -> [f32; 4] {
+    [254.0, 80.0 + media_sub_off(has_sub), 36.0, 24.0]
+}
+fn media_settings_rect(has_sub: bool) -> [f32; 4] {
+    [294.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
+}
+
+fn media_drawer_y0(has_sub: bool) -> f32 {
+    114.0 + media_sub_off(has_sub)
+}
+fn media_speed_max_rect(has_sub: bool) -> [f32; 4] {
+    [250.0, media_drawer_y0(has_sub) + 5.0, 68.0, 19.0]
+}
+fn media_speed_minus_rect(has_sub: bool) -> [f32; 4] {
+    [20.0, media_drawer_y0(has_sub) + 29.0, 24.0, 22.0]
+}
+fn media_speed_slider_rect(has_sub: bool) -> [f32; 4] {
+    [48.0, media_drawer_y0(has_sub) + 28.0, 242.0, 24.0]
+}
+fn media_speed_plus_rect(has_sub: bool) -> [f32; 4] {
+    [294.0, media_drawer_y0(has_sub) + 29.0, 24.0, 22.0]
+}
+fn media_speed_preset_rect(idx: u8, has_sub: bool) -> [f32; 4] {
+    [
+        20.0 + idx as f32 * 60.5,
+        media_drawer_y0(has_sub) + 57.0,
+        56.0,
+        22.0,
+    ]
+}
+fn media_drawer_vid_rect(idx: u8, has_sub: bool) -> [f32; 4] {
+    [
+        20.0 + idx as f32 * 101.0,
+        media_drawer_y0(has_sub) + 86.0,
+        96.0,
+        24.0,
+    ]
+}
+fn media_lyrics_seg_rect(idx: u8, has_sub: bool) -> [f32; 4] {
+    [
+        176.0 + idx as f32 * 48.0,
+        media_drawer_y0(has_sub) + 123.0,
+        46.0,
+        21.0,
+    ]
+}
+fn media_pref_toggle_rect(row: u8, has_sub: bool) -> [f32; 4] {
+    let y = media_drawer_y0(has_sub) + 150.0 + row as f32 * 26.0;
+    [270.0, y, 48.0, 21.0]
+}
+fn media_bridge_setup_rect(has_sub: bool) -> [f32; 4] {
+    [224.0, media_drawer_y0(has_sub) + 255.0, 94.0, 22.0]
 }
 
 pub fn media_seek_frac_from_x(x: i32) -> f32 {
-    ((x as f32 - 58.0) / 208.0).clamp(0.0, 1.0)
+    ((x as f32 - 58.0) / 224.0).clamp(0.0, 1.0)
+}
+
+pub fn media_speed_from_x(x: i32, max_speed: f32) -> f32 {
+    let frac = ((x as f32 - 54.0) / 230.0).clamp(0.0, 1.0);
+    let raw = 0.5 + frac * (max_speed.max(1.0) - 0.5);
+    // Snap cleanly to 0.05x increments (0.50x .. max_speed)
+    ((raw * 20.0).round() / 20.0).clamp(0.5, max_speed.max(1.0))
 }
 
 /// Returns the active logical bounding rect `[x, y, w, h]` of the Dynamic-Island pill at morph `t` (0..=1).
 /// Used for `WM_NCHITTEST` pass-through so transparent corners NEVER block clicks on browser tabs!
-pub fn media_pill_active_rect(expand_t: f32) -> [f32; 4] {
+pub fn media_pill_active_rect(expand_t: f32, settings_open: bool, has_sub: bool) -> [f32; 4] {
+    let sub_off = media_sub_off(has_sub);
+    if settings_open {
+        return [12.0, 8.0, 316.0, 392.0 + sub_off];
+    }
     let t = expand_t.clamp(0.0, 1.0);
-    let w = 216.0 + (304.0 - 216.0) * t;
-    let h = 36.0 + (102.0 - 36.0) * t;
+    let cw0 = if has_sub { 278.0 } else { 228.0 };
+    let ch0 = if has_sub { 50.0 } else { 36.0 };
+    let w = cw0 + (316.0 - cw0) * t;
+    let h = ch0 + ((106.0 + sub_off) - ch0) * t;
     let x = (MEDIA_W as f32 - w) * 0.5;
     [x, 8.0, w, h]
 }
 
-pub fn media_pill_hit_test(x: i32, y: i32, expand_t: f32, can_seek: bool) -> MediaPillHit {
-    let active = media_pill_active_rect(expand_t);
+pub fn media_pill_hit_test(
+    x: i32,
+    y: i32,
+    expand_t: f32,
+    can_seek: bool,
+    settings_open: bool,
+    has_sub: bool,
+) -> MediaPillHit {
+    let active = media_pill_active_rect(expand_t, settings_open, has_sub);
     if !cal_hit_rect(x, y, active) {
         return MediaPillHit::None;
     }
-    if expand_t >= 0.45 {
+    if settings_open || expand_t >= 0.45 {
         if cal_hit_rect(x, y, media_dismiss_rect()) {
             return MediaPillHit::Dismiss;
         }
-        if can_seek && cal_hit_rect(x, y, media_seek_rect()) {
+        if can_seek && cal_hit_rect(x, y, media_seek_rect(has_sub)) {
             return MediaPillHit::SeekBar;
         }
-        if cal_hit_rect(x, y, media_prev_rect()) {
+        if cal_hit_rect(x, y, media_pip_rect(has_sub)) {
+            return MediaPillHit::PipBtn;
+        }
+        if cal_hit_rect(x, y, media_cc_rect(has_sub)) {
+            return MediaPillHit::CcBtn;
+        }
+        if cal_hit_rect(x, y, media_prev_rect(has_sub)) {
             return MediaPillHit::Prev;
         }
-        if cal_hit_rect(x, y, media_play_rect()) {
+        if cal_hit_rect(x, y, media_play_rect(has_sub)) {
             return MediaPillHit::PlayPause;
         }
-        if cal_hit_rect(x, y, media_next_rect()) {
+        if cal_hit_rect(x, y, media_next_rect(has_sub)) {
             return MediaPillHit::Next;
+        }
+        if cal_hit_rect(x, y, media_speed_badge_rect(has_sub)) {
+            return MediaPillHit::SpeedBadge;
+        }
+        if cal_hit_rect(x, y, media_settings_rect(has_sub)) {
+            return MediaPillHit::SettingsBtn;
+        }
+    }
+    if settings_open {
+        if cal_hit_rect(x, y, media_speed_max_rect(has_sub)) {
+            return MediaPillHit::SpeedMaxCycle;
+        }
+        if cal_hit_rect(x, y, media_speed_minus_rect(has_sub)) {
+            return MediaPillHit::SpeedMinus;
+        }
+        if cal_hit_rect(x, y, media_speed_slider_rect(has_sub)) {
+            return MediaPillHit::SpeedSlider;
+        }
+        if cal_hit_rect(x, y, media_speed_plus_rect(has_sub)) {
+            return MediaPillHit::SpeedPlus;
+        }
+        for i in 0..5u8 {
+            if cal_hit_rect(x, y, media_speed_preset_rect(i, has_sub)) {
+                return MediaPillHit::SpeedPreset(i);
+            }
+        }
+        if cal_hit_rect(x, y, media_drawer_vid_rect(0, has_sub)) {
+            return MediaPillHit::DrawerCc;
+        }
+        if cal_hit_rect(x, y, media_drawer_vid_rect(1, has_sub)) {
+            return MediaPillHit::DrawerQuality;
+        }
+        if cal_hit_rect(x, y, media_drawer_vid_rect(2, has_sub)) {
+            return MediaPillHit::DrawerPip;
+        }
+        for i in 0..3u8 {
+            if cal_hit_rect(x, y, media_lyrics_seg_rect(i, has_sub)) {
+                return MediaPillHit::LyricsMode(i);
+            }
+        }
+        if cal_hit_rect(x, y, media_pref_toggle_rect(0, has_sub)) {
+            return MediaPillHit::ToggleAutoPip;
+        }
+        if cal_hit_rect(x, y, media_pref_toggle_rect(1, has_sub)) {
+            return MediaPillHit::ToggleAmbientGlow;
+        }
+        if cal_hit_rect(x, y, media_pref_toggle_rect(2, has_sub)) {
+            return MediaPillHit::ToggleClickFocus;
+        }
+        if cal_hit_rect(x, y, media_pref_toggle_rect(3, has_sub)) {
+            return MediaPillHit::ToggleAlwaysShow;
+        }
+        if cal_hit_rect(x, y, media_bridge_setup_rect(has_sub)) {
+            return MediaPillHit::SetupBridge;
+        }
+        // Clicks inside the lower settings drawer body shouldn't jump away to Chrome
+        if (y as f32) >= media_drawer_y0(has_sub) {
+            return MediaPillHit::None;
         }
     }
     MediaPillHit::Body
@@ -10697,8 +10926,13 @@ fn draw_live_eq_bars(
     }
 }
 
-/// Blits a premultiplied BGRA bitmap clipped smoothly inside a rounded rectangle (for album art!).
-fn blit_bgra_rounded(
+fn draw_pip_icon(dst: &mut [u8], cw: i32, ch: i32, cx: f32, cy: f32, col: [u8; 4]) {
+    stroke_rrect(dst, cw, ch, cx - 6.2, cy - 4.6, 12.4, 9.2, 2.0, 0.9, col);
+    fill_rrect(dst, cw, ch, cx + 0.4, cy + 0.0, 4.4, 3.3, 0.9, col);
+}
+
+/// Blits a premultiplied BGRA bitmap clipped smoothly inside a rounded rectangle of any `(dst_w, dst_h)`!
+fn blit_bgra_rounded_rect(
     dst: &mut [u8],
     cw: i32,
     ch: i32,
@@ -10707,7 +10941,8 @@ fn blit_bgra_rounded(
     sh: i32,
     dst_x: f32,
     dst_y: f32,
-    dst_size: f32,
+    dst_w: f32,
+    dst_h: f32,
     radius: f32,
 ) {
     let s = render_scale();
@@ -10715,21 +10950,22 @@ fn blit_bgra_rounded(
     let ph = scale_px(ch);
     let dx0 = dst_x * s;
     let dy0 = dst_y * s;
-    let dsz = dst_size * s;
-    let rad = (radius * s).min(dsz * 0.5);
+    let dw = dst_w * s;
+    let dh = dst_h * s;
+    let rad = (radius * s).min(dw.min(dh) * 0.5);
     let x0 = (dx0.floor() as i32).max(0);
     let y0 = (dy0.floor() as i32).max(0);
-    let x1 = ((dx0 + dsz).ceil() as i32).min(pw - 1);
-    let y1 = ((dy0 + dsz).ceil() as i32).min(ph - 1);
+    let x1 = ((dx0 + dw).ceil() as i32).min(pw - 1);
+    let y1 = ((dy0 + dh).ceil() as i32).min(ph - 1);
     if x0 > x1 || y0 > y1 || sw <= 0 || sh <= 0 {
         return;
     }
-    let cx = dx0 + dsz * 0.5;
-    let cy = dy0 + dsz * 0.5;
-    let hx = dsz * 0.5;
-    let hy = dsz * 0.5;
-    let inv_x = sw as f32 / dsz;
-    let inv_y = sh as f32 / dsz;
+    let cx = dx0 + dw * 0.5;
+    let cy = dy0 + dh * 0.5;
+    let hx = dw * 0.5;
+    let hy = dh * 0.5;
+    let inv_x = sw as f32 / dw;
+    let inv_y = sh as f32 / dh;
 
     for py in y0..=y1 {
         let v = (py as f32 + 0.5 - dy0) * inv_y - 0.5;
@@ -10774,6 +11010,17 @@ fn blit_bgra_rounded(
     }
 }
 
+fn format_speed_short(rate: f32) -> String {
+    let r = (rate * 100.0).round() as i32;
+    if r % 100 == 0 {
+        format!("{}x", r / 100)
+    } else if r % 10 == 0 {
+        format!("{:.1}x", rate)
+    } else {
+        format!("{:.2}x", rate)
+    }
+}
+
 pub unsafe fn render_media_pill(
     dst: &mut [u8],
     media: &MediaSnapshot,
@@ -10781,16 +11028,22 @@ pub unsafe fn render_media_pill(
     eq_phase: f32,
     seek_override_ms: Option<u64>,
     hover: MediaPillHit,
+    view: &MediaPillView<'_>,
     text: &TextPainter,
 ) {
+    let has_sub = view.subtitle_line.is_some();
+    let sub_off = media_sub_off(has_sub);
     let cw = MEDIA_W;
-    let ch = MEDIA_H;
-    let t = expand_t.clamp(0.0, 1.0);
-    let r_box = media_pill_active_rect(t);
-    let rad = 18.0 + 2.0 * t;
+    let ch = media_pill_canvas_h(view.settings_open, has_sub);
+    let t = if view.settings_open {
+        1.0
+    } else {
+        expand_t.clamp(0.0, 1.0)
+    };
+    let r_box = media_pill_active_rect(t, view.settings_open, has_sub);
+    let rad = if view.settings_open { 20.0 } else { 18.0 + 2.0 * t };
 
     // Settled at compact (0.0) or expanded (1.0) -> ultra-fast cached memcpy (<0.08ms)!
-    // Mid-morph -> smooth live SDF liquid glass!
     if t <= 0.005 || t >= 0.995 {
         blit_cached_liquid_glass_panel(
             &MEDIA_GLASS_CACHE,
@@ -10821,34 +11074,39 @@ pub unsafe fn render_media_pill(
         );
     }
 
-    // Dynamic ambient album-art color tint across the glass capsule when live album art is available!
-    let accent_rgb = media.art.as_ref().map(|a| a.accent).unwrap_or([36, 156, 255]);
-    if let Some(ref art) = media.art {
-        let [ar, ag, ab] = art.accent;
-        // Soft ambient glass wash inside the pill
-        fill_rrect(
-            dst,
-            cw,
-            ch,
-            r_box[0] + 1.5,
-            r_box[1] + 1.5,
-            r_box[2] - 3.0,
-            r_box[3] - 3.0,
-            (rad - 1.5).max(8.0),
-            [ar, ag, ab, 24],
-        );
-        // Subtle tinted specular highlight along top edge
-        fill_rrect(
-            dst,
-            cw,
-            ch,
-            r_box[0] + rad,
-            r_box[1] + 1.0,
-            (r_box[2] - rad * 2.0).max(12.0),
-            1.2,
-            0.6,
-            [ar, ag, ab, 145],
-        );
+    // Dynamic ambient album-art color tint across the glass capsule when enabled
+    let accent_rgb = media
+        .art
+        .as_ref()
+        .filter(|_| view.ambient_glow)
+        .map(|a| a.accent)
+        .unwrap_or([36, 156, 255]);
+    if view.ambient_glow {
+        if let Some(ref art) = media.art {
+            let [ar, ag, ab] = art.accent;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_box[0] + 1.5,
+                r_box[1] + 1.5,
+                r_box[2] - 3.0,
+                r_box[3] - 3.0,
+                (rad - 1.5).max(8.0),
+                [ar, ag, ab, 24],
+            );
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                r_box[0] + rad,
+                r_box[1] + 1.0,
+                (r_box[2] - rad * 2.0).max(12.0),
+                1.2,
+                0.6,
+                [ar, ag, ab, 145],
+            );
+        }
     }
 
     let title = if media.title.is_empty() {
@@ -10857,10 +11115,19 @@ pub unsafe fn render_media_pill(
         &media.title
     };
 
-    if t < 0.48 {
-        // Compact Dynamic-Island Pill
+    if t < 0.48 && !view.settings_open {
+        // Compact Dynamic-Island Pill (with auto-fit thumbnail + optional live synced lyric line!)
+        let top_row_y = r_box[1] + if has_sub { 5.0 } else { 7.0 };
+        let text_x;
         if let Some(ref art) = media.art {
-            blit_bgra_rounded(
+            let (aw, ah, ay, arad) = if art.w > art.h {
+                (30.0f32, 18.0f32, top_row_y + 2.0, 5.0f32)
+            } else if art.h > art.w {
+                (17.0f32, 22.0f32, top_row_y, 5.0f32)
+            } else {
+                (22.0f32, 22.0f32, top_row_y, 6.5f32)
+            };
+            blit_bgra_rounded_rect(
                 dst,
                 cw,
                 ch,
@@ -10868,137 +11135,146 @@ pub unsafe fn render_media_pill(
                 art.w,
                 art.h,
                 r_box[0] + 8.0,
-                r_box[1] + 7.0,
-                22.0,
-                6.5,
+                ay,
+                aw,
+                ah,
+                arad,
             );
             stroke_rrect(
                 dst,
                 cw,
                 ch,
                 r_box[0] + 8.0,
-                r_box[1] + 7.0,
-                22.0,
-                22.0,
-                6.5,
+                ay,
+                aw,
+                ah,
+                arad,
                 0.75,
                 [255, 255, 255, 72],
             );
-            let max_tw = (r_box[2] - 62.0).max(40.0) as i32;
-            text.draw_clipped(
-                dst,
-                cw,
-                ch,
-                text.font_reg_11,
-                title,
-                r_box[0] as i32 + 36,
-                r_box[1] as i32 + 10,
-                max_tw,
-                [246, 249, 255, 250],
-            );
-            let eq_col = if media.playing {
-                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255]
-            } else {
-                [180, 192, 214, 180]
-            };
-            draw_live_eq_bars(
-                dst,
-                cw,
-                ch,
-                r_box[0] + r_box[2] - 16.0,
-                r_box[1] + 24.0,
-                media.playing,
-                eq_phase,
-                eq_col,
-            );
+            text_x = r_box[0] as i32 + 14 + aw.round() as i32;
         } else {
             let eq_col = if media.playing {
                 [88, 198, 255, 255]
             } else {
                 [180, 192, 214, 210]
             };
-            draw_live_eq_bars(dst, cw, ch, r_box[0] + 19.0, r_box[1] + 24.0, media.playing, eq_phase, eq_col);
+            draw_live_eq_bars(
+                dst,
+                cw,
+                ch,
+                r_box[0] + 19.0,
+                top_row_y + 17.0,
+                media.playing,
+                eq_phase,
+                eq_col,
+            );
+            text_x = r_box[0] as i32 + 34;
+        }
 
-            let max_tw = (r_box[2] - 58.0).max(40.0) as i32;
+        let max_tw = (r_box[0] + r_box[2] - 28.0 - text_x as f32).max(40.0) as i32;
+        text.draw_clipped(
+            dst,
+            cw,
+            ch,
+            text.font_reg_11,
+            title,
+            text_x,
+            top_row_y as i32 + 3,
+            max_tw,
+            [246, 249, 255, 250],
+        );
+
+        let eq_col = if media.playing {
+            [accent_rgb[0], accent_rgb[1], accent_rgb[2], 255]
+        } else {
+            [180, 192, 214, 180]
+        };
+        draw_live_eq_bars(
+            dst,
+            cw,
+            ch,
+            r_box[0] + r_box[2] - 16.0,
+            top_row_y + 17.0,
+            media.playing,
+            eq_phase,
+            eq_col,
+        );
+
+        if let Some(sub_line) = view.subtitle_line {
+            let tag = if view.subtitle_is_cc {
+                format!("CC  {sub_line}")
+            } else {
+                format!("♪ {sub_line}")
+            };
             text.draw_clipped(
                 dst,
                 cw,
                 ch,
-                text.font_reg_11,
-                title,
-                r_box[0] as i32 + 34,
-                r_box[1] as i32 + 10,
-                max_tw,
-                [246, 249, 255, 250],
+                text.font_small_10,
+                &tag,
+                r_box[0] as i32 + 12,
+                r_box[1] as i32 + 30,
+                (r_box[2] - 24.0).max(60.0) as i32,
+                [214, 232, 255, 238],
             );
-
-            let dot_col = if media.playing {
-                [52, 224, 128, 245]
+        }
+    } else {
+        // Expanded Isle-Style Now Playing Card with Auto-Fit Art, Lyrics/CC Strip & Pro Controls
+        let text_x: i32;
+        if let Some(ref art) = media.art {
+            let (ax, ay, aw, ah, arad) = if art.w > art.h {
+                // 16:9 widescreen YouTube thumbnail -> full auto-fit width, ZERO cropped text!
+                (20.0f32, 17.0f32, 56.0f32, 32.0f32, 7.0f32)
+            } else if art.h > art.w {
+                (22.0f32, 16.0f32, 26.0f32, 34.0f32, 6.5f32)
             } else {
-                [180, 192, 212, 165]
+                (20.0f32, 16.0f32, 34.0f32, 34.0f32, 8.5f32)
             };
             fill_rrect(
                 dst,
                 cw,
                 ch,
-                r_box[0] + r_box[2] - 16.0,
-                r_box[1] + 15.5,
-                5.0,
-                5.0,
-                2.5,
-                dot_col,
+                ax - 1.0,
+                ay - 1.0,
+                aw + 2.0,
+                ah + 2.0,
+                arad + 1.5,
+                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 56],
             );
-        }
-    } else {
-        // Expanded Isle-Style Now Playing Card with Live Album Art & Interactive Controls
-        if let Some(ref art) = media.art {
-            // Soft ambient halo behind album cover
-            fill_rrect(
-                dst,
-                cw,
-                ch,
-                20.0,
-                16.0,
-                34.0,
-                34.0,
-                10.5,
-                [art.accent[0], art.accent[1], art.accent[2], 58],
-            );
-            blit_bgra_rounded(dst, cw, ch, &art.bgra, art.w, art.h, 21.0, 17.0, 32.0, 8.5);
-            stroke_rrect(dst, cw, ch, 21.0, 17.0, 32.0, 32.0, 8.5, 0.8, [255, 255, 255, 76]);
+            blit_bgra_rounded_rect(dst, cw, ch, &art.bgra, art.w, art.h, ax, ay, aw, ah, arad);
+            stroke_rrect(dst, cw, ch, ax, ay, aw, ah, arad, 0.8, [255, 255, 255, 76]);
+            text_x = (ax + aw + 9.0).round() as i32;
         } else {
-            // Fallback glowing equalizer badge
-            fill_rrect(dst, cw, ch, 22.0, 18.0, 30.0, 30.0, 9.0, [10, 132, 255, 86]);
-            fill_rrect(dst, cw, ch, 27.0, 18.0, 20.0, 1.0, 0.5, [156, 224, 255, 160]);
+            fill_rrect(dst, cw, ch, 20.0, 17.0, 32.0, 32.0, 9.0, [10, 132, 255, 86]);
+            fill_rrect(dst, cw, ch, 26.0, 17.0, 20.0, 1.0, 0.5, [156, 224, 255, 160]);
             draw_live_eq_bars(
                 dst,
                 cw,
                 ch,
-                37.0,
-                39.0,
+                36.0,
+                38.0,
                 media.playing,
                 eq_phase,
                 [236, 248, 255, 255],
             );
+            text_x = 61;
         }
 
+        let max_title_w = (292 - text_x).max(60);
         text.draw_clipped(
             dst,
             cw,
             ch,
             text.font_semi_12,
             title,
-            60,
-            18,
-            216,
+            text_x,
+            17,
+            max_title_w,
             [248, 250, 255, 255],
         );
         let sub = if media.artist.is_empty() {
-            if media.playing {
-                "Playing"
-            } else {
-                "Paused"
-            }
+            if media.playing { "Playing" } else { "Paused" }
         } else {
             &media.artist
         };
@@ -11008,9 +11284,9 @@ pub unsafe fn render_media_pill(
             ch,
             text.font_small_10,
             sub,
-            60,
-            35,
-            216,
+            text_x,
+            34,
+            max_title_w,
             [176, 192, 218, 220],
         );
 
@@ -11026,13 +11302,45 @@ pub unsafe fn render_media_pill(
         draw_segment(dst, cw, ch, dcx - 3.2, dcy - 3.2, dcx + 3.2, dcy + 3.2, 0.85, xcol);
         draw_segment(dst, cw, ch, dcx + 3.2, dcy - 3.2, dcx - 3.2, dcy + 3.2, 0.85, xcol);
 
-        // Interactive Timeline Scrubber (`1:24  ━━━━━━━●────────  3:42`)
+        // Optional Live Synced Lyrics or Live [CC] Caption Strip
+        if let Some(sub_line) = view.subtitle_line {
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                20.0,
+                53.0,
+                298.0,
+                16.0,
+                6.0,
+                [accent_rgb[0], accent_rgb[1], accent_rgb[2], 32],
+            );
+            let label = if view.subtitle_is_cc {
+                format!("CC  {sub_line}")
+            } else {
+                format!("♪ {sub_line}")
+            };
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &label,
+                26,
+                54,
+                286,
+                [238, 246, 255, 245],
+            );
+        }
+
+        // Interactive Timeline Scrubber (`0:07  ━━━━━━━━●──────────  15:22`)
         if media.duration_ms > 0 {
             let cur_ms = seek_override_ms.unwrap_or_else(|| media.live_position_ms());
             let frac = (cur_ms as f32 / media.duration_ms as f32).clamp(0.0, 1.0);
             let cur_lbl = format_media_time(cur_ms);
             let dur_lbl = format_media_time(media.duration_ms);
-            text.draw(dst, cw, ch, text.font_small_10, &cur_lbl, 22, 56, [196, 208, 228, 220]);
+            let ty_txt = 56 + sub_off as i32;
+            text.draw(dst, cw, ch, text.font_small_10, &cur_lbl, 22, ty_txt, [196, 208, 228, 220]);
             let (dw, _) = text.measure(text.font_small_10, &dur_lbl);
             text.draw(
                 dst,
@@ -11040,14 +11348,14 @@ pub unsafe fn render_media_pill(
                 ch,
                 text.font_small_10,
                 &dur_lbl,
-                (302 - dw).max(268),
-                56,
+                (318 - dw).max(284),
+                ty_txt,
                 [172, 184, 206, 205],
             );
 
             let tx = 58.0f32;
-            let ty = 60.0f32;
-            let tw = 208.0f32;
+            let ty = 60.0 + sub_off;
+            let tw = 224.0f32;
             let active_seek = hover == MediaPillHit::SeekBar || seek_override_ms.is_some();
             fill_rrect(dst, cw, ch, tx, ty, tw, 4.5, 2.25, [255, 255, 255, 28]);
             let fw = (tw * frac).max(if frac > 0.005 { 4.5 } else { 0.0 });
@@ -11078,12 +11386,59 @@ pub unsafe fn render_media_pill(
                 [248, 252, 255, 255],
             );
         } else {
-            // Live stream / unknown duration hairline
-            fill_rrect(dst, cw, ch, 22.0, 62.0, 280.0, 1.0, 0.5, [255, 255, 255, 20]);
+            fill_rrect(dst, cw, ch, 22.0, 62.0 + sub_off, 296.0, 1.0, 0.5, [255, 255, 255, 20]);
         }
 
+        // Bottom-left PiP icon button
+        let rpip = media_pip_rect(has_sub);
+        let pip_bg = if view.pip_active {
+            [10, 132, 255, 190]
+        } else if hover == MediaPillHit::PipBtn {
+            [255, 255, 255, 34]
+        } else {
+            [255, 255, 255, 14]
+        };
+        fill_rrect(dst, cw, ch, rpip[0], rpip[1], rpip[2], rpip[3], 7.0, pip_bg);
+        let pip_ic = if view.pip_active || hover == MediaPillHit::PipBtn {
+            [255, 255, 255, 250]
+        } else if view.bridge_connected {
+            [212, 224, 242, 225]
+        } else {
+            [156, 170, 194, 155]
+        };
+        draw_pip_icon(dst, cw, ch, rpip[0] + rpip[2] * 0.5, rpip[1] + rpip[3] * 0.5, pip_ic);
+
+        // Bottom-left [CC] badge button (lights up blue when captions are ON!)
+        let rcc = media_cc_rect(has_sub);
+        let cc_bg = if view.cc_on {
+            [10, 132, 255, 195]
+        } else if hover == MediaPillHit::CcBtn {
+            [255, 255, 255, 34]
+        } else {
+            [255, 255, 255, 14]
+        };
+        fill_rrect(dst, cw, ch, rcc[0], rcc[1], rcc[2], rcc[3], 7.0, cc_bg);
+        let cc_fg = if view.cc_on || hover == MediaPillHit::CcBtn {
+            [255, 255, 255, 255]
+        } else if view.cc_available {
+            [216, 228, 246, 225]
+        } else {
+            [144, 158, 182, 135]
+        };
+        let (ccw, _) = text.measure(text.font_small_10, "CC");
+        text.draw(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            "CC",
+            (rcc[0] + (rcc[2] - ccw as f32) * 0.5).round() as i32,
+            rcc[1] as i32 + 5,
+            cc_fg,
+        );
+
         // Prev (`⏮`)
-        let rprev = media_prev_rect();
+        let rprev = media_prev_rect(has_sub);
         fill_rrect(
             dst,
             cw,
@@ -11104,7 +11459,7 @@ pub unsafe fn render_media_pill(
         draw_segment(dst, cw, ch, px_c + 4.2, py_c - 4.0, px_c + 4.2, py_c + 4.0, 1.0, ic);
 
         // Play / Pause (`⏯`)
-        let rplay = media_play_rect();
+        let rplay = media_play_rect(has_sub);
         fill_rrect(
             dst,
             cw,
@@ -11132,7 +11487,7 @@ pub unsafe fn render_media_pill(
         }
 
         // Next (`⏭`)
-        let rnext = media_next_rect();
+        let rnext = media_next_rect(has_sub);
         fill_rrect(
             dst,
             cw,
@@ -11150,6 +11505,383 @@ pub unsafe fn render_media_pill(
         draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c - 4.0, 1.0, ic);
         draw_segment(dst, cw, ch, nx_c + 2.6, ny_c, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
         draw_segment(dst, cw, ch, nx_c - 4.2, ny_c - 4.0, nx_c - 4.2, ny_c + 4.0, 1.0, ic);
+
+        // Bottom-right Speed pill (`1x` / `2.5x` / `3.5x`)
+        let rspd = media_speed_badge_rect(has_sub);
+        let custom_spd = (view.speed_rate - 1.0).abs() > 0.02;
+        let spd_bg = if custom_spd {
+            [10, 132, 255, 190]
+        } else if hover == MediaPillHit::SpeedBadge {
+            [255, 255, 255, 34]
+        } else {
+            [255, 255, 255, 14]
+        };
+        fill_rrect(dst, cw, ch, rspd[0], rspd[1], rspd[2], rspd[3], 7.0, spd_bg);
+        let spd_lbl = format_speed_short(view.speed_rate);
+        let (spw, _) = text.measure(text.font_small_10, &spd_lbl);
+        text.draw(
+            dst,
+            cw,
+            ch,
+            text.font_small_10,
+            &spd_lbl,
+            (rspd[0] + (rspd[2] - spw as f32) * 0.5).round() as i32,
+            rspd[1] as i32 + 5,
+            if custom_spd || hover == MediaPillHit::SpeedBadge {
+                [255, 255, 255, 255]
+            } else {
+                [214, 226, 245, 220]
+            },
+        );
+
+        // Bottom-right Gear (`⚙`) Media Pill Settings Button
+        let rgear = media_settings_rect(has_sub);
+        let gear_bg = if view.settings_open {
+            [10, 132, 255, 205]
+        } else if hover == MediaPillHit::SettingsBtn {
+            [255, 255, 255, 36]
+        } else {
+            [255, 255, 255, 14]
+        };
+        fill_rrect(dst, cw, ch, rgear[0], rgear[1], rgear[2], rgear[3], 7.0, gear_bg);
+        let gear_ic = if view.settings_open || hover == MediaPillHit::SettingsBtn {
+            [255, 255, 255, 255]
+        } else {
+            [212, 224, 242, 220]
+        };
+        draw_gear_icon(dst, cw, ch, rgear[0] + rgear[2] * 0.5, rgear[1] + rgear[3] * 0.5, gear_ic);
+
+        // =====================================================================
+        // Expanded `⚙` Media Pill Settings & Pro Controls Drawer
+        // =====================================================================
+        if view.settings_open {
+            let y0 = media_drawer_y0(has_sub);
+            fill_rrect(dst, cw, ch, 20.0, y0, 298.0, 1.0, 0.5, [255, 255, 255, 24]);
+
+            // 1. Playback Speed Header + Current Value + Max Limit Cycle (`Max 3.0x` -> `5.0x`)
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                "Playback Speed",
+                20,
+                y0 as i32 + 6,
+                [230, 238, 252, 240],
+            );
+            let cur_spd_txt = format!("{:.2}x", view.speed_rate);
+            let (csw, _) = text.measure(text.font_semi_12, &cur_spd_txt);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_semi_12,
+                &cur_spd_txt,
+                (244 - csw).max(145),
+                y0 as i32 + 6,
+                [128, 204, 255, 255],
+            );
+
+            let rmax = media_speed_max_rect(has_sub);
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rmax[0],
+                rmax[1],
+                rmax[2],
+                rmax[3],
+                6.5,
+                if hover == MediaPillHit::SpeedMaxCycle {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 16]
+                },
+            );
+            let max_lbl = format!("Max {:.0}x", view.speed_max);
+            let (mlw, _) = text.measure(text.font_small_10, &max_lbl);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &max_lbl,
+                (rmax[0] + (rmax[2] - mlw as f32) * 0.5).round() as i32,
+                rmax[1] as i32 + 3,
+                [214, 228, 248, 235],
+            );
+
+            // 2. Speed Slider Row (`[-]`  ━━━━━━●──────  `[+]`)
+            let rmin = media_speed_minus_rect(has_sub);
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rmin[0],
+                rmin[1],
+                rmin[2],
+                rmin[3],
+                7.0,
+                if hover == MediaPillHit::SpeedMinus { [255, 255, 255, 36] } else { [255, 255, 255, 16] },
+            );
+            fill_rrect(dst, cw, ch, rmin[0] + 7.5, rmin[1] + 10.2, 9.0, 1.6, 0.8, [240, 246, 255, 245]);
+
+            let rpls = media_speed_plus_rect(has_sub);
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rpls[0],
+                rpls[1],
+                rpls[2],
+                rpls[3],
+                7.0,
+                if hover == MediaPillHit::SpeedPlus { [255, 255, 255, 36] } else { [255, 255, 255, 16] },
+            );
+            fill_rrect(dst, cw, ch, rpls[0] + 7.5, rpls[1] + 10.2, 9.0, 1.6, 0.8, [240, 246, 255, 245]);
+            fill_rrect(dst, cw, ch, rpls[0] + 11.2, rpls[1] + 6.5, 1.6, 9.0, 0.8, [240, 246, 255, 245]);
+
+            let stx = 54.0f32;
+            let sty = y0 + 38.0;
+            let stw = 230.0f32;
+            let sfrac = ((view.speed_rate - 0.5) / (view.speed_max.max(1.0) - 0.5)).clamp(0.0, 1.0);
+            fill_rrect(dst, cw, ch, stx, sty, stw, 4.5, 2.25, [255, 255, 255, 28]);
+            let sfw = (stw * sfrac).max(4.5);
+            fill_rrect(dst, cw, ch, stx, sty, sfw, 4.5, 2.25, [34, 154, 255, 245]);
+            let skx = stx + stw * sfrac;
+            let skr = if view.speed_dragging || hover == MediaPillHit::SpeedSlider { 5.8 } else { 4.8 };
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                skx - skr,
+                sty + 2.25 - skr,
+                skr * 2.0,
+                skr * 2.0,
+                skr,
+                [250, 252, 255, 255],
+            );
+
+            // 3. Quick Speed Preset Chips (`1.0` | `1.25` | `1.5` | `2.0` | `3.0` / `5.0`)
+            let presets = media_speed_presets(view.speed_max);
+            for (idx, &val) in presets.iter().enumerate() {
+                let rp = media_speed_preset_rect(idx as u8, has_sub);
+                let active = (view.speed_rate - val).abs() < 0.03;
+                let hov = hover == MediaPillHit::SpeedPreset(idx as u8);
+                let bg = if active {
+                    [10, 132, 255, 210]
+                } else if hov {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 14]
+                };
+                fill_rrect(dst, cw, ch, rp[0], rp[1], rp[2], rp[3], 7.0, bg);
+                let lbl = format_speed_short(val);
+                let (lw, _) = text.measure(text.font_small_10, &lbl);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    &lbl,
+                    (rp[0] + (rp[2] - lw as f32) * 0.5).round() as i32,
+                    rp[1] as i32 + 4,
+                    if active || hov { [255, 255, 255, 255] } else { [214, 226, 244, 225] },
+                );
+            }
+
+            // 4. Video Quick Controls (`[CC]` | `[Quality]` | `[PiP]`)
+            let vid_items = [
+                (
+                    MediaPillHit::DrawerCc,
+                    if view.cc_on {
+                        "CC: On".to_string()
+                    } else if view.cc_available {
+                        "CC: Off".to_string()
+                    } else {
+                        "CC".to_string()
+                    },
+                    view.cc_on,
+                ),
+                (
+                    MediaPillHit::DrawerQuality,
+                    format!("HD: {}", view.quality_label),
+                    view.bridge_connected && view.quality_label != "Auto",
+                ),
+                (
+                    MediaPillHit::DrawerPip,
+                    if view.pip_active {
+                        "PiP: On".to_string()
+                    } else {
+                        "Pop-out PiP".to_string()
+                    },
+                    view.pip_active,
+                ),
+            ];
+            for (idx, (hit_id, lbl, active)) in vid_items.iter().enumerate() {
+                let rv = media_drawer_vid_rect(idx as u8, has_sub);
+                let hov = hover == *hit_id;
+                let bg = if *active {
+                    [10, 132, 255, 200]
+                } else if hov {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 15]
+                };
+                fill_rrect(dst, cw, ch, rv[0], rv[1], rv[2], rv[3], 7.5, bg);
+                let (lw, _) = text.measure(text.font_small_10, lbl);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    (rv[0] + (rv[2] - lw as f32) * 0.5).round() as i32,
+                    rv[1] as i32 + 5,
+                    if *active || hov { [255, 255, 255, 255] } else { [218, 228, 246, 230] },
+                );
+            }
+
+            // Divider before preferences
+            fill_rrect(dst, cw, ch, 20.0, y0 + 116.0, 298.0, 1.0, 0.5, [255, 255, 255, 20]);
+
+            // 5. Lyrics Mode (`Off` | `Auto` | `Always`)
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_reg_11,
+                "Live Synced Lyrics",
+                20,
+                y0 as i32 + 126,
+                [230, 238, 252, 235],
+            );
+            for (idx, lbl) in ["Off", "Auto", "Always"].iter().enumerate() {
+                let rs = media_lyrics_seg_rect(idx as u8, has_sub);
+                let active = view.lyrics_mode == idx as u8;
+                let hov = hover == MediaPillHit::LyricsMode(idx as u8);
+                let bg = if active {
+                    [10, 132, 255, 205]
+                } else if hov {
+                    [255, 255, 255, 32]
+                } else {
+                    [255, 255, 255, 14]
+                };
+                fill_rrect(dst, cw, ch, rs[0], rs[1], rs[2], rs[3], 6.5, bg);
+                let (lw, _) = text.measure(text.font_small_10, lbl);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    (rs[0] + (rs[2] - lw as f32) * 0.5).round() as i32,
+                    rs[1] as i32 + 4,
+                    if active || hov { [255, 255, 255, 255] } else { [200, 214, 236, 220] },
+                );
+            }
+
+            // 6. Toggle Preferences Rows
+            let pref_rows = [
+                ("Auto PiP on Minimize", view.auto_pip, MediaPillHit::ToggleAutoPip),
+                ("Ambient Album Glow", view.ambient_glow, MediaPillHit::ToggleAmbientGlow),
+                ("Click Pill Opens Source", view.click_focus, MediaPillHit::ToggleClickFocus),
+                ("Always Show Media Pill", view.always_show, MediaPillHit::ToggleAlwaysShow),
+            ];
+            for (row_idx, (label, is_on, hit_id)) in pref_rows.iter().enumerate() {
+                let rt = media_pref_toggle_rect(row_idx as u8, has_sub);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_reg_11,
+                    label,
+                    20,
+                    rt[1] as i32 + 3,
+                    [224, 234, 248, 230],
+                );
+                let hov = hover == *hit_id;
+                let bg = if *is_on {
+                    if hov { [36, 156, 255, 240] } else { [10, 132, 255, 205] }
+                } else if hov {
+                    [255, 255, 255, 34]
+                } else {
+                    [255, 255, 255, 16]
+                };
+                fill_rrect(dst, cw, ch, rt[0], rt[1], rt[2], rt[3], 10.5, bg);
+                let lbl = if *is_on { "On" } else { "Off" };
+                let (lw, _) = text.measure(text.font_small_10, lbl);
+                text.draw(
+                    dst,
+                    cw,
+                    ch,
+                    text.font_small_10,
+                    lbl,
+                    (rt[0] + (rt[2] - lw as f32) * 0.5).round() as i32,
+                    rt[1] as i32 + 4,
+                    if *is_on { [255, 255, 255, 255] } else { [196, 210, 232, 215] },
+                );
+            }
+
+            // 7. Browser Bridge Connection Status + 1-Click Extension Setup
+            let rbr = media_bridge_setup_rect(has_sub);
+            let dot_col = if view.bridge_connected {
+                [56, 224, 132, 255]
+            } else {
+                [160, 176, 204, 170]
+            };
+            fill_rrect(dst, cw, ch, 21.0, rbr[1] + 7.5, 7.0, 7.0, 3.5, dot_col);
+            let br_txt = if view.bridge_connected {
+                "Browser Bridge Connected"
+            } else {
+                "Browser Bridge (PiP/CC/5x)"
+            };
+            text.draw_clipped(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                br_txt,
+                33,
+                rbr[1] as i32 + 4,
+                186,
+                if view.bridge_connected { [164, 242, 198, 240] } else { [186, 200, 222, 210] },
+            );
+            let br_hov = hover == MediaPillHit::SetupBridge;
+            fill_rrect(
+                dst,
+                cw,
+                ch,
+                rbr[0],
+                rbr[1],
+                rbr[2],
+                rbr[3],
+                7.0,
+                if br_hov {
+                    [34, 154, 255, 225]
+                } else if view.bridge_connected {
+                    [255, 255, 255, 16]
+                } else {
+                    [10, 132, 255, 165]
+                },
+            );
+            let btn_lbl = if view.bridge_connected {
+                "Bridge Folder"
+            } else {
+                "Setup Extension"
+            };
+            let (blw, _) = text.measure(text.font_small_10, btn_lbl);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                btn_lbl,
+                (rbr[0] + (rbr[2] - blw as f32) * 0.5).round() as i32,
+                rbr[1] as i32 + 4,
+                [255, 255, 255, 245],
+            );
+        }
     }
 }
 

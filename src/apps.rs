@@ -2358,6 +2358,12 @@ pub struct DockSettings {
     pub glass_theme: u8,           // 0=Obsidian, 1=Midnight, 2=Emerald, 3=Frosted Graphite, 4=Windows Accent
     pub monitor_mode: u8,          // 0=Primary, 1=Follow Cursor, 2+=Fixed Monitor (idx = mode - 2)
     pub tray_drives_expanded: bool, // Remember More/Less state for Drives strip in Hidden Icons (`^`)
+    pub media_lyrics_mode: u8,     // 0=Off, 1=Auto (Songs), 2=Always On
+    pub media_auto_pip: bool,      // Auto Picture-in-Picture when minimizing playing video
+    pub media_speed_max_x10: u8,   // Max playback speed x10 (20=2.0x, 30=3.0x default, 40=4.0x, 50=5.0x)
+    pub media_ambient_glow: bool,  // Album-art ambient color tint on Floating Media Pill
+    pub media_click_focus: bool,   // Clicking Floating Media Pill jumps to running media app/tab
+    pub media_always_show: bool,   // Keep Media Pill visible even while viewing source window
 }
 
 impl Default for DockSettings {
@@ -2389,6 +2395,12 @@ impl Default for DockSettings {
             glass_theme: 0,
             monitor_mode: 0,
             tray_drives_expanded: false,
+            media_lyrics_mode: 1,
+            media_auto_pip: true,
+            media_speed_max_x10: 30,
+            media_ambient_glow: true,
+            media_click_focus: true,
+            media_always_show: false,
         }
     }
 }
@@ -2479,6 +2491,26 @@ pub fn load_dock_settings() -> DockSettings {
                     }
                 } else if let Some(val) = line.strip_prefix("tray_drives_expanded=") {
                     s.tray_drives_expanded = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("media_lyrics_mode=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if n <= 2 {
+                            s.media_lyrics_mode = n;
+                        }
+                    }
+                } else if let Some(val) = line.strip_prefix("media_auto_pip=") {
+                    s.media_auto_pip = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("media_speed_max_x10=") {
+                    if let Ok(n) = val.trim().parse::<u8>() {
+                        if matches!(n, 20 | 30 | 40 | 50) {
+                            s.media_speed_max_x10 = n;
+                        }
+                    }
+                } else if let Some(val) = line.strip_prefix("media_ambient_glow=") {
+                    s.media_ambient_glow = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("media_click_focus=") {
+                    s.media_click_focus = parse_bool_pref(val);
+                } else if let Some(val) = line.strip_prefix("media_always_show=") {
+                    s.media_always_show = parse_bool_pref(val);
                 }
             }
         }
@@ -2495,7 +2527,7 @@ pub fn save_dock_settings(s: &DockSettings) {
         let _ = std::fs::write(
             path,
             format!(
-                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\ntray_drives_expanded={}\n",
+                "auto_hide_dock={}\ndock_size_pct={}\nshow_pin_tab={}\ncustom_calendar={}\nclock_24h={}\nclock_show_seconds={}\nclock_show_day={}\nclock_show_year={}\nclock_date_fmt={}\nfocus_auto_dnd={}\nreminder_popups={}\nreminder_chime={}\nreminder_pos={}\nreminder_snooze_mins={}\nfloating_media_pill={}\nshow_corner_clock={}\nopt_eco_mode={}\nopt_timer_throttle={}\nopt_trim_ram={}\nopt_auto_restore={}\nopt_clean_temp={}\nopt_auto_eco_battery={}\nopt_auto_boost_fullscreen={}\nglass_theme={}\nmonitor_mode={}\ntray_drives_expanded={}\nmedia_lyrics_mode={}\nmedia_auto_pip={}\nmedia_speed_max_x10={}\nmedia_ambient_glow={}\nmedia_click_focus={}\nmedia_always_show={}\n",
                 b(s.auto_hide_dock),
                 s.dock_size_pct,
                 b(s.show_pin_tab),
@@ -2522,9 +2554,107 @@ pub fn save_dock_settings(s: &DockSettings) {
                 s.glass_theme.min(4),
                 s.monitor_mode.min(17),
                 b(s.tray_drives_expanded),
+                s.media_lyrics_mode.min(2),
+                b(s.media_auto_pip),
+                s.media_speed_max_x10,
+                b(s.media_ambient_glow),
+                b(s.media_click_focus),
+                b(s.media_always_show),
             ),
         );
     }
+}
+
+/// Finds, restores (if minimized), and brings to the foreground the top-level window matching the
+/// currently playing SMTC `source_app` (e.g. Chrome, Edge, Spotify, VLC) and `media_title`.
+pub fn focus_media_source_window(source_app: &str, media_title: &str) -> bool {
+    struct MatchCtx {
+        src_lower: String,
+        title_needle: String,
+        best_hwnd: HWND,
+        best_score: i32,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut MatchCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let title = get_window_title(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        let exe_stem = get_exe_path(hwnd)
+            .and_then(|p| {
+                Path::new(&p)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        if exe_stem.is_empty() || exe_stem == "lucent-rust" {
+            return 1;
+        }
+
+        let mut score = 0i32;
+        let src = &ctx.src_lower;
+        if !src.is_empty() {
+            let browser_match = (src.contains("chrome") && exe_stem == "chrome")
+                || (src.contains("edge") && exe_stem == "msedge")
+                || (src.contains("brave") && exe_stem == "brave")
+                || (src.contains("firefox") && exe_stem == "firefox")
+                || (src.contains("opera") && exe_stem == "opera")
+                || (src.contains("vivaldi") && exe_stem == "vivaldi")
+                || (src.contains("arc") && exe_stem == "arc")
+                || (src.contains("zen") && exe_stem == "zen");
+            if browser_match || exe_stem == *src {
+                score += 60;
+            } else if src.contains(&exe_stem) || exe_stem.contains(src.as_str()) {
+                score += 45;
+            } else if src.contains("spotify") && exe_stem.contains("spotify") {
+                score += 60;
+            }
+        }
+
+        let title_low = title.to_ascii_lowercase();
+        if !ctx.title_needle.is_empty() && title_low.contains(&ctx.title_needle) {
+            score += 100;
+        }
+
+        if score > ctx.best_score {
+            ctx.best_score = score;
+            ctx.best_hwnd = hwnd;
+        }
+        1
+    }
+
+    let needle: String = media_title
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(14)
+        .collect();
+    let mut ctx = MatchCtx {
+        src_lower: source_app.trim().to_ascii_lowercase(),
+        title_needle: needle,
+        best_hwnd: null_mut(),
+        best_score: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut MatchCtx as LPARAM);
+        if !ctx.best_hwnd.is_null() && IsWindow(ctx.best_hwnd) != 0 {
+            if IsIconic(ctx.best_hwnd) != 0 {
+                ShowWindowAsync(ctx.best_hwnd, SW_RESTORE);
+            }
+            SwitchToThisWindow(ctx.best_hwnd, 1);
+            SetForegroundWindow(ctx.best_hwnd);
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

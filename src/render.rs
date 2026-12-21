@@ -6611,7 +6611,7 @@ pub unsafe fn render_control_popup(
 // ============================================================================
 
 pub const CAL_W: i32 = 356;
-pub const CAL_H: i32 = 598;
+pub const CAL_H: i32 = 590;
 const CAL_PAD: i32 = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -6789,8 +6789,8 @@ fn cal_focus_reset_rect() -> [f32; 4] {
     [268.0, 492.0, 54.0, 22.0]
 }
 fn cal_tool_rect(idx: usize) -> [f32; 4] {
-    // 3 equal sleek symbol-only quick-utility tiles across x = 24..332 (`3*98 + 2*7 = 308`)
-    [24.0 + (idx as f32) * 105.0, 532.0, 98.0, 30.0]
+    // 3 compact centered symbol-only icon buttons (`42x26`, 10px gap -> 146px total centered in 356px)
+    [105.0 + (idx as f32) * 52.0, 531.0, 42.0, 26.0]
 }
 fn cal_calc_key_rect(idx: usize) -> [f32; 4] {
     let col = (idx % 4) as f32;
@@ -8309,52 +8309,52 @@ pub unsafe fn render_calendar_popup(
                     tr[1],
                     tr[2],
                     tr[3],
-                    10.0,
-                    if thov { [255, 255, 255, 32] } else { [255, 255, 255, 14] },
+                    9.0,
+                    if thov { [255, 255, 255, 34] } else { [255, 255, 255, 14] },
                 );
                 fill_rrect(
                     dst,
                     cw,
                     ch,
-                    tr[0] + 10.0,
+                    tr[0] + 8.0,
                     tr[1],
-                    tr[2] - 20.0,
+                    tr[2] - 16.0,
                     1.0,
                     0.5,
-                    [255, 255, 255, if thov { 54 } else { 26 }],
+                    [255, 255, 255, if thov { 54 } else { 24 }],
                 );
                 let tcx = tr[0] + tr[2] * 0.5;
                 let tcy = tr[1] + tr[3] * 0.5;
                 let col = if thov { [250, 252, 255, 255] } else { [214, 224, 242, 225] };
                 match idx {
                     0 => {
-                        // Crisp vector Calculator symbol (body + screen + 2x2 buttons)
-                        stroke_rrect(dst, cw, ch, tcx - 5.5, tcy - 7.0, 11.0, 14.0, 2.2, 0.9, col);
-                        fill_rrect(dst, cw, ch, tcx - 3.3, tcy - 5.0, 6.6, 2.6, 0.8, [92, 198, 255, 235]);
-                        fill_rrect(dst, cw, ch, tcx - 3.2, tcy - 0.5, 2.2, 2.0, 0.6, col);
-                        fill_rrect(dst, cw, ch, tcx + 1.0, tcy - 0.5, 2.2, 2.0, 0.6, col);
-                        fill_rrect(dst, cw, ch, tcx - 3.2, tcy + 2.8, 2.2, 2.0, 0.6, col);
-                        fill_rrect(dst, cw, ch, tcx + 1.0, tcy + 2.8, 2.2, 2.0, 0.6, [92, 198, 255, 235]);
+                        // Crisp compact vector Calculator symbol
+                        stroke_rrect(dst, cw, ch, tcx - 4.8, tcy - 6.0, 9.6, 12.0, 2.0, 0.85, col);
+                        fill_rrect(dst, cw, ch, tcx - 2.8, tcy - 4.2, 5.6, 2.2, 0.6, [92, 198, 255, 235]);
+                        fill_rrect(dst, cw, ch, tcx - 2.7, tcy - 0.4, 1.8, 1.7, 0.5, col);
+                        fill_rrect(dst, cw, ch, tcx + 0.9, tcy - 0.4, 1.8, 1.7, 0.5, col);
+                        fill_rrect(dst, cw, ch, tcx - 2.7, tcy + 2.4, 1.8, 1.7, 0.5, col);
+                        fill_rrect(dst, cw, ch, tcx + 0.9, tcy + 2.4, 1.8, 1.7, 0.5, [92, 198, 255, 235]);
                     }
                     1 => {
-                        // Crisp vector Eyedropper / Pipette symbol
-                        draw_segment(dst, cw, ch, tcx - 5.2, tcy + 5.2, tcx + 1.4, tcy - 1.4, 1.15, col);
-                        draw_segment(dst, cw, ch, tcx - 5.8, tcy + 5.8, tcx - 3.6, tcy + 3.6, 0.75, [255, 190, 82, 245]);
-                        draw_segment(dst, cw, ch, tcx - 0.4, tcy - 3.2, tcx + 3.2, tcy + 0.4, 1.1, col);
-                        draw_segment(dst, cw, ch, tcx + 1.4, tcy - 1.4, tcx + 4.8, tcy - 4.8, 1.9, [132, 212, 255, 245]);
+                        // Crisp compact vector Eyedropper / Pipette symbol
+                        draw_segment(dst, cw, ch, tcx - 4.4, tcy + 4.4, tcx + 1.2, tcy - 1.2, 1.05, col);
+                        draw_segment(dst, cw, ch, tcx - 5.0, tcy + 5.0, tcx - 3.0, tcy + 3.0, 0.7, [255, 190, 82, 245]);
+                        draw_segment(dst, cw, ch, tcx - 0.3, tcy - 2.7, tcx + 2.7, tcy + 0.3, 1.0, col);
+                        draw_segment(dst, cw, ch, tcx + 1.2, tcy - 1.2, tcx + 4.1, tcy - 4.1, 1.7, [132, 212, 255, 245]);
                     }
                     _ => {
-                        // Crisp vector Quick Snip / Region Crop symbol
-                        draw_segment(dst, cw, ch, tcx - 6.0, tcy - 5.2, tcx - 2.2, tcy - 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx - 6.0, tcy - 5.2, tcx - 6.0, tcy - 1.4, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx + 2.2, tcy - 5.2, tcx + 6.0, tcy - 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx + 6.0, tcy - 5.2, tcx + 6.0, tcy - 1.4, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx - 6.0, tcy + 5.2, tcx - 2.2, tcy + 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx - 6.0, tcy + 1.4, tcx - 6.0, tcy + 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx + 2.2, tcy + 5.2, tcx + 6.0, tcy + 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx + 6.0, tcy + 1.4, tcx + 6.0, tcy + 5.2, 0.95, col);
-                        draw_segment(dst, cw, ch, tcx - 2.2, tcy, tcx + 2.2, tcy, 0.85, [92, 198, 255, 235]);
-                        draw_segment(dst, cw, ch, tcx, tcy - 2.2, tcx, tcy + 2.2, 0.85, [92, 198, 255, 235]);
+                        // Crisp compact vector Quick Snip / Region Crop symbol
+                        draw_segment(dst, cw, ch, tcx - 5.2, tcy - 4.4, tcx - 1.9, tcy - 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx - 5.2, tcy - 4.4, tcx - 5.2, tcy - 1.2, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx + 1.9, tcy - 4.4, tcx + 5.2, tcy - 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx + 5.2, tcy - 4.4, tcx + 5.2, tcy - 1.2, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx - 5.2, tcy + 4.4, tcx - 1.9, tcy + 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx - 5.2, tcy + 1.2, tcx - 5.2, tcy + 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx + 1.9, tcy + 4.4, tcx + 5.2, tcy + 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx + 5.2, tcy + 1.2, tcx + 5.2, tcy + 4.4, 0.88, col);
+                        draw_segment(dst, cw, ch, tcx - 1.9, tcy, tcx + 1.9, tcy, 0.8, [92, 198, 255, 235]);
+                        draw_segment(dst, cw, ch, tcx, tcy - 1.9, tcx, tcy + 1.9, 0.8, [92, 198, 255, 235]);
                     }
                 }
             }
@@ -8391,7 +8391,7 @@ pub unsafe fn render_calendar_popup(
                     text.font_small_10,
                     h,
                     cw as f32 * 0.5,
-                    568,
+                    562,
                     [174, 192, 222, 220],
                 );
             }

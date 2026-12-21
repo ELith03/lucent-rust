@@ -404,6 +404,7 @@ pub struct TextPainter {
     pub font_semi_12: HFONT,
     pub font_reg_11: HFONT,
     pub font_small_10: HFONT,
+    pub font_micro_8: HFONT,
 }
 
 impl TextPainter {
@@ -470,6 +471,7 @@ impl TextPainter {
         let font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
         let font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
         let font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
+        let font_micro_8 = Self::make_font("Segoe UI Variable Small", sh(8), FW_NORMAL);
         let old_font = SelectObject(dc, font_small_10 as _);
 
         Self {
@@ -489,6 +491,7 @@ impl TextPainter {
             font_semi_12,
             font_reg_11,
             font_small_10,
+            font_micro_8,
         }
     }
 
@@ -517,6 +520,7 @@ impl TextPainter {
         DeleteObject(self.font_semi_12 as _);
         DeleteObject(self.font_reg_11 as _);
         DeleteObject(self.font_small_10 as _);
+        DeleteObject(self.font_micro_8 as _);
         if !self.bmp.is_null() {
             DeleteObject(self.bmp as _);
             self.bmp = null_mut();
@@ -553,6 +557,7 @@ impl TextPainter {
         self.font_semi_12 = Self::make_font("Segoe UI Variable Text", sh(12), FW_NORMAL);
         self.font_reg_11 = Self::make_font("Segoe UI Variable Text", sh(11), FW_NORMAL);
         self.font_small_10 = Self::make_font("Segoe UI Variable Small", sh(10), FW_NORMAL);
+        self.font_micro_8 = Self::make_font("Segoe UI Variable Small", sh(8), FW_NORMAL);
         self.old_font = SelectObject(self.dc, self.font_small_10 as _);
     }
 
@@ -10633,6 +10638,8 @@ pub struct MediaPillView<'a> {
     pub quality_raw: &'a str,
     pub quality_label: &'a str,
     pub quality_options: &'a [String],
+    pub quality_option_labels: &'a [String],
+    pub quality_switching: bool,
     pub pip_active: bool,
 }
 
@@ -10656,6 +10663,8 @@ impl Default for MediaPillView<'_> {
             quality_raw: "auto",
             quality_label: "Auto",
             quality_options: &[],
+            quality_option_labels: &[],
+            quality_switching: false,
             pip_active: false,
         }
     }
@@ -10729,25 +10738,25 @@ fn media_pip_rect(has_sub: bool) -> [f32; 4] {
     [20.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
 }
 fn media_cc_rect(has_sub: bool) -> [f32; 4] {
-    [47.0, 80.0 + media_sub_off(has_sub), 25.0, 24.0]
+    [47.0, 80.0 + media_sub_off(has_sub), 24.0, 24.0]
 }
 fn media_quality_btn_rect(has_sub: bool) -> [f32; 4] {
-    [75.0, 80.0 + media_sub_off(has_sub), 32.0, 24.0]
+    [74.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
 }
 fn media_prev_rect(has_sub: bool) -> [f32; 4] {
-    [113.0, 80.0 + media_sub_off(has_sub), 34.0, 24.0]
+    [120.0, 80.0 + media_sub_off(has_sub), 30.0, 24.0]
 }
 fn media_play_rect(has_sub: bool) -> [f32; 4] {
-    [151.0, 80.0 + media_sub_off(has_sub), 54.0, 24.0]
+    [154.0, 80.0 + media_sub_off(has_sub), 50.0, 24.0]
 }
 fn media_next_rect(has_sub: bool) -> [f32; 4] {
-    [209.0, 80.0 + media_sub_off(has_sub), 34.0, 24.0]
+    [208.0, 80.0 + media_sub_off(has_sub), 30.0, 24.0]
 }
 fn media_speed_badge_rect(has_sub: bool) -> [f32; 4] {
-    [249.0, 80.0 + media_sub_off(has_sub), 40.0, 24.0]
+    [244.0, 80.0 + media_sub_off(has_sub), 42.0, 24.0]
 }
 fn media_settings_rect(has_sub: bool) -> [f32; 4] {
-    [293.0, 80.0 + media_sub_off(has_sub), 25.0, 24.0]
+    [290.0, 80.0 + media_sub_off(has_sub), 26.0, 24.0]
 }
 
 fn media_drawer_y0(has_sub: bool) -> f32 {
@@ -10840,6 +10849,8 @@ pub fn media_pill_hit_test(
     drawer: MediaDrawerMode,
     has_sub: bool,
     bridge_connected: bool,
+    quality_opt_count: usize,
+    quality_switching: bool,
 ) -> MediaPillHit {
     let active = media_pill_active_rect(expand_t, drawer, has_sub);
     if !cal_hit_rect(x, y, active) {
@@ -10905,9 +10916,16 @@ pub fn media_pill_hit_test(
             if !bridge_connected && cal_hit_rect(x, y, media_quality_bridge_rect(has_sub)) {
                 return MediaPillHit::SetupBridge;
             }
-            for i in 0..6u8 {
-                if cal_hit_rect(x, y, media_quality_opt_rect(i, has_sub)) {
-                    return MediaPillHit::QualityOption(i);
+            if !quality_switching {
+                let n = if bridge_connected && quality_opt_count > 0 {
+                    quality_opt_count.min(6)
+                } else {
+                    6
+                };
+                for i in 0..n as u8 {
+                    if cal_hit_rect(x, y, media_quality_opt_rect(i, has_sub)) {
+                        return MediaPillHit::QualityOption(i);
+                    }
                 }
             }
             if (y as f32) >= media_drawer_y0(has_sub) {
@@ -11481,11 +11499,20 @@ pub unsafe fn render_media_pill(
             cc_fg,
         );
 
-        // Bottom-left [HD] Quality quick-picker button
+        // Bottom-left Dynamic Quality button:
+        // - 720p/1080p -> micro "720p" / "1080p/60" at top + "HD" below
+        // - 1440p -> micro "1440p/60" + "2K", 2160p -> "2160p/60" + "4K", 4320p -> "4320p/60" + "8K"
+        // - 480p/360p/240p/144p/Auto -> single clean label (never fake "HD"!)
+        // - While switching quality -> muted grey-ish disabled look
         let rqual = media_quality_btn_rect(has_sub);
         let qual_open = view.drawer == MediaDrawerMode::Quality;
-        let qual_active = qual_open || (view.bridge_connected && view.quality_label != "Auto");
-        let qual_bg = if qual_open {
+        let (q_top, q_main) =
+            crate::media_bridge::quality_button_parts(view.quality_raw, view.quality_label);
+        let qual_active = !view.quality_switching
+            && (qual_open || (view.bridge_connected && q_main != "Auto"));
+        let qual_bg = if view.quality_switching {
+            [130, 142, 162, 58]
+        } else if qual_open {
             [10, 132, 255, 210]
         } else if qual_active {
             [10, 132, 255, 160]
@@ -11495,33 +11522,56 @@ pub unsafe fn render_media_pill(
             [255, 255, 255, 14]
         };
         fill_rrect(dst, cw, ch, rqual[0], rqual[1], rqual[2], rqual[3], 7.0, qual_bg);
-        let q_short = match view.quality_label {
-            "8K" => "8K",
-            "4K" => "4K",
-            "1440p" => "2K",
-            "1080p" => "HD",
-            "720p" => "720",
-            "480p" => "480",
-            "360p" => "360",
-            _ => "HD",
+        let q_fg = if view.quality_switching {
+            [178, 190, 208, 175]
+        } else if qual_active || hover == MediaPillHit::QualityBtn {
+            [255, 255, 255, 255]
+        } else if view.bridge_connected {
+            [214, 226, 245, 225]
+        } else {
+            [156, 170, 194, 155]
         };
-        let (qw, _) = text.measure(text.font_small_10, q_short);
-        text.draw(
-            dst,
-            cw,
-            ch,
-            text.font_small_10,
-            q_short,
-            (rqual[0] + (rqual[2] - qw as f32) * 0.5).round() as i32,
-            rqual[1] as i32 + 5,
-            if qual_active || hover == MediaPillHit::QualityBtn {
-                [255, 255, 255, 255]
-            } else if view.bridge_connected {
-                [214, 226, 245, 225]
+        if let Some(ref top_lbl) = q_top {
+            let top_col = if view.quality_switching {
+                [165, 176, 196, 160]
             } else {
-                [156, 170, 194, 155]
-            },
-        );
+                [226, 242, 255, 240]
+            };
+            let (tw, _) = text.measure(text.font_micro_8, top_lbl);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_micro_8,
+                top_lbl,
+                (rqual[0] + (rqual[2] - tw as f32) * 0.5).round() as i32,
+                rqual[1] as i32 + 1,
+                top_col,
+            );
+            let (mw, _) = text.measure(text.font_small_10, &q_main);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &q_main,
+                (rqual[0] + (rqual[2] - mw as f32) * 0.5).round() as i32,
+                rqual[1] as i32 + 10,
+                q_fg,
+            );
+        } else {
+            let (qw, _) = text.measure(text.font_small_10, &q_main);
+            text.draw(
+                dst,
+                cw,
+                ch,
+                text.font_small_10,
+                &q_main,
+                (rqual[0] + (rqual[2] - qw as f32) * 0.5).round() as i32,
+                rqual[1] as i32 + 5,
+                q_fg,
+            );
+        }
 
         // Prev (`⏮`)
         let rprev = media_prev_rect(has_sub);
@@ -11822,8 +11872,25 @@ pub unsafe fn render_media_pill(
                         rbr[1] as i32 + 3,
                         [255, 255, 255, 248],
                     );
+                } else if view.quality_switching {
+                    let cur = "Switching...";
+                    let (cw_t, _) = text.measure(text.font_small_10, cur);
+                    text.draw(
+                        dst,
+                        cw,
+                        ch,
+                        text.font_small_10,
+                        cur,
+                        (318 - cw_t).max(160),
+                        y0 as i32 + 8,
+                        [172, 184, 204, 195],
+                    );
                 } else {
-                    let cur = format!("Active: {}", view.quality_label);
+                    let nice_active = crate::media_bridge::quality_option_display(
+                        view.quality_raw,
+                        Some(view.quality_label),
+                    );
+                    let cur = format!("Active: {nice_active}");
                     let (cw_t, _) = text.measure(text.font_small_10, &cur);
                     text.draw(
                         dst,
@@ -11838,19 +11905,31 @@ pub unsafe fn render_media_pill(
                 }
 
                 let defaults = media_default_quality_tokens();
-                for idx in 0..6u8 {
+                let count = if view.bridge_connected && !view.quality_options.is_empty() {
+                    view.quality_options.len().min(6)
+                } else {
+                    6
+                };
+                for idx in 0..count as u8 {
                     let tok = view
                         .quality_options
                         .get(idx as usize)
                         .map(String::as_str)
                         .unwrap_or(defaults[idx as usize]);
-                    let lbl = crate::media_bridge::quality_display_label(tok);
+                    let exact = view.quality_option_labels.get(idx as usize).map(String::as_str);
+                    let lbl = crate::media_bridge::quality_option_display(tok, exact);
                     let rq = media_quality_opt_rect(idx, has_sub);
                     let active = view.bridge_connected
                         && (view.quality_raw == tok
                             || (view.quality_raw.is_empty() && tok == "auto"));
-                    let hov = hover == MediaPillHit::QualityOption(idx);
-                    let bg = if active {
+                    let hov = !view.quality_switching && hover == MediaPillHit::QualityOption(idx);
+                    let bg = if view.quality_switching {
+                        if active {
+                            [120, 134, 156, 95]
+                        } else {
+                            [255, 255, 255, 10]
+                        }
+                    } else if active {
                         [10, 132, 255, 210]
                     } else if hov {
                         [255, 255, 255, 34]
@@ -11858,16 +11937,18 @@ pub unsafe fn render_media_pill(
                         [255, 255, 255, 14]
                     };
                     fill_rrect(dst, cw, ch, rq[0], rq[1], rq[2], rq[3], 7.0, bg);
-                    let (lw, _) = text.measure(text.font_small_10, lbl);
+                    let (lw, _) = text.measure(text.font_small_10, &lbl);
                     text.draw(
                         dst,
                         cw,
                         ch,
                         text.font_small_10,
-                        lbl,
+                        &lbl,
                         (rq[0] + (rq[2] - lw as f32) * 0.5).round() as i32,
                         rq[1] as i32 + 5,
-                        if active || hov {
+                        if view.quality_switching {
+                            [158, 170, 192, 150]
+                        } else if active || hov {
                             [255, 255, 255, 255]
                         } else if view.bridge_connected {
                             [218, 230, 248, 230]

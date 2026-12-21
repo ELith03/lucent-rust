@@ -110,13 +110,38 @@
     const el = picked.el;
     const mp = ytPlayer();
     let quality = '';
+    let qualityLabel = '';
     let qualities = [];
+    let qualityLabels = [];
     if (mp) {
       try {
         quality = mp.getPlaybackQuality ? String(mp.getPlaybackQuality() || '') : '';
-        const lvls = mp.getAvailableQualityLevels ? mp.getAvailableQualityLevels() : [];
-        if (Array.isArray(lvls)) {
-          qualities = lvls.filter((q) => typeof q === 'string' && q.length > 0).slice(0, 8);
+        if (typeof mp.getPlaybackQualityLabel === 'function') {
+          qualityLabel = String(mp.getPlaybackQualityLabel() || '').trim();
+        }
+        if (typeof mp.getAvailableQualityData === 'function') {
+          const qdata = mp.getAvailableQualityData();
+          if (Array.isArray(qdata) && qdata.length > 0) {
+            const seen = new Set();
+            for (const item of qdata) {
+              if (!item || typeof item.quality !== 'string' || !item.quality) continue;
+              if (item.isPlayable === false) continue;
+              if (seen.has(item.quality)) continue;
+              seen.add(item.quality);
+              qualities.push(item.quality);
+              const lbl = typeof item.qualityLabel === 'string' && item.qualityLabel.trim()
+                ? item.qualityLabel.trim()
+                : item.quality;
+              qualityLabels.push(lbl);
+              if (qualities.length >= 8) break;
+            }
+          }
+        }
+        if (qualities.length === 0) {
+          const lvls = mp.getAvailableQualityLevels ? mp.getAvailableQualityLevels() : [];
+          if (Array.isArray(lvls)) {
+            qualities = lvls.filter((q) => typeof q === 'string' && q.length > 0).slice(0, 8);
+          }
         }
       } catch (_) {}
     }
@@ -134,7 +159,9 @@
           ccOn: cc.ccOn,
           ccText: cc.ccText,
           quality,
+          qualityLabel,
           qualities,
+          qualityLabels,
           pipActive: Boolean(document.pictureInPictureElement),
         },
       },

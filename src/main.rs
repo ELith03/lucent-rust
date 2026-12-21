@@ -686,6 +686,8 @@ struct DockApp {
     media_bridge: media_bridge::BridgeState,
     media_was_source_fg: bool,
     media_auto_pip_sent_title: Option<String>,
+    media_quality_switching_until: Option<Instant>,
+    media_quality_target: Option<String>,
 
     // Floating OSD pill (Volume, Brightness, Charging, Caps Lock, DND, Energy Saver, Night Light)
     osd: OsdState,
@@ -2607,6 +2609,12 @@ impl DockApp {
         (None, false)
     }
 
+    fn is_media_quality_switching(&self) -> bool {
+        self.media_quality_switching_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
     fn media_pill_view(&self) -> MediaPillView<'_> {
         let (subtitle_line, subtitle_is_cc) = self.current_media_subtitle();
         let bridge_ok = media_bridge::is_connected_fresh();
@@ -2615,7 +2623,11 @@ impl DockApp {
         } else {
             "auto"
         };
-        let quality_label = media_bridge::quality_display_label(quality_raw);
+        let quality_label = if bridge_ok && !self.media_bridge.quality_label.is_empty() {
+            self.media_bridge.quality_label.as_str()
+        } else {
+            media_bridge::quality_display_label(quality_raw)
+        };
         MediaPillView {
             drawer: self.media_drawer,
             subtitle_line,
@@ -2634,6 +2646,8 @@ impl DockApp {
             quality_raw,
             quality_label,
             quality_options: if bridge_ok { &self.media_bridge.qualities } else { &[] },
+            quality_option_labels: if bridge_ok { &self.media_bridge.quality_labels } else { &[] },
+            quality_switching: self.is_media_quality_switching(),
             pip_active: bridge_ok && self.media_bridge.pip_active,
         }
     }
@@ -2856,6 +2870,10 @@ impl DockApp {
             return;
         }
         if !self.media.has_session {
+            // Do NOT hide the pill during a momentary YouTube resolution-switch rebuffer!
+            if self.is_media_quality_switching() {
+                return;
+            }
             if self.media_pill_shown {
                 KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
                 self.media_reveal_spring.set_target(0.0);
@@ -2873,7 +2891,8 @@ impl DockApp {
                 && self.media_auto_pip_sent_title.as_deref() != Some(self.media.title.as_str())
             {
                 self.media_auto_pip_sent_title = Some(self.media.title.clone());
-                media_bridge::queue_command(media_bridge::BridgeCmd::EnterPip);
+                // Fire Chrome's global Ctrl+Shift+9 command (real Chrome user gesture even when minimized!)
+                media_bridge::trigger_global_pip_shortcut();
             }
         }
         if src_fg {
@@ -2881,12 +2900,14 @@ impl DockApp {
         }
         self.media_was_source_fg = src_fg;
 
-        // Hide automatically whenever you are already looking at the playing tab/app (unless Always Show
-        // or a Media Pill drawer is open), and reset any temporary `×` dismiss!
+        // Hide automatically whenever you are already looking at the playing tab/app (unless Always Show,
+        // a Media Pill drawer is open, or YouTube is mid-quality-switch), and reset temporary `×` dismiss!
         let drawer_open = self.media_drawer != MediaDrawerMode::Closed;
+        let q_switching = self.is_media_quality_switching();
         if src_fg
             && !self.media_always_show
             && !drawer_open
+            && !q_switching
             && !self.media_pill_hovered
             && self.media_seek_drag_ms.is_none()
             && !self.media_speed_dragging
@@ -2899,7 +2920,7 @@ impl DockApp {
             return;
         }
 
-        if self.media.playing || drawer_open {
+        if self.media.playing || drawer_open || q_switching {
             if self.media.playing {
                 self.media_paused_since = None;
             }
@@ -2912,6 +2933,7 @@ impl DockApp {
             KillTimer(self.dock_hwnd, TIMER_MEDIA_EQ);
             if !self.media_pill_hovered
                 && !drawer_open
+                && !q_switching
                 && self.media_seek_drag_ms.is_none()
                 && !self.media_speed_dragging
                 && self
@@ -7305,6 +7327,8 @@ unsafe extern "system" fn media_wnd_proc(
                     app.media_drawer,
                     has_sub,
                     media_bridge::is_connected_fresh(),
+                    app.media_bridge.qualities.len(),
+                    app.is_media_quality_switching(),
                 ) {
                     MediaPillHit::SeekBar => {
                         let frac = media_seek_frac_from_x(x);
@@ -7411,6 +7435,8 @@ unsafe extern "system" fn media_wnd_proc(
                     app.media_drawer,
                     has_sub,
                     media_bridge::is_connected_fresh(),
+                    app.media_bridge.qualities.len(),
+                    app.is_media_quality_switching(),
                 );
                 if h != app.media_pill_hover {
                     app.media_pill_hover = h;
@@ -7520,6 +7546,8 @@ unsafe extern "system" fn media_wnd_proc(
                     app.media_drawer,
                     has_sub,
                     media_bridge::is_connected_fresh(),
+                    app.media_bridge.qualities.len(),
+                    app.is_media_quality_switching(),
                 );
                 match hit {
                     MediaPillHit::SeekBar => {
@@ -7582,7 +7610,9 @@ unsafe extern "system" fn media_wnd_proc(
                     }
                     MediaPillHit::PipBtn => {
                         if media_bridge::is_connected_fresh() {
-                            media_bridge::queue_command(media_bridge::BridgeCmd::TogglePip);
+                            // Fire Chrome's global Ctrl+Shift+9 command (carries trusted user gesture
+                            // so Chrome actually pops out native HTML5 PiP even when minimized!)
+                            media_bridge::trigger_global_pip_shortcut();
                         } else {
                             app.set_media_drawer(MediaDrawerMode::Settings);
                         }
@@ -7595,6 +7625,9 @@ unsafe extern "system" fn media_wnd_proc(
                         }
                     }
                     MediaPillHit::QualityOption(idx) => {
+                        if app.is_media_quality_switching() {
+                            return;
+                        }
                         if media_bridge::is_connected_fresh() {
                             let defaults = media_default_quality_tokens();
                             let tok = app
@@ -7603,7 +7636,19 @@ unsafe extern "system" fn media_wnd_proc(
                                 .get(idx as usize)
                                 .cloned()
                                 .unwrap_or_else(|| defaults[(idx as usize).min(5)].to_string());
+                            let exact_lbl = app
+                                .media_bridge
+                                .quality_labels
+                                .get(idx as usize)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    media_bridge::quality_display_label(&tok).to_string()
+                                });
                             app.media_bridge.quality = tok.clone();
+                            app.media_bridge.quality_label = exact_lbl;
+                            app.media_quality_target = Some(tok.clone());
+                            app.media_quality_switching_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(2400));
                             media_bridge::queue_command(media_bridge::BridgeCmd::SetQuality(tok));
                             app.redraw_media_pill();
                         } else if let Some(dir) = media_bridge::extract_and_open_extension_folder() {
@@ -9140,6 +9185,19 @@ unsafe extern "system" fn dock_wnd_proc(
                 if !app.media_speed_dragging && media_bridge::is_connected_fresh() {
                     app.media_speed_rate = app.media_bridge.playback_rate;
                 }
+                // Release quality-switch grey-out early once YouTube confirms the new quality is playing
+                if let Some(until) = app.media_quality_switching_until {
+                    let settled = Instant::now() >= until
+                        || (app.media_bridge.playing
+                            && app.media_quality_target.as_deref()
+                                == Some(app.media_bridge.quality.as_str())
+                            && until.saturating_duration_since(Instant::now())
+                                <= std::time::Duration::from_millis(1700));
+                    if settled {
+                        app.media_quality_switching_until = None;
+                        app.media_quality_target = None;
+                    }
+                }
                 if app.media_pill_shown {
                     app.redraw_media_pill();
                 }
@@ -9960,6 +10018,15 @@ unsafe extern "system" fn dock_wnd_proc(
                 });
             } else if wparam == TIMER_MEDIA_DISMISS {
                 with_app(|app| {
+                    if let Some(until) = app.media_quality_switching_until {
+                        if Instant::now() >= until {
+                            app.media_quality_switching_until = None;
+                            app.media_quality_target = None;
+                            if app.media_pill_shown {
+                                app.redraw_media_pill();
+                            }
+                        }
+                    }
                     if app.media_drawer == MediaDrawerMode::Closed || !app.media_pill_shown {
                         KillTimer(hwnd, TIMER_MEDIA_DISMISS);
                         return;
@@ -11070,6 +11137,8 @@ fn main() {
                 media_bridge: media_bridge::BridgeState::default(),
                 media_was_source_fg: false,
                 media_auto_pip_sent_title: None,
+                media_quality_switching_until: None,
+                media_quality_target: None,
                 osd: OsdState::new(),
                 osd_shown: false,
                 ai_open: false,
@@ -12143,12 +12212,20 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             &text,
         );
         let demo_qualities = vec![
-            "auto".to_string(),
             "hd2160".to_string(),
             "hd1440".to_string(),
             "hd1080".to_string(),
             "hd720".to_string(),
             "large".to_string(),
+            "small".to_string(),
+        ];
+        let demo_qlabels = vec![
+            "2160p60 4K".to_string(),
+            "1440p60".to_string(),
+            "1080p60 HD".to_string(),
+            "720p60 HD".to_string(),
+            "480p".to_string(),
+            "240p".to_string(),
         ];
         let demo_view = MediaPillView {
             drawer: MediaDrawerMode::Closed,
@@ -12166,8 +12243,10 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
             cc_available: true,
             cc_on: true,
             quality_raw: "hd1080",
-            quality_label: "1080p",
+            quality_label: "1080p60 HD",
             quality_options: &demo_qualities,
+            quality_option_labels: &demo_qlabels,
+            quality_switching: false,
             pip_active: false,
         };
         let media_pw = scale_px(MEDIA_W);
@@ -12227,14 +12306,18 @@ fn render_preview_bmp(path: &str, preview_scale: f32) {
         };
         speed_view.speed_rate = 3.5;
         speed_view.speed_max = 5.0;
-        let qual_view = MediaPillView {
+        let mut qual_view = MediaPillView {
             drawer: MediaDrawerMode::Quality,
             ..demo_view
         };
-        let set_view = MediaPillView {
+        qual_view.quality_raw = "hd2160";
+        qual_view.quality_label = "2160p60 4K";
+        let mut set_view = MediaPillView {
             drawer: MediaDrawerMode::Settings,
             ..demo_view
         };
+        set_view.quality_raw = "small";
+        set_view.quality_label = "240p";
         let sp_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Speed, true));
         let qu_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Quality, true));
         let st_ph = scale_px(media_pill_canvas_h(MediaDrawerMode::Settings, true));

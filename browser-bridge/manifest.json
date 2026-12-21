@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lucent Media Bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "ELith",
   "homepage_url": "https://github.com/ELith03/lucent-rust",
   "description": "Connects browser media tabs to Lucent Rust on Windows 11 for exact tab jump, 0.5x–5x speed, HD quality, [CC] captions, and PiP.",
@@ -19,11 +19,24 @@
     }
   },
   "permissions": [
-    "tabs"
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
-    "http://127.0.0.1:47621/*"
+    "http://127.0.0.1:47621/*",
+    "http://*/*",
+    "https://*/*"
   ],
+  "commands": {
+    "toggle-pip": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+9",
+        "mac": "Command+Shift+9"
+      },
+      "global": true,
+      "description": "Toggle Picture-in-Picture on the playing video (works even while minimized)"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },

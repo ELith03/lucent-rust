@@ -13,6 +13,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_SHIFT,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 
@@ -41,7 +44,9 @@ pub struct BridgeState {
     pub cc_on: bool,
     pub cc_text: String,
     pub quality: String,
+    pub quality_label: String,
     pub qualities: Vec<String>,
+    pub quality_labels: Vec<String>,
     pub pip_active: bool,
 }
 
@@ -58,7 +63,9 @@ impl Default for BridgeState {
             cc_on: false,
             cc_text: String::new(),
             quality: String::new(),
+            quality_label: String::new(),
             qualities: Vec::new(),
+            quality_labels: Vec::new(),
             pip_active: false,
         }
     }
@@ -81,8 +88,6 @@ pub enum BridgeCmd {
     SetRate(f32),
     SetQuality(String),
     ToggleCc,
-    TogglePip,
-    EnterPip,
     SetAutoPip(bool),
 }
 
@@ -99,8 +104,6 @@ impl BridgeCmd {
                 format!("{{\"cmd\":\"set_quality\",\"value\":\"{clean}\"}}")
             }
             BridgeCmd::ToggleCc => "{\"cmd\":\"toggle_cc\"}".to_string(),
-            BridgeCmd::TogglePip => "{\"cmd\":\"toggle_pip\"}".to_string(),
-            BridgeCmd::EnterPip => "{\"cmd\":\"enter_pip\"}".to_string(),
             BridgeCmd::SetAutoPip(on) => {
                 format!("{{\"cmd\":\"set_auto_pip\",\"value\":{}}}", if *on { "true" } else { "false" })
             }
@@ -108,11 +111,44 @@ impl BridgeCmd {
     }
 }
 
-/// Converts YouTube internal quality tokens into crisp display badges (`"hd1080"` -> `"1080p"`).
+/// Triggers Chrome's global `Ctrl+Shift+9` (`toggle-pip`) extension command via `SendInput`.
+/// Because Chrome treats global extension commands as a real trusted user gesture, this unlocks
+/// native HTML5 `video.requestPictureInPicture()` even when Chrome is minimized or unfocused!
+pub fn trigger_global_pip_shortcut() {
+    unsafe {
+        let key_ev = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            key_ev(VK_CONTROL, false),
+            key_ev(VK_SHIFT, false),
+            key_ev(b'9' as u16, false),
+            key_ev(b'9' as u16, true),
+            key_ev(VK_SHIFT, true),
+            key_ev(VK_CONTROL, true),
+        ];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+/// Converts YouTube internal quality tokens into crisp display labels (`"hd1080"` -> `"1080p"`).
 pub fn quality_display_label(raw: &str) -> &'static str {
     match raw {
-        "highres" => "8K",
-        "hd2160" => "4K",
+        "highres" => "4320p",
+        "hd2160" => "2160p",
         "hd1440" => "1440p",
         "hd1080" => "1080p",
         "hd720" => "720p",
@@ -123,6 +159,96 @@ pub fn quality_display_label(raw: &str) -> &'static str {
         "auto" | "" => "Auto",
         _ => "Auto",
     }
+}
+
+/// Formats YouTube's exact label (`"1080p60 HD"` / `"2160p60"` / `"1080p"` / `"480p"`) into a clean
+/// `(optional_top_micro_tag, main_badge)` pair for the Media Pill's dynamic Quality button:
+/// - `4320p` (`8K`) -> `(Some("4320p/60" or "4320p"), "8K")`
+/// - `2160p` (`4K`) -> `(Some("2160p/60" or "2160p"), "4K")`
+/// - `1440p` (`2K`) -> `(Some("1440p/60" or "1440p"), "2K")`
+/// - `1080p` / `720p` -> `(Some("1080p/60" or "1080p" / "720p/60" or "720p"), "HD")`
+/// - `480p` / `360p` / `240p` / `144p` -> `(None, "480p" / "360p" / "240p" / "144p")` (never "HD"!)
+/// - `Auto` / unknown -> `(None, "Auto")`
+pub fn quality_button_parts(raw_tok: &str, exact_label: &str) -> (Option<String>, String) {
+    let trimmed = exact_label.trim();
+    // Extract numeric resolution height (e.g. "2160") and optional high-fps suffix (e.g. "60"/"50")
+    // strictly from the video's real YouTube label so we ONLY show `/60` when the video actually has it!
+    let (res_num, fps_opt) = parse_res_and_fps(trimmed).unwrap_or_else(|| {
+        let fallback_h = match raw_tok {
+            "highres" => 4320,
+            "hd2160" => 2160,
+            "hd1440" => 1440,
+            "hd1080" => 1080,
+            "hd720" => 720,
+            "large" => 480,
+            "medium" => 360,
+            "small" => 240,
+            "tiny" => 144,
+            _ => 0,
+        };
+        (fallback_h, None)
+    });
+
+    if res_num == 0 {
+        return (None, "Auto".to_string());
+    }
+    let top_str = match fps_opt {
+        Some(fps) => format!("{res_num}p/{fps}"),
+        None => format!("{res_num}p"),
+    };
+    if res_num >= 4320 {
+        (Some(top_str), "8K".to_string())
+    } else if res_num >= 2160 {
+        (Some(top_str), "4K".to_string())
+    } else if res_num >= 1440 {
+        (Some(top_str), "2K".to_string())
+    } else if res_num >= 720 {
+        (Some(top_str), "HD".to_string())
+    } else {
+        // 480p, 360p, 240p, 144p -> clean direct label, NO "HD"!
+        (None, top_str)
+    }
+}
+
+/// Formats a single option pill label cleanly (`"1080p60"` -> `"1080p/60"`, `"480p"` -> `"480p"`).
+pub fn quality_option_display(raw_tok: &str, exact_label: Option<&str>) -> String {
+    if let Some(lbl) = exact_label {
+        if let Some((res, fps)) = parse_res_and_fps(lbl) {
+            return match fps {
+                Some(f) => format!("{res}p/{f}"),
+                None => format!("{res}p"),
+            };
+        }
+        let clean = lbl.trim();
+        if !clean.is_empty() && clean != raw_tok {
+            return clean.to_string();
+        }
+    }
+    quality_display_label(raw_tok).to_string()
+}
+
+fn parse_res_and_fps(label: &str) -> Option<(u32, Option<u32>)> {
+    let low = label.trim().to_ascii_lowercase();
+    let p_idx = low.find('p')?;
+    let digits_before: String = low[..p_idx]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let res: u32 = digits_before.parse().ok()?;
+    if !(144..=8640).contains(&res) {
+        return None;
+    }
+    let after = low[p_idx + 1..].trim_start_matches('/').trim_start();
+    let fps_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let fps = fps_digits
+        .parse::<u32>()
+        .ok()
+        .filter(|&f| (24..=240).contains(&f));
+    Some((res, fps))
 }
 
 struct BridgeShared {
@@ -306,7 +432,9 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
                 cc_on: json_bool(&body, "ccOn").unwrap_or(false),
                 cc_text: json_str(&body, "ccText").unwrap_or_default(),
                 quality: json_str(&body, "quality").unwrap_or_default(),
+                quality_label: json_str(&body, "qualityLabel").unwrap_or_default(),
                 qualities: json_str_array(&body, "qualities"),
+                quality_labels: json_str_array(&body, "qualityLabels"),
                 pip_active: json_bool(&body, "pipActive").unwrap_or(false),
             };
             if next.qualities.is_empty() && !next.quality.is_empty() {
@@ -320,6 +448,8 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
                 || prev.cc_on != next.cc_on
                 || prev.cc_text != next.cc_text
                 || prev.quality != next.quality
+                || prev.quality_label != next.quality_label
+                || prev.qualities != next.qualities
                 || prev.pip_active != next.pip_active;
             g.state = next;
         }
@@ -494,8 +624,28 @@ mod tests {
             json_str_array(sample, "qualities"),
             vec!["hd2160", "hd1080", "hd720", "auto"]
         );
-        assert_eq!(quality_display_label("hd2160"), "4K");
+        assert_eq!(quality_display_label("hd2160"), "2160p");
         assert_eq!(quality_display_label("hd1080"), "1080p");
+        assert_eq!(
+            quality_button_parts("hd1080", "1080p60 HD"),
+            (Some("1080p/60".to_string()), "HD".to_string())
+        );
+        assert_eq!(
+            quality_button_parts("hd720", "720p"),
+            (Some("720p".to_string()), "HD".to_string())
+        );
+        assert_eq!(
+            quality_button_parts("hd2160", "2160p60 4K"),
+            (Some("2160p/60".to_string()), "4K".to_string())
+        );
+        assert_eq!(
+            quality_button_parts("small", "240p"),
+            (None, "240p".to_string())
+        );
+        assert_eq!(
+            quality_button_parts("auto", ""),
+            (None, "Auto".to_string())
+        );
         assert_eq!(
             parse_content_length("POST /state HTTP/1.1\r\ncontent-length: 123\r\n"),
             Some(123)

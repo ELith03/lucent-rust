@@ -2,7 +2,7 @@
 
 **Developer:** ELith  
 **Project:** [Lucent Rust](https://github.com/ELith03/lucent-rust)  
-**Last updated:** December 21, 2026
+**Last updated:** December 23, 2026
 
 ## Zero Data Collection
 
@@ -17,9 +17,9 @@
 3. **No persistent storage:**  
    The extension does not store browsing history, cookies, form data, or personal information locally or remotely.
 4. **Permissions used:**
-   - `tabs`: Used strictly to focus/activate the exact tab playing media when the user clicks the Floating Media Pill in Lucent Rust.
+   - **No special Chrome permissions requested** (`tabs`, `history`, `cookies`, `storage`, etc. are not requested).
    - `host_permissions` (`http://127.0.0.1:47621/*`): Used strictly to communicate with the local Lucent Rust desktop app on the user's own machine.
-   - Content scripts (`<all_urls>`): Used strictly to interact with HTML5 `<video>` / `<audio>` elements (playback rate, quality, `[CC]` subtitles, and Picture-in-Picture) when media is present on the page.
+   - Content scripts (`<all_urls>`): Used strictly to interact with HTML5 `<video>` / `<audio>` elements (Custom Document PiP, auto-fit `[CC]` subtitles, playback speed, and video quality) when media is present on the page.
 
 ## Contact
 

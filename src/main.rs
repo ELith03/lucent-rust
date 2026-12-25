@@ -7820,9 +7820,7 @@ unsafe extern "system" fn media_wnd_proc(
                         app.redraw_media_pill();
                     }
                     MediaPillHit::SetupBridge => {
-                        if let Some(dir) = media_bridge::extract_and_open_extension_folder() {
-                            let _ = write_clipboard_text(app.dock_hwnd, &dir.to_string_lossy());
-                        }
+                        media_bridge::open_chrome_web_store_extension();
                     }
                     MediaPillHit::Body => {
                         if app.media_click_focus {

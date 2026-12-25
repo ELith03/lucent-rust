@@ -11894,9 +11894,9 @@ pub unsafe fn render_media_pill(
                     },
                 );
                 let btn_lbl = if view.bridge_connected {
-                    "Bridge Folder"
+                    "Chrome Store"
                 } else {
-                    "Setup Extension"
+                    "Get Extension"
                 };
                 let (blw, _) = text.measure(text.font_small_10, btn_lbl);
                 text.draw(

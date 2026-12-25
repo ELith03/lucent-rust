@@ -7,7 +7,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,16 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const BRIDGE_PORT: u16 = 47621;
-
-const EXT_MANIFEST: &str = include_str!("../browser-bridge/manifest.json");
-const EXT_PAGE_HOOK: &str = include_str!("../browser-bridge/page_hook.js");
-const EXT_CONTENT: &str = include_str!("../browser-bridge/content.js");
-const EXT_BACKGROUND: &str = include_str!("../browser-bridge/background.js");
-const EXT_POPUP_HTML: &str = include_str!("../browser-bridge/popup.html");
-const EXT_POPUP_JS: &str = include_str!("../browser-bridge/popup.js");
-const EXT_ICON_16: &[u8] = include_bytes!("../browser-bridge/icons/icon16.png");
-const EXT_ICON_48: &[u8] = include_bytes!("../browser-bridge/icons/icon48.png");
-const EXT_ICON_128: &[u8] = include_bytes!("../browser-bridge/icons/icon128.png");
+pub const CHROME_WEB_STORE_URL: &str =
+    "https://chromewebstore.google.com/detail/fnpnegkckcfhlimcnppdppodkoolmmgc";
 
 /// Live browser media telemetry pushed by the optional Lucent Media Bridge extension.
 #[derive(Clone, Debug)]
@@ -459,7 +450,6 @@ pub fn start_bridge_server(notify_hwnd: HWND, msg: u32) {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    sync_extension_folder_if_exists();
     let hwnd_raw = notify_hwnd as isize;
     let _ = std::thread::Builder::new()
         .name("lucent-media-bridge".into())
@@ -632,47 +622,14 @@ fn handle_client(stream: &mut TcpStream, hwnd_raw: isize, msg: u32) {
     }
 }
 
-fn write_extension_files(dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(dir.join("icons"));
-    let _ = std::fs::write(dir.join("manifest.json"), EXT_MANIFEST);
-    let _ = std::fs::write(dir.join("page_hook.js"), EXT_PAGE_HOOK);
-    let _ = std::fs::write(dir.join("content.js"), EXT_CONTENT);
-    let _ = std::fs::write(dir.join("background.js"), EXT_BACKGROUND);
-    let _ = std::fs::write(dir.join("popup.html"), EXT_POPUP_HTML);
-    let _ = std::fs::write(dir.join("popup.js"), EXT_POPUP_JS);
-    let _ = std::fs::write(dir.join("icons").join("icon16.png"), EXT_ICON_16);
-    let _ = std::fs::write(dir.join("icons").join("icon48.png"), EXT_ICON_48);
-    let _ = std::fs::write(dir.join("icons").join("icon128.png"), EXT_ICON_128);
-    let readme = "Lucent Media Bridge (Chrome / Edge / Brave)\r\n\
-        1. Open chrome://extensions (or edge://extensions)\r\n\
-        2. Enable 'Developer mode' (top-right)\r\n\
-        3. Click 'Load unpacked' and pick this folder!\r\n\
-        4. Refresh any open YouTube/video tab once.\r\n";
-    let _ = std::fs::write(dir.join("HOW_TO_INSTALL.txt"), readme);
-}
-
-/// Silently keeps `%APPDATA%\lucent-rust\browser-bridge\` in sync with the latest bundled
-/// extension files on startup whenever the user has previously extracted it.
-pub fn sync_extension_folder_if_exists() {
-    let Some(base) = std::env::var_os("APPDATA") else {
-        return;
-    };
-    let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
-    if dir.is_dir() {
-        write_extension_files(&dir);
-    }
-}
-
-/// Extracts the bundled Manifest V3 extension into `%APPDATA%\lucent-rust\browser-bridge\`
-/// and opens the folder in Explorer so the user can load it in Chrome/Edge in 1 click.
-pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    let dir = PathBuf::from(base).join("lucent-rust").join("browser-bridge");
-    write_extension_files(&dir);
-
-    let path_str = dir.to_string_lossy().to_string();
+/// Opens the official Chrome Web Store listing for **Lucent Media Bridge** in the user's browser
+/// for 1-click install (Chrome / Edge / Brave — no Developer Mode required!).
+pub fn open_chrome_web_store_extension() {
     let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let target: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = CHROME_WEB_STORE_URL
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -683,7 +640,6 @@ pub fn extract_and_open_extension_folder() -> Option<PathBuf> {
             SW_SHOWNORMAL,
         );
     }
-    Some(dir)
 }
 
 fn find_json_val_start(json: &str, key: &str) -> Option<usize> {
